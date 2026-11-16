@@ -213,6 +213,33 @@ test.beforeEach(async ({ page }) => {
   await expect(page.locator('#playPauseBtn')).toBeVisible();
 });
 
+test('autocorrelation half-range icon retains zoom selection and next-action hints', async ({ page }) => {
+  await page.evaluate(() => {
+    storage.set('visualiserEnabled', true);
+    storage.set('bpmEnabled', true);
+    updateVisModeButtons();
+    setVisualiserMode('autocorr');
+  });
+  const zoom = page.getByRole('button', { name: 'Autocorrelation half range', exact: true });
+  await expect(zoom).toBeVisible();
+  await expect(zoom).not.toHaveClass(/active/);
+  await expect(zoom).toHaveAttribute('title', 'Half Range');
+  await zoom.click();
+  await expect(zoom).toHaveClass(/active/);
+  await expect(zoom).toHaveAttribute('title', 'Full Range');
+  expect(await page.evaluate(() => storage.getBool('visZoomed', false))).toBe(true);
+  await page.getByTitle('Waveform', { exact: true }).click();
+  await expect(zoom).toBeHidden();
+  await page.getByTitle('Autocorrelation', { exact: true }).click();
+  await expect(zoom).toBeVisible();
+  await expect(zoom).toHaveClass(/active/);
+  await expect(zoom).toHaveAttribute('title', 'Full Range');
+  await zoom.press('Enter');
+  await expect(zoom).not.toHaveClass(/active/);
+  await expect(zoom).toHaveAttribute('title', 'Half Range');
+  expect(await page.evaluate(() => storage.getBool('visZoomed', true))).toBe(false);
+});
+
 test('mix playback advances play position over time', async ({ page }) => {
   await page.evaluate(async () => {
     await playMix({

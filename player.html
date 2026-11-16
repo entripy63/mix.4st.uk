@@ -122,7 +122,12 @@
         <button class="vis-mode-btn" data-vis="off" title="Visualiser off">✕</button>
         <span class="vis-right-group">
           <button class="tip-btn tip-btn-bar" data-tip="visualiserModes" onclick="showTip('visualiserModes', this)" title="Tip">💡</button>
-          <button id="visZoomBtn" class="vis-mode-btn" hidden>◐</button>
+          <button id="visZoomBtn" class="vis-mode-btn" type="button" aria-label="Autocorrelation half range" hidden>
+            <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+              <path d="M10 2a8 8 0 0 0 0 16Z" fill="currentColor"/>
+              <circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            </svg>
+          </button>
         </span>
       </div>
       <audio id="audioPlayer" crossorigin="anonymous" preload="auto"></audio>
