@@ -45,6 +45,10 @@ or stop without letting superseded players overwrite newer connection feedback.
 Timed fades use the same ten-second startup
 allowance. See [startup reserve details](docs/STREAM-RECOVERY.md#dvr-startup-reserve-trial).
 
+The opt-in [startup reserve survey](tools/startup-survey/README.md) compares
+alternative thresholds in disposable pages. Its default command prints a local
+plan only; live attempts require separate approval and never attach to listeners.
+
 ## Live listening time
 
 The live timer accumulates media-clock progress for the loaded station, retaining
