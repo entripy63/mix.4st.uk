@@ -5,7 +5,8 @@ import fs from 'node:fs/promises';
 // native-media fixture has disconnected ranges so choosing the last end fails.
 test.beforeEach(async ({ page }) => {
   const html = await fs.readFile('player.html', 'utf8');
-  await page.setContent(html.match(/<section id="reserveView"[\s\S]*?<\/section>/)[0]
+  await page.setContent(html.match(/<meta name="viewport"[^>]*>/)[0]
+    + html.match(/<section id="reserveView"[\s\S]*?<\/section>/)[0]
     + '<div id="waveformContainer"></div><div id="waveformResizeHandle"></div>');
   await page.addStyleTag({ path: 'common.css' });
   await page.addStyleTag({ path: 'player.css' });
@@ -189,6 +190,7 @@ test('event history clips, navigates, groups crowded resets and bounds retention
 });
 
 test('pre-append window lows remain passive, fresh and separate from current reserve', async ({ page }) => {
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.clock.runFor(5000);
   await expect(page.locator('#reserveAppendNow')).toHaveText('—');
   await page.evaluate(() => {
@@ -209,11 +211,13 @@ test('pre-append window lows remain passive, fresh and separate from current res
   await page.evaluate(() => observeAppend(1.4));
   await page.clock.runFor(5000);
   expect(await page.locator('.reserve-append').getAttribute('d')).toContain('L');
+  const previousWindowMs = await page.evaluate(() => performance.now());
   await page.clock.runFor(5000);
   await expect(page.locator('#reserveAppendNow')).toHaveText('—'); // No held value without new appends.
   await expect(page.locator('#reserveNow')).toHaveText('2.375 s');
   // A delayed completion of an append begun in the previous window is not new data.
-  await page.evaluate(() => observeAppend(.4, { ms: performance.now() - 1 }));
+  await page.clock.runFor(25); // Completion need not arrive immediately after sampling.
+  await page.evaluate(ms => observeAppend(.4, { ms }), previousWindowMs);
   await page.clock.runFor(5000);
   await expect(page.locator('#reserveAppendNow')).toHaveText('—');
 
@@ -552,7 +556,12 @@ test('event selection stays latched across Latest scrolling and quiet data, and 
     aud.dispatchEvent(new Event('emptied'));
   });
   const popup = page.locator('#reserveEventInfo');
-  const marker = await page.locator('.reserve-reset').boundingBox();
+  // Readiness and coordinates must come from the same SVG layout read in WebKit.
+  let marker;
+  await expect.poll(async () => {
+    marker = await page.locator('.reserve-reset').evaluate(element => element.getBoundingClientRect().toJSON());
+    return marker.width > 0 && marker.height > 0;
+  }).toBe(true);
   await page.mouse.move(marker.x + marker.width / 2, marker.y + marker.height / 2);
   await expect(popup).toContainText('21ms, resumed');
   const original = await popup.textContent(), position = await popup.boundingBox();
@@ -923,6 +932,7 @@ test('pause, replacement and unsupported backend cannot appear as continuous MSE
 });
 
 test('steady deficit/gain estimates use the current non-unit rate, not a unit-rate correction', async ({ page }) => {
+  test.setTimeout(60000); // Four simulated settling periods execute every sample and append.
   await page.evaluate(() => {
     // Independent supply/consumption model: expected loss is .432s/h and the
     // balancing rate is .99973, not .99988 or 1.00012.

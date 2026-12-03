@@ -592,9 +592,11 @@ const reserveView = (() => {
   for (const element of [graph, eventInfo]) element.addEventListener('focusout', event => {
     if (!graph.contains(event.relatedTarget) && !eventInfo.contains(event.relatedTarget)) dismissEvents();
   });
-  document.addEventListener('pointerdown', event => {
+  // WebKit can miss pointerleave after SVG redraws remove the hovered child.
+  // Capture before inspect() replaces it, while containment is still meaningful.
+  for (const type of ['pointerdown', 'pointermove']) document.addEventListener(type, event => {
     if (!graph.contains(event.target) && !eventInfo.contains(event.target)) dismissEvents();
-  });
+  }, true);
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape') dismissEvents();
   });
