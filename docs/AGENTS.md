@@ -12,7 +12,8 @@
 - **Playwright tests (local)**: `npx playwright test --project=chromium --project=firefox` — only Chromium and Firefox work locally; WebKit/iPhone projects require libraries only available on GitHub CI
 - **Playwright tests (CI)**: All projects (Chromium, Firefox, WebKit, iPhone) run on GitHub Actions
 - ./tools/deploy.sh [target]
-- Targets: `prod` (AXC production), `home-test` (m.4st.uk, remote `html/`; default target), `home-test-t` (isolated t.4st.uk on the same home server, remote `test-t/`), `namecrane` (player.4st.uk backup candidate, SFTP/53667, remote `domains/toot.org.uk/public_html`).
+- [ROLLOUT.md](ROLLOUT.md) owns the ordinary current-working-set test-deployment procedure, its approval boundaries and the separate browser/collector handover. Follow it rather than maintaining another procedure here.
+- Targets: `prod` (AXC production), `home-test` (m.4st.uk, remote `html/`; default target), `home-test-p` (p.4st.uk, remote `test-p/`), `home-test-t` (isolated t.4st.uk on the same home server, remote `test-t/`), `namecrane` (player.4st.uk backup candidate, SFTP/53667, remote `domains/toot.org.uk/public_html`).
 - `all-prod` is also accepted, but currently deploys only to `prod`; it is not a separate destination.
 - Deployment destinations and paths are defined in `tools/deploy-config.sh`; accepted target names are defined in `tools/deploy.sh`.
 - All targets deploy the canonical `streams/proxy-config.json` (normal v2 → US v2 → home). Temporary site-specific lists are replaced by the next normal deployment.

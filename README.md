@@ -235,6 +235,72 @@ credentials or sends a test report. Verify the live proxies accept the new
 origin, then test playback after an approved deployment. Sites are deployed
 individually; there is no automatic deployment synchronisation with production.
 
+## Provisioning another home test site
+
+`tools/setup-home-test.sh NAME` prepares a new `NAME.4st.uk` site on player.opt9.
+`NAME` must be one lowercase DNS label (1–63 letters/digits, with hyphens only
+inside the label), not a full hostname. For example, `preview` selects
+`preview.4st.uk`, document root `/var/www/test-preview`, and remote SFTP directory
+`test-preview/` through the existing `home-test` connection. This is prepared
+local tooling, not authorisation to provision a site during an endurance test.
+
+After separate approval, copy the script to player.opt9 and run it there with
+interactive sudo, for example `sudo bash setup-home-test.sh preview`. Do not run
+it on Tantour. The script refuses existing site paths, certificate lineages and
+hostnames already present in Apache's vhost listing, including aliases. It
+checks the existing SSH chroot, protected Certbot credential readability and
+Apache configuration before requesting a certificate. It creates only the new
+site's document root, empty logs, vhost and certificate-scoped renewal hook,
+configtests, then gracefully reloads Apache and verifies unchanged Apache/Node
+main PIDs. It never restarts either service or edits existing vhosts. If a step
+fails, inspect the reported stage and partial state before retrying; it is not
+an automatic rollback tool.
+
+Provisioning changes shared Apache state and obtains a real certificate; use
+the agreed pause between endurance tests. Arrange the hostname's DNS routing
+separately: DNS-01 creates certificate-validation TXT records, not the site's
+address record. No firewall, SSH or sudo-policy changes are made. No app files,
+mail credentials or `secret-config.php` are copied. Registering a new target in
+`tools/deploy-config.sh` / `tools/deploy.sh`, reviewing proxy-origin permissions,
+and deploying the app remain separate work; a provisioned name is not
+automatically accepted by `deploy.sh`.
+
+Local verification: `bash -n tools/setup-home-test.sh tools/setup-home-test-t.sh`
+and `node --test tools/setup-home-test.test.mjs`. The latter requires Linux and
+bubblewrap; it executes the actual scripts in a network-isolated disposable
+filesystem with mocked certificate/service commands, never against the NUC.
+It checks generated vhost/hook paths, renewal scoping, input and collision
+refusals, failed-configuration handling and PID verification. Ownership changes
+are mocked; real certificate issuance and server integration still require the
+later approved provisioning run.
+
+## Breadth-test site: p.4st.uk
+
+`home-test-p` targets `https://p.4st.uk`, using the existing `home-test` SFTP
+connection with remote `test-p/` and independent document root
+`/var/www/test-p` on player.opt9. The default deployment remains `home-test`
+(m.4st.uk); `home-test-t` and production destinations are unchanged.
+
+Provisioned on 16 November 2026 with `tools/setup-home-test.sh p`: separate
+DNS-01 certificate, vhost and scoped renewal hook, followed by a graceful Apache
+reload with unchanged Apache/stream-proxy main PIDs and existing vhost contents.
+The initial isolated payload uses the tested t runtime, including the Reserve
+Top half/event-popup improvements, 60-second near-silence qualification and
+Autocorrelation SVG icon, plus reviewed committed app files and required
+vendor/preset/mix metadata. No audio, logs or another site's secrets were copied.
+The canonical normal-v2 → US-v2 → home proxy list is included. Existing m/t
+assets and proxy lists were verified unchanged; neither listening page nor
+collector was accessed or changed by provisioning/deployment.
+
+For future app deployments to p, follow the [rollout guide](docs/ROLLOUT.md).
+The script mirrors working files and may delete
+remote-only files other than its media/log/secret/ACME exclusions. Initial
+provisioning/deployment does not start a personal browser endurance run; install
+the local diagnostic collector in p and choose its output folder separately.
+Per-site statistics/report-viewer credentials remain unconfigured; they are not
+copied from m or t. No test report email was sent. Deployment evidence is in
+`.amp/in/artifacts/p-provision-20261116/`.
+
 ## Isolated home test site: t.4st.uk
 
 `home-test-t` targets `https://t.4st.uk`, using the existing `home-test` lftp/SFTP
@@ -242,9 +308,12 @@ connection but remote `test-t/` rather than `html/`. Its independent document ro
 is `/var/www/test-t` on player.opt9, not a symlink/alias to m.4st.uk. The default
 target remains `home-test` (m.4st.uk); `all-prod` remains production only.
 
-One-time server preparation is `tools/setup-home-test-t.sh`, copied to player.opt9
-and run there with interactive sudo. It refuses existing new-site paths, uses the
-existing protected Certbot DNS-01 configuration for a separate t.4st.uk certificate,
+One-time server preparation remains `tools/setup-home-test-t.sh`, now a
+compatibility entry point for `setup-home-test.sh t`. Copy **both scripts into
+the same directory** on player.opt9 and run the t entry point there with
+interactive sudo, or use the generic script directly. It refuses existing
+new-site paths and uses the protected Certbot DNS-01 configuration for a separate
+t.4st.uk certificate,
 adds only `/etc/apache2/sites-available/t.4st.uk.conf` and a certificate-scoped
 renewal hook, configtests and gracefully reloads Apache. It does not restart
 Apache/Node, edit existing vhosts, change firewall/DNS routing, or change sudo
@@ -258,8 +327,7 @@ The shared repository `streams/proxy-config.json` uses
 These accept the t origin without changing any proxy. The t target deploys this
 list and excludes `.well-known/` from replacement/deletion, alongside the shared
 media/log/secret exclusions. Other remote-only files can be deleted by a mirror.
-Future explicit deployment is `./tools/deploy.sh home-test-t`; review the working
-tree first because this script mirrors working files, not just a commit.
+For future app deployments to t, follow the [rollout guide](docs/ROLLOUT.md). The script mirrors working files, not just a commit.
 
 Initial setup must use a reviewed isolated payload, not mirror a dirty shared
 checkout wholesale: export the intended committed app, add its required ignored

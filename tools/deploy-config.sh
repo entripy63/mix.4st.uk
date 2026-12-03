@@ -7,6 +7,7 @@ declare -A SERVERS=(
   [prod]="axc"
   [home-test]="home-test"
   [home-test-t]="home-test"
+  [home-test-p]="home-test"
   [namecrane]="sftp://tootorgu78:@uk-shared02.dapanel.net:53667"
 )
 
@@ -15,6 +16,7 @@ declare -A REMOTE_DIRS=(
   [prod]=""
   [home-test]="html"
   [home-test-t]="test-t"
+  [home-test-p]="test-p"
   [namecrane]="domains/toot.org.uk/public_html"
 )
 
@@ -27,11 +29,12 @@ MEDIA_EXCLUDES="-x '\.mp3$' -x '\.m4a$' -x '\.flac$' -x '\.wav$' -x '\.opus$' -x
 
 # All targets deploy the canonical streams/proxy-config.json.
 # Site-specific routing changes are temporary and replaced by the next deployment.
-# The isolated t site and NameCrane still preserve ACME challenge files.
+# The isolated t/p sites and NameCrane still preserve ACME challenge files.
 declare -A MIRROR_COMMANDS=(
   [prod]="mirror -R --delete $MIRROR_EXCLUDES $MEDIA_EXCLUDES"
   [home-test]="mirror -R --delete $MIRROR_EXCLUDES $MEDIA_EXCLUDES"
   [home-test-t]="mirror -R --delete $MIRROR_EXCLUDES $MEDIA_EXCLUDES -x '^\.well-known/'"
+  [home-test-p]="mirror -R --delete $MIRROR_EXCLUDES $MEDIA_EXCLUDES -x '^\.well-known/'"
   [namecrane]="mirror -R --delete $MIRROR_EXCLUDES $MEDIA_EXCLUDES -x '^\.well-known/'"
 )
 

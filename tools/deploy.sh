@@ -1,7 +1,7 @@
 #!/bin/bash
 # Deployment script for mix.4st.uk
 # Usage: ./tools/deploy.sh [target]
-# Targets: prod, home-test, home-test-t, namecrane, all-prod
+# Targets: prod, home-test, home-test-t, home-test-p, namecrane, all-prod
 
 set -e
 
@@ -17,7 +17,7 @@ if [ ! -f "$CONFIG" ]; then
 fi
 
 # Valid targets
-VALID_TARGETS=("prod" "home-test" "home-test-t" "namecrane" "all-prod")
+VALID_TARGETS=("prod" "home-test" "home-test-t" "home-test-p" "namecrane" "all-prod")
 TARGET="${1:-home-test}"
 
 # Safety gates (set SKIP_DEPLOY_CHECKS=1 to bypass in emergencies)

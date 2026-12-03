@@ -60,8 +60,8 @@ Production routing is unchanged. Free-tier CPU suitability and long-duration
 reliability are still open questions; short successful playback is not approval
 to replace Deno. See the [candidate notes, tests and rollback instructions](../tools/cloudflare-candidate/README.md).
 
-Deploy application and preset changes for testing with `./tools/deploy.sh home-test`.
-It runs lint, regenerates the stream manifest/search index without rewriting the
+For ordinary application/preset test deployment and the separate browser handover, follow [ROLLOUT.md](ROLLOUT.md).
+The deployment script runs lint, regenerates the stream manifest/search index without rewriting the
 mixes index, cache-busts player.html, and mirrors changed site files to the home
 bookmark's `html/` directory. Local `.amp/` artifacts are excluded. The home
 target now uploads the shared `streams/proxy-config.json`, as all targets do.
@@ -70,7 +70,7 @@ On 19 October, Deno was removed from the test-only list to rehearse its
 retirement. The existing Cloudflare Worker was subsequently removed from that
 list to avoid a second failure delay for the known exceptions. Both named and
 raw-IP URLs then tried candidate → home. Production and overnight-scanner lists
-are unchanged. Reload the test player to pick up the new list; existing playback
+are unchanged. The test player picks up the new list on reload; existing playback
 does not switch proxies merely because the configuration file changed.
 Deployed Firefox/Chromium checks verified Deno is absent and saved Deno URLs
 are detected as stale and can be re-probed through the current list. They also
