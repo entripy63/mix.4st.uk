@@ -10,7 +10,8 @@
 - DON'T USE `python3 -m http.server 8000` to test locally, too flakey
 - **ESLint**: `npm run lint` — syntax checking, `npm run lint:fix` — auto-fix formatting
 - **Playwright tests (local)**: `npx playwright test --project=chromium --project=firefox` — only Chromium and Firefox work locally; WebKit/iPhone projects require libraries only available on GitHub CI
-- **Playwright tests (CI)**: All projects (Chromium, Firefox, WebKit, iPhone) run on GitHub Actions
+- **Verification**: Hooks run quick lint only. Automatic CI runs offline estimator/controller tests, full Chromium/Firefox suites and focused WebKit smoke checks; manual **Actions → Verify → Run workflow** runs the full four-browser compatibility matrix. See the README's Recommended Workflow Gates.
+- **Secondary-browser failures**: Make one focused diagnostic attempt for WebKit/iPhone-only failures; report unresolved findings and ask before widening compatibility work. Do not turn these failures into an open-ended investigation.
 - ./tools/deploy.sh [target]
 - [ROLLOUT.md](ROLLOUT.md) owns the ordinary current-working-set test-deployment procedure, its approval boundaries and the separate browser/collector handover. Follow it rather than maintaining another procedure here.
 - Targets: `prod` (AXC production), `home-test` (m.4st.uk, remote `html/`; default target), `home-test-p` (p.4st.uk, remote `test-p/`), `home-test-t` (isolated t.4st.uk on the same home server, remote `test-t/`), `namecrane` (player.4st.uk backup candidate, SFTP/53667, remote `domains/toot.org.uk/public_html`).

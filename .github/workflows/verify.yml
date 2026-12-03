@@ -4,12 +4,44 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' && 'manual' || 'automatic' }}
+  cancel-in-progress: true
 
 jobs:
-  verify:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run verify:quick
+
+      - name: Offline estimator and controller tests
+        run: npm run test:unit
+
+  browsers:
+    name: Browsers (${{ matrix.browser }})
     # Playwright 1.59.1 supports Ubuntu 24.04, not the newer ubuntu-latest image.
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["chromium","firefox","webkit","webkit-iphone-13"]' || '["chromium","firefox","webkit"]') }}
 
     steps:
       - name: Checkout
@@ -25,7 +57,7 @@ jobs:
         run: npm ci
 
       - name: Install Playwright Browsers
-        run: npx playwright install --with-deps chromium firefox webkit
+        run: npx playwright install --with-deps ${{ matrix.browser == 'webkit-iphone-13' && 'webkit' || matrix.browser }}
 
       - name: Start virtual audio output
         run: |
@@ -36,17 +68,23 @@ jobs:
           pactl info
           pactl list short sinks
 
-      - name: Run Full Verification
-        run: npm run verify:full:ci
+      - name: Run WebKit smoke checks
+        if: matrix.browser == 'webkit' && github.event_name != 'workflow_dispatch'
+        run: npm run test:e2e:webkit-smoke
+
+      - name: Run browser suite
+        if: matrix.browser != 'webkit' || github.event_name == 'workflow_dispatch'
+        run: npm run test:e2e:ci -- --project=${{ matrix.browser }}
 
       - name: Run Sensitivity Checks
-        run: npm run verify:sensitivity:ci
+        if: matrix.browser != 'webkit' || github.event_name == 'workflow_dispatch'
+        run: npm run test:e2e:sensitivity:ci -- --project=${{ matrix.browser }}
 
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-failures
+          name: playwright-failures-${{ matrix.browser }}
           path: test-results/
           retention-days: 7
           if-no-files-found: ignore

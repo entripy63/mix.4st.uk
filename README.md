@@ -453,22 +453,33 @@ decoding and audio-level assertions remain enabled; existing music sessions,
 volumes and the default output are unchanged. This requires `pactl` and a running
 PulseAudio/PipeWire audio server. Setup fails rather than falling back to speakers
 if that output cannot be created, and removes it when the run finishes. This also
-applies to direct `npx playwright test` runs and the Git hooks.
+applies to direct `npx playwright test` runs.
 
 Quick/full verification commands:
 
 ```bash
 npm run verify:quick
+npm run test:unit
 npm run verify:full
 npm run verify:sensitivity
 ```
 
-CI-only full matrix commands (Chromium + Firefox + WebKit + iPhone WebKit):
+`test:unit` runs the offline reserve-estimator and rate-controller tests without
+launching browsers. `verify:full` and `verify:sensitivity` retain the full local
+Chromium/Firefox suites for explicit use; hooks do not run them automatically.
+
+Full compatibility commands (Chromium + Firefox + WebKit + iPhone WebKit;
+WebKit requires the CI runner's system libraries):
 
 ```bash
 npm run verify:full:ci
 npm run verify:sensitivity:ci
 ```
+
+The focused desktop WebKit check is `npm run test:e2e:webkit-smoke`. It reuses
+three existing Reserve tests for popup/keyboard dismissal, retained event
+inspection and compact controls; it does not replace the full compatibility
+suite or change its assertions.
 
 What is covered:
 
@@ -487,10 +498,10 @@ Notes:
 ## Recommended Workflow Gates
 
 1. Install local hooks once per clone: `npm run hooks:install`.
-2. `pre-commit` hook runs `npm run verify:quick`.
-3. `pre-push` hook runs `npm run verify:full`.
-4. GitHub Actions workflow [`.github/workflows/verify.yml`](file:///home/st/git/mix.4st.uk/.github/workflows/verify.yml) runs `npm run verify:full` for pull requests and pushes to `main`.
-5. GitHub Actions runs `npm run verify:full:ci` and `npm run verify:sensitivity:ci` (full browser matrix including WebKit + iPhone WebKit).
+2. Both `pre-commit` and `pre-push` run `npm run verify:quick` (lint only). Run relevant tests during development rather than repeating the entire browser suite at upload time.
+3. For pull requests and pushes to `main`, [Verify](.github/workflows/verify.yml) runs lint and offline estimator/controller tests once, full Chromium and Firefox suites (including sensitivity checks) in independent parallel jobs, and the three-test desktop WebKit smoke check.
+4. For the full compatibility matrix, open GitHub **Actions → Verify → Run workflow** and select the branch. A manual run executes the full main and sensitivity suites on all four existing browser projects, including desktop WebKit and iPhone-emulated WebKit. All existing tests remain available; comprehensive secondary-browser checks are less frequent, not removed.
+5. Newer runs cancel superseded runs for the same branch or pull request. Manual compatibility runs have a separate concurrency group, so an ordinary push does not cancel one. Let CI finish unattended and use its result rather than repeatedly polling or rerunning it.
 6. `./tools/deploy.sh` now enforces checks before deploy: test targets run quick checks, production runs full checks.
 7. Emergency bypass for deploy checks is available with `SKIP_DEPLOY_CHECKS=1 ./tools/deploy.sh <target>`.
 

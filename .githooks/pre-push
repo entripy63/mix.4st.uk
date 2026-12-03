@@ -5,5 +5,5 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
-echo "🧪 pre-push: running full checks (lint + e2e)..."
-npm run verify:full
+echo "🔎 pre-push: running quick checks (lint); browser suites run in CI..."
+npm run verify:quick

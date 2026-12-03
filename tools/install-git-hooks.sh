@@ -16,4 +16,4 @@ chmod +x "$HOOKS_DIR/pre-commit" "$HOOKS_DIR/pre-push"
 
 echo "✅ Git hooks installed (core.hooksPath=.githooks)"
 echo "   pre-commit: npm run verify:quick"
-echo "   pre-push:   npm run verify:full"
+echo "   pre-push:   npm run verify:quick (browser suites run in CI)"
