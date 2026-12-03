@@ -273,6 +273,79 @@ test('all stations wait for ten seconds directly or through either proxy', async
   }
 });
 
+test('passive arrivals retain body demand, frames and append progress through native Waiting', async ({ page, baseURL }) => {
+  test.setTimeout(60000);
+  const id = `${Date.now()}-app-arrival`;
+  await page.addInitScript(() => {
+    localStorage.clear(); localStorage.setItem('streamsEverInitialized', 'true');
+  });
+  await page.route('**/*', route => {
+    const url = route.request().url();
+    if (url.startsWith(origin + '/') || url.startsWith(baseURL + '/')) return route.continue();
+    if (new URL(url).hostname === 'radio.invalid') {
+      return route.continue({ url: `${origin}/stream?id=${id}&kind=reserve&initial=12` });
+    }
+    return route.abort();
+  });
+  await page.goto('/player.html');
+  await page.waitForFunction(() => liveProbeReady);
+  await page.mouse.click(1, 1);
+  await page.evaluate(() => {
+    window.arrivalFiles = new Map();
+    window.showDirectoryPicker = async () => ({
+      queryPermission: async () => 'granted',
+      getFileHandle: async (name, options) => {
+        if (!arrivalFiles.has(name) && !options?.create) throw Object.assign(new Error('Missing'), { name: 'NotFoundError' });
+        return { createWritable: async () => ({
+          write: async text => { arrivalFiles.set(name, text); }, close: async () => {}, abort: async () => {}
+        }) };
+      }
+    });
+  });
+  await page.addScriptTag({ content: await fs.readFile('tools/diagnostic-collector/collector.js', 'utf8') });
+  await page.evaluate(async () => {
+    await diagnosticCollector.start({ arrivals: true });
+    volume.mute();
+    playStream('http://radio.invalid/live', 'Synthetic arrival test', true);
+  });
+  await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(0.3);
+  const initial = await page.evaluate(() => playbackDiagnostics.arrivals());
+  expect(initial.producers).toEqual({ fetch: 1, vendor: 1 });
+  expect(initial.requests).toHaveLength(1);
+  expect(initial.requests[0].bytes.total).toBeGreaterThan(100000);
+  expect(initial.requests[0].frames.total).toBeGreaterThan(300);
+  expect(initial.decoders[0].verifiedReturns).toBeGreaterThan(0);
+  await expect.poll(() => page.evaluate(() => aud.readyState), { timeout: 18000 }).toBeLessThan(3);
+  const stalled = await page.evaluate(() => playbackDiagnostics.arrivals());
+  expect(stalled.requests[0]['read-start'].calls).toBeGreaterThan(stalled.requests[0]['read-end'].calls);
+  const clock = await page.evaluate(() => aud.currentTime);
+  await page.waitForTimeout(5500); // Let the real collector sample while Waiting.
+  await page.evaluate(() => diagnosticCollector.saveStudy());
+  const waiting = await page.evaluate(() => {
+    const study = JSON.parse(arrivalFiles.get(diagnosticCollector.status().study.lastFile));
+    return Object.fromEntries(study.columns.map((key, i) => [key, study.minutes.at(-1).samples.at(-1)[i]]));
+  });
+  expect(waiting.eligible).toBe(0);
+  expect(waiting.arrival.requests[0].bytes.total).toBe(stalled.requests[0].bytes.total);
+  expect(await page.evaluate(() => aud.currentTime)).toBe(clock);
+  await page.request.get(`${origin}/feed?id=${id}&seconds=1`);
+  await expect.poll(() => page.evaluate(() => playbackDiagnostics.arrivals().requests[0].bytes.total))
+    .toBeGreaterThan(stalled.requests[0].bytes.total);
+  await expect.poll(() => page.evaluate(() => playbackDiagnostics.arrivals().decoders[0]['append-start'].calls))
+    .toBeGreaterThan(stalled.decoders[0]['append-start'].calls);
+  const refill = await page.evaluate(() => playbackDiagnostics.arrivals());
+  expect(refill.requests[0].frames.total).toBeGreaterThan(stalled.requests[0].frames.total);
+  expect(refill.decoders[0]['append-start'].position.readyState).toBeLessThan(3);
+  expect(refill.requests[0].bytes.largestGapMs).toBeGreaterThan(10000);
+  expect(await page.evaluate(() => aud.playbackRate)).toBe(1);
+  expect(JSON.stringify(refill)).not.toMatch(/radio\.invalid|blob:|metadata|channelData/);
+  await page.request.get(`${origin}/feed?id=${id}&seconds=4`);
+  await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(clock + 0.2);
+  await page.evaluate(() => diagnosticCollector.stop());
+  expect(await page.evaluate(() => playbackDiagnostics.arrivals())).toBeNull();
+  await page.evaluate(() => streamStop());
+});
+
 test('station compensation survives native starvation and a forced MSE restart, but not station selection', async ({ page, baseURL }) => {
   test.setTimeout(50000);
   // Advance only the actuator's scheduling clock. The real media element,
@@ -394,7 +467,7 @@ test('buffered frame-matched reconnect preserves sampler continuity through actu
   await page.evaluate(() => streamStop());
 });
 
-for (const mode of [false, true]) test(`reserve recovery uses native MSE with ${mode === 'automatic' ? 'automatic test-site setup and reporting' : mode ? 'conditional refinement enabled' : 'a captured baseline'} without reconnecting`, async ({ page, baseURL, browserName }) => {
+for (const mode of [false, true, 'automatic']) test(`reserve recovery uses native MSE with ${mode === 'automatic' ? 'automatic test-site setup and reporting' : mode ? 'conditional refinement enabled' : 'a captured baseline'} without reconnecting`, async ({ page, baseURL, browserName }) => {
   test.setTimeout(45000);
   const automatic = mode === 'automatic', refine = mode !== false;
   // The synthetic public origin talks only to a loopback stream server.
