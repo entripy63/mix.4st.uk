@@ -1,0 +1,698 @@
+# Manual MSE rate control
+
+This guide describes repository behaviour, not the version deployed or loaded
+in a listening tab. Use [ROLLOUT.md](../../docs/ROLLOUT.md) for a separately
+authorised deployment and handover. Historical trial notes are not instructions
+for current sessions.
+
+## Current local test-site defaults
+
+On exact hostnames **m.4st.uk, p.4st.uk and t.4st.uk**, new supported native-MSE playback automatically arms rate control and enables **reserve recovery with refinement**. It starts at 0ppm; it does not assume −200ppm or restore a learned baseline across reload. Capability, pitch-off, unit-rate, health and observation-continuity guards remain. Visibility is diagnostic context, not a control interlock; healthy background playback can acquire its reference, recover and refine. Production, backup, localhost and other hosts stay opt-in. Already loaded pages retain their own implementation.
+
+Manual `arm()`, successful `correct()`/`compensate()`, `normal()`, `disable()` or `recovery(false)` disable automatic startup for the loaded page. An explicit override is not silently undone on the next station or restart. See [ROLLOUT.md](../../docs/ROLLOUT.md) for the simplified default handover; the console instructions below describe deliberate manual operation.
+
+Collector 6 uses plain `await diagnosticCollector.start()` for 12-hour reports with arrivals enabled. MR reports include controller status/events; each accepted refinement requests an extra MR+RS save without a separate manual controller export. `await diagnosticCollector.save()` checkpoints both, and `await diagnosticCollector.stop()` saves both before stopping collection. Neither controls playback.
+
+The console API is `streamRateControl`, without an alias for the former trial
+name. Arming requires MediaSource, `preservesPitch` capability and healthy
+native-MSE activation, not a browser-family/version check. Pitch preservation
+is fixed off before playback; arming never toggles it during playback.
+
+Same-station waits, pauses, reconnections and decoder replacements retain the
+last applied correction. Another station or reload clears it; unfinished ramp
+targets are not treated as applied. There is no `halve()`, `double()`, `slower()`,
+`faster()`, `auto()`, `rebuild()` or `cancel()` API, nudge queue or five-minute
+manual-correction schedule.
+
+The actuator in `stream-player.js` supports automatic test-site startup and explicit manual operation elsewhere. The passive reserve visualiser supplies a slope/nominal-balance estimate for manual compensation. Reserve recovery uses reserve level, not that estimate.
+There is no command queue, silence detector, metadata rescheduling, extra stream
+request, persistence or listener settings UI.
+The universal ten-second startup request is independent of rate control.
+
+> **For manual operation outside automatic test-site startup:** call `streamRateControl.arm()` either
+> while fully stopped before startup, or during healthy native-MSE
+> playback at 1× with pitch preservation already off. Arming does not queue a
+> correction or enable automation. Check for `phase: "active"` before issuing
+> control commands. Paused, starved, seeking, incompatible or non-unit playback
+> is refused; do not bypass the guard or change pitch mode during playback.
+
+## Reserve-only recovery
+
+For manual operation, explicitly opt in with `streamRateControl.recovery()` during healthy
+native-MSE playback **after the chosen manual baseline has settled**. It captures
+that actual rate as its baseline. For a separately agreed −200ppm trial, first
+arm, apply `correct(-200)` once from 1×, wait for `actual === target`, then enable
+recovery. Do not apply those instructions to an existing listener without an
+agreed handover. This candidate does not automatically choose −200ppm for every
+output device or start automation merely because manual rate control is armed.
+
+| Condition | Action |
+| --- | --- |
+| First continuous healthy minute after enabling, or after fresh native-MSE buffering, at the settled mode target | Capture median reserve as S; full 60s span, at least ten readings, gaps no larger than 15s and advancing native playhead. No entry/exit credit from this minute. |
+| Reserve below max(S − 2s, 0.75S) continuously for five minutes | Slew to −500ppm total. |
+| Recovery reserve at or above S continuously for 30s | Slew back to the captured baseline. |
+
+Sampling is every five seconds on the existing one-second actuator timer. Both
+targets use the existing 4.9ppm/s slew and ±500ppm bound. The estimator, amber
+trace and Remaining correction are not inputs. There is no extra fetch, rebuffer,
+restart or automatic surplus shedding. Ordinary recovery does not learn a baseline;
+the separate experiment below can opt in. Rate recovery is slow:
+300ppm surplus adds only 1.08 seconds/hour under steady supply.
+
+S belongs to the native MSE buffer source (its
+blob URL), not the whole multi-day station session. A fresh source starts a new
+healthy-minute acquisition and replaces S in either direction. Same-source
+pauses, waits and seamless HTTP retries retain S and never adopt ordinary upward
+or downward steps. All interruptions still clear observation/persistence credit;
+incomplete acquisition restarts on interruption.
+
+A fresh source during recovery retains the recovery mode and pending refinement.
+The actuator resumes that mode's target (−500ppm during recovery, otherwise the
+accepted baseline) before collecting the new reference. Until acquisition
+finishes, the old S remains visible with reason `acquiring-reference`, but earns
+no entry/exit credit. After replacement, exit needs a fresh 30 seconds at or above
+the new S; a successful exit consumes pending refinement once. A newly supplied
+buffer may therefore allow recovery to complete without slowly rebuilding to an
+obsolete reserve. This is still not proof that refinement was justified.
+
+An interrupted ramp is not assumed to have completed. Changing selected station
+clears reference and ownership; reload/new tab starts fresh. Large reserve steps
+alone never rebase S. Each `reserve-reference` report event includes the previous
+reference as well as its replacement. Missing ranges, frozen/backward clocks and sample gaps over 15 seconds earn no persistence or acquisition credit. Hidden playback with timely, advancing observations qualifies normally; hide/show alone does not reset timing or invalidate refinement.
+Unsupported playback remains outside control. An unattainable reference stays
+visible; no timeout silently replaces it or increases the rate authority.
+
+`streamRateControl.status().recovery` exposes enabled/mode, baseline ppm, S,
+entry threshold, acquisition time, pending elapsed seconds and suspension reason.
+`report()` includes that status and bounded reference/target-transition events.
+While recovery is enabled and its mode
+is recovery, the **Remaining correction** headline stays visible with its normal
+fresh/previous indication. While automatic recovery is enabled, it now expresses
+remaining correction relative to the **normal learned baseline**, not the temporary
+recovery rate. For a −200ppm balance target, −500ppm recovery and −100ppm baseline,
+it reads −100ppm, not +300ppm. The actual fitted rate is accounted for; no fixed
+500ppm subtraction is assumed. With recovery disabled it remains relative to the
+fitted element rate as before. The measured reserve slope is unchanged.
+
+`reserveView.estimate()` exposes `remainingCorrectionPpm` and its
+`correctionBaseRate` alongside the unchanged absolute `nominalRate` and fitted
+`baseRate`. Only currently available evidence gets these values. Rate changes
+start a new section but retain supported normalized history. A previous display retains its original
+correction/reference rather than being rebased from stale evidence. Automatic
+refinement now uses this same normalized calculation at recovery completion,
+with a fixed amber source and growing/up-to-six-hour history independent
+of display controls, as described below.
+
+The value describes balance, not a recovery instruction.
+Fresh baseline-relative estimates are plotted during recovery as well as normal
+playback. Recovery itself no longer suppresses the correction trace. Rate changes
+and unavailable/relearning evidence still leave gaps; remembered previous values
+are never plotted as new observations. The checkbox choice, visible-trace ppm
+scaling and ±900ppm cap are retained. This does not affect rate control.
+Dashed blue Rate imbalance shows the absolute balance target relative to 1×,
+without subtracting the baseline. MR exports include controller events under
+`rateControl`; collector 6 requests an extra MR+RS save after each accepted refinement.
+
+`recovery(false)` suspends new automatic decisions, retaining S and leaving the
+accepted rate target/ramp in place. Successful `correct()`/`compensate()`, `normal()`
+and `disable()` also suspend automatic ownership. Existing overlap guards remain:
+a manual correction is refused during a ramp; `normal()`/`disable()` can release
+it. To deliberately resume automation, first return to the captured settled
+baseline, then call `recovery()`; S is retained, not silently recalibrated. A
+baseline already at −500ppm is refused because it leaves no recovery authority.
+
+Validation uses synthetic feedback and local encoded MP3/ICY endpoints only.
+Deployment, browser/collector handover, audible acceptance and natural endurance
+behaviour remain separate. The current design and model evidence are in
+[Reserve threshold control](https://ampcode.com/artifacts/reserve-threshold-control-1e77170d-7f3d-4d5c-af54-ddc6d2415f96).
+
+## Experimental recovery-baseline refinement
+
+Automatic m/p/t startup enables this experiment by default. For manual operation, enable reserve recovery with
+`streamRateControl.recovery(true, { refine: true })` after the manual baseline
+has settled. Plain `recovery()` starts without refinement on a new session;
+repeated calls preserve the existing refinement choice. This does not update
+running pages or enable learning merely because recovery is already enabled.
+
+Decide once at successful recovery
+completion using fresh, settled **normalized Remaining correction**, replacing the
+separate pre-entry direction snapshot/veto. The automatic estimate uses amber
+pre-append low and growing history capped at six hours, through the shared
+`reserveView.estimate('amber')` calculation. The display now uses the same fixed
+six-hour cap, with no separate Trend window control. The graph's visibility,
+trace checkboxes, diagnostic source override and historical view cannot change learning.
+
+The shared estimate fits one
+normalized slope with a free level for each accepted section. Confirmed level-only
+steps and known controller rate changes retain mature history, capped at six hours.
+Actual rate writes are recorded synchronously in the media clock, including ramps;
+normalization integrates d(media)/actualRate rather than substituting wall time.
+The white filtered trace stays section-local; no filter averages across edges.
+Confirmed history also survives
+supported same-station retries, owned decoder replacements and missing-data gaps.
+Unclassified missing input has a non-renewable 120s validation deadline. Known
+replacements may reset level and media-clock origin, never integrate across the
+outage, and require validated native programme playback, 60s of stable resumption,
+the ordinary confirmation hold and one newly confirmed minute before reuse.
+Retained-history resumption feeds
+candidate observations during that 60s readiness check, overlapping the analyser's
+existing first-minute exclusion instead of running the two minutes consecutively.
+The gap remains unavailable and retains replacement permissions until readiness
+finishes. Failed readiness or a repeated named interruption discards only the
+candidate tail, without extending the original missing-input deadline. The 180s
+publication hold and fresh confirmed minute remain unchanged.
+Outage, startup placeholder and refill data contribute no fitted support. No gap
+interpolation is used. Old evidence expires after six real hours, including while
+input is missing. Deliberate pause/stop, unrelated source/player changes,
+unsupported playback and unexplained clocks/rates still invalidate analysis.
+Long history may lag a genuine slope change;
+stability is not a ±25ppm accuracy guarantee.
+
+While a recovery has pending
+refinement, the controller checks the same qualifier every five minutes and
+remembers one passing decision for at most ten real minutes. Nothing is applied
+early. At completion, a fresh decision always takes precedence; only an
+unavailable estimate through an explicitly supported gap can use that remembered
+pass. Available but unsettled, unstable or non-depleting evidence cannot be
+overridden. Held samples, retries and status reads do not renew approval, and
+missed checks are not backfilled. Changed evidence identity/baseline, unsupported
+gaps, contrary qualified evidence and explicit cancellation invalidate it.
+Supported automatic same-station interruptions can retain it without retaining
+health/reference persistence. Completion consumes it once, through the same
+graduated steps and authority caps, without a delayed exit or catch-up check.
+
+Qualification requires an available fit with at least thirty minutes of
+within-section observations and recent estimate updates from the same evidence
+continuity and normal baseline. The five-second controller sampling path records
+at most one update per minute, backed by advancing confirmed observations;
+held values and unavailable intervals earn no updates. Records age normally,
+including during analysis gaps, within the rolling thirty-minute window.
+Require at least twenty-three
+supported minutes across an envelope of at least twenty-nine minutes, with a
+range including the current estimate of at most 50ppm. Support is the sum of
+intervals between advancing records, clipped to the rolling thirty-minute window;
+intervals crossing unavailable input earn no time. One preceding boundary record
+is retained only to clip the oldest supported interval, never to add out-of-window
+time or affect update count/spread. An isolated resumed record earns no interval,
+and the current unconfirmed tail is not extrapolated.
+Inter-update holes over ninety seconds are allowed only when explicitly supported
+by the analyser's confirmation/section-boundary or validated interruption handling.
+The latest update must still be within ninety seconds of qualification, the estimate
+must currently be available, and raw input must remain fresh within fifteen
+seconds. The normal
+180s confirmation hold remains. Repeated or prolonged gaps can still fail the
+supported-duration/envelope requirements; unsupported interruptions and baseline changes clear
+support.
+Completion diagnostics now include continuity, section count and supported-gap
+count. Recovery entry/exit thresholds, graduated tiers and authority are unchanged.
+
+The current normalized deficit (negative Remaining correction) chooses the step:
+more than 150ppm requests −100ppm; more than 75ppm requests −50ppm; more than
+25ppm requests −25ppm; otherwise none. Exact 150/75/25ppm belong to the smaller
+step, with sub-microppm roundoff removed before comparison. Compare against the
+baseline being returned to, not the temporarily slowed recovery rate or a
+second fixed 500ppm subtraction. Near-balanced/rising or unsettled evidence
+withholds refinement without delaying exit or scheduling catch-up. An unavailable
+completion can use only the bounded provisional exception above.
+The first recovery may qualify after earning sufficient support.
+
+`status().recovery.provisionalQualification` exposes the remembered check,
+`sampleMs`, `expiresAt`, `qualificationAgeSeconds` and `expired`, separately from
+the final `refinementQualification`. `provisionalReason` explains a cleared pass.
+Final decisions identify `decisionSource` (`fresh` or `provisional`) and
+`completionMs`; provisional decisions preserve the original qualification `ms`
+and include `provisionalAgeSeconds`. Their `ageSeconds` is the underlying sample
+age at completion. Ten minutes since qualification can mean roughly thirteen
+minutes since the underlying sample because of confirmation lookahead. These
+fields are included in the existing report, with no new collector or toast.
+Controller events keep their `ms` at completion/application time and carry the
+original check time separately as `qualificationMs`, preserving event chronology.
+
+Nothing changes the baseline at entry. Entry threshold, five-minute persistence,
+S, −500ppm recovery target, thirty-second exit persistence and 4.9ppm/s slew are
+unchanged. Ordinary recovery remains reserve-only and does not need a slope.
+
+Learning stops at 300ppm below the initially captured baseline, or −475ppm
+absolute, whichever is reached first. The latter retains at least 25ppm of
+additional slowing authority for recovery; a final step can therefore be smaller
+than 25ppm. An initial baseline already below −475ppm is not sped up or refined.
+There is no automatic upward adjustment or localStorage persistence.
+
+The refinement opportunity is armed at recovery
+entry and retained across same-station waits, pauses, retries/reconnections,
+decoder changes, missing reserve, frozen/backward clocks and stale samples.
+All interruptions clear health-observation and exit-persistence credit. Supported
+same-station gaps retain real settling records provisionally; unavailable time
+earns none, and the estimate must validate resumed playback before reuse. Failed
+validation, hard faults, deliberate pause/stop or a changed evidence continuity,
+measurement source or normal baseline discard settling support. Accepted section,
+rate and reference changes alone do not. Healthy playback must earn fresh support to refine,
+but only the normal fresh thirty seconds above the reference to complete recovery.
+Successful completion consumes the decision once, whether applied or withheld.
+Manual commands, explicit recovery/refinement opt-out and station changes still
+cancel pending learning; reload discards it. Enabling refinement in an
+already-running recovery does not retroactively qualify it. After a settled
+return, a later recovery entered with refinement enabled can qualify.
+Accepted baselines survive same-station restarts without renewing the 300ppm
+budget; station changes/reload discard them. Turning refinement off with
+`recovery(true, { refine: false })` retains the accepted baseline and cancels
+pending learning while leaving recovery enabled. `recovery(false)` still suspends
+automatic ownership; resume only at the accepted settled baseline.
+
+**A completed recovery or stable estimate is not proof of clock imbalance.**
+The 50ppm settling range is not an accuracy bound: missed steps, changing noise
+occupancy and genuine changes without a detected boundary can bias or delay the
+long-history estimate. The 25ppm deadband deliberately permits slow residual
+depletion. One-way learning and reversal remain unresolved and unchanged.
+A synthetic steady-deficit model tests feedback, not a real station's balance.
+Test-site defaults remain limited to m/p/t; other hosts stay explicitly opt-in.
+
+`status().recovery` and `report()` expose `initialBaselinePpm`, `baselinePpm`,
+`learnedPpm`, `refinementEnabled`, `refinementPending` and
+`refinementQualification`. During recovery the latter is pending. Completion
+records reason, normalized remaining/nominal ppm, baseline, section IDs, evidence
+age/duration, `supportedMinutes`, `envelopeMinutes`, explanatory settling update
+count/span/spread, requested/applied step, authority
+limiting and resulting baseline in `reserve-refinement-qualified`.
+An accepted change also adds a `reserve-baseline-refined` report event. Controller reports are included in ordinary MR exports; collector 6 requests an extra MR+RS save after refinement.
+No visual control, collector-schema change, deployment or session handover is
+part of this local implementation.
+
+## Historical reserve-protection proposal — superseded
+
+The reserve-only candidate above replaces this earlier design. The following is
+retained as historical reasoning, not current controls or trial instructions.
+
+Steve's proposed policy, recorded on 13 November 2026: **two policy states,
+with stabilise then recover as stages of the active state**. This is a candidate
+for future qualification, not permission to change a running session.
+
+| State | Entry / behaviour | Exit |
+| --- | --- | --- |
+| Inactive: do nothing | Play at 1× while reserve stays above 9s, including reserve above 10s. Do not act merely because the balance estimate is negative. | Enter active protection at 9s or below. |
+| Active: do something | First attempt to stabilise depletion using fresh nominal compensation; assess the response, then add the initial 100ppm rebuilding margin to seek 10s. | At 10s, release correction smoothly back to 1× and return inactive. |
+
+The **9s entry / 10s release** gap is hysteresis. Recovering through 9s does
+not cancel protection; it continues towards 10s. A new cycle begins only after
+release and another fall to 9s or below. Slow cycles are acceptable; this is not
+a tight 10-second setpoint regulator or a policy to shed high reserves.
+
+Keep the **±500ppm absolute bound**, existing slow slew and five-minute review
+cadence. Initially rebuild at nominal balance minus **100ppm**, within those
+same bounds. If authority cannot arrest depletion or rebuild, accept reduced
+loss / less frequent interruptions; do not escalate the limit to chase supply.
+An unconstrained 100ppm surplus gains only about 0.36s/hour. Audible quality and
+useful postponement matter more than eliminating every underrun.
+
+**Refinement: early partial correction, followed by measured adjustment.** The
+first 10s-to-9s descent may include gradual steepening and need not represent the
+later sustained depletion rate. A fresh estimate at entry can therefore
+under-compensate. Its first job is to reduce loss and buy observation time, not
+to predict the eventual slope perfectly. Waiting for a clearer slope at 5s may
+sacrifice reserve unnecessarily; this is a proposed rationale, not a qualified
+claim about every station.
+
+Once protection is active, assess the remaining depletion at the actual applied
+rate after sufficient fresh, eligible steady-rate observations, and refine the
+compensation if warranted. **Do not require another fall to 8s or any whole-second
+threshold before adjusting.** The 9s/10s hysteresis governs entry and release,
+not individual corrections within the active state. Five-minute reviews are
+opportunities to assess evidence, not a requirement to change rate each time;
+noise, estimator lag and post-ramp eligibility still constrain useful updates.
+The existing stabilise-then-rebuild sequence and initial 100ppm margin remain.
+
+A few additional small, slewed corrections may preserve more reserve than one
+late, more accurate correction. Minimising command count is secondary to useful,
+restrained control: avoid chasing noise or repeatedly reversing direction, and
+do not demand perfect cancellation before accepting a useful slowing of loss.
+Steve's initial reports of inaudible manual changes are encouraging, not a
+universal audibility guarantee. The existing authority, slew and review limits
+above remain unchanged. This refinement is documentation only, not implemented
+controller behaviour or permission to change the endurance sessions.
+
+A low reserve warrants attention but does not establish continuing depletion;
+use fresh observations rather than assuming its current slope. Exact threshold
+measurement (raw observation versus a robust value), persistence/debouncing,
+what qualifies as stabilised, and handling unavailable/stale estimates or
+recovery steps remain design/qualification questions. No adaptive fitting or
+new controller logic is authorised by this proposal.
+
+**Current commands do not implement this policy.** Automation has been removed
+locally pending rethinking. The minimum ten fresh steady-rate minutes after a
+ramp is an estimator eligibility rule, not proof that stabilisation has succeeded.
+Five-minute reviews above belong only to this historical proposal, not the
+current manual actuator.
+
+For the current DVR endurance run, Steve's separate manual plan remains to
+consider intervention around **5s or early evening**, leaving time to observe
+balance before recovery. Recording the future 9s/10s policy does not replace
+that plan, start automation, deploy code, or change either player/collector.
+
+## Historical controlled trials (November 2026)
+
+These deployment and proposed-trial notes describe an earlier actuator, not
+current defaults or permission to repeat the handovers. D014's closure and
+current deferred work are maintained in `~/Documents/deferred-tasks.md`.
+
+On 13 November 2026, Steve authorised deployment of the pending app changes to
+both `m.4st.uk` and `t.4st.uk`. Both now serve the same cache-busted candidate,
+including the reserve view/estimator, opt-in actuator/auto/rebuild, ten-second
+DVR startup and accumulated listening timer. All 47 compared app/server files
+byte-matched the candidate on each site. Deployment backups, manifest and
+verification are under `.amp/in/artifacts/rate-trial-deploy-20261113/`.
+Production, services and proxy routing were not changed at that deployment.
+
+Load a **new/reloaded page** to use it; deployment did not reload or control
+personal tabs. The app loads the console API without an extra script paste,
+but rate control defaults off and must be armed while fully stopped, as below.
+The diagnostic collector is still a separate local tool: reinstall its current
+script and start it in each new session, before stream startup when studying
+initial reserve. A native interruption or decoder replacement can cancel rate
+control; it does not rearm automatically.
+
+### DVR startup fallback and station comparisons
+
+Prefer the ten-second DVR startup reserve when it can be acquired promptly.
+If the source cannot provide it promptly, Steve's agreed fallback is to begin
+with the available usable reserve, then use separately enabled compensation
+and gradual rebuilding toward ten seconds. This is a trial policy, not an
+implemented adaptive startup timeout or permission to change either running
+session. Arresting depletion may make a smaller reserve useful while rebuilding;
+it does not guarantee protection from interruptions during that slow climb.
+
+At separately authorised station trials, record time to first playback and
+initial reserve formation before enabling rate control, then assess sustained
+depletion separately. DVR is not established as the worst case for either
+startup reserve or depletion rate. Do not create extra live listeners for this
+comparison without approval.
+
+### Historical proposed MR reserve-formation check
+
+- [ ] Capture Monkey Radio's forward reserve from stream startup, with rate
+  control **off at 1×**, to establish when its roughly 30-second cushion develops:
+  an immediate startup burst, gradual accumulation, or a later reconnection.
+  Have passive recording ready before starting the stream, rather than waiting
+  ten minutes for a slope estimate. Record wall time, media-clock progress,
+  contiguous forward reserve, actual rate and decoder/reconnection boundaries;
+  compare the first seconds/minutes with the subsequent stable playing range.
+  Keep startup/replacement transitions separate from uninterrupted playback.
+  Preserve the evidence before enabling rate control. This check does not
+  authorise deployment, a reload, collector changes or an extra live listener;
+  wait for the separately approved next session. Tracked as D014 in
+  `~/Documents/deferred-tasks.md`.
+
+## Manual arming and eligibility
+
+Supports **capable browsers, native MSE only**, without user-agent restrictions.
+MediaSource and `preservesPitch` support are required; pitch preservation must
+already be off. HTML5 and MediaStream/WebAudio backends are not activated.
+Playback remains at normal speed on unsupported backends. Capability checks
+are not certification of every browser, device or codec.
+
+While playback is stopped (not just a paused existing stream), run:
+
+```js copy Copy Arm Rate Control
+streamRateControl.arm()
+```
+
+Then start the intended stream normally. Alternatively, leave a healthy native
+MSE stream playing at 1× and call the same `arm()` command when ready to enable
+control. The app has already set `preservesPitch=false` at initialisation, for
+mixes as well as streams; arming and stopping never toggle it.
+
+`arm()` makes no media writes, queues no correction and leaves automation off.
+It refuses an existing active/starting/releasing trial, non-unit current/default
+rates or pitch preservation on. For an existing player it also requires playing
+native MSE, readyState ≥3, no pause/seek/end/error or srcObject, and matching
+current/src blob URLs. There must be no existing player for the stopped path.
+Mid-session arming becomes `active` synchronously, so an interruption immediately
+after `arm()` suspends new commands too. Before-start arming waits for the next
+eligible one-second tick once playback starts, and can remain `starting` until
+ready; `disable()` can cancel that wait.
+Arming creates no correction schedule. Same-station interruptions
+resume the existing opt-in trial after healthy supported playback returns;
+a station change disarms it. After explicit disable, a new arm is required.
+This does not change the library's reconnection policy or qualify other backends.
+
+## Console commands
+
+**Arm before controlling:** either arm while fully stopped and start the stream,
+or arm during eligible 1× native-MSE playback. Wait for
+`status().phase === "active"`, then choose a control command. The passive Reserve
+graph/estimates do not prove it was armed. Existing tabs retain their loaded API;
+this guide describes the current repository version.
+
+**Reference only: choose commands individually; do not paste this whole list
+as a script.**
+
+```js
+// REQUIRED: before startup OR during healthy unit-rate native MSE playback:
+streamRateControl.arm()
+
+// If stopped, start normally. Wait for activation, then confirm phase is "active":
+streamRateControl.status()
+streamRateControl.correct(-200)
+streamRateControl.estimate()
+streamRateControl.compensate()
+streamRateControl.normal()
+streamRateControl.disable()
+streamRateControl.report()
+```
+
+- `correct(ppm)` adds a signed relative adjustment
+  to the settled current correction and starts the existing gentle ramp on the
+  next regular tick (within about one second), without a five-minute slot delay.
+  For example, `correct(-200)` from normal targets −200ppm; after that ramp has
+  finished, `correct(25)` targets −175ppm. Another correction during any unfinished
+  rate ramp is refused, never queued. Inputs must be finite numbers; healthy,
+  active native MSE playback is required. The resulting total clamps to ±500ppm;
+  the returned status includes the absolute `target` rate and `limited` flag.
+  Existing interruption safeguards and per-callback slew limits still apply.
+  A 200ppm ramp takes about 41 seconds with regular healthy callbacks, visible or hidden.
+  Known rate writes retain normalized estimate history; a fresh-start fit still
+  needs ten supported minutes and resumption must pass its validation gates.
+- `compensate()` also starts immediately, using a
+  fresh estimate as an absolute target. No correction is scheduled or queued;
+  obsolete scheduling, nudge-size and automation status fields are removed.
+- Targets clamp to **0.9995–1.0005** (±500 ppm). This widens only the absolute
+  envelope, not the slew. One 50 ppm change is
+  0.005%; at nominal supply it changes reserve trend by only **0.18 seconds/hour**.
+  Nothing here rescues near-empty buffers.
+- Healthy ramps change current `playbackRate` at nominal **4.9 ppm/second**,
+  using one-second setters: ≤4.9 ppm per callback and ≤elapsed-time allowance.
+  Setter cost is excluded from credit. Timer delays slow a ramp, never compress
+  missed steps. At 50 ppm a ramp takes about eleven seconds; 500 ppm about103.
+  A full −500→+500ppm reversal takes about205 seconds. None of these changes
+  imply that pitch/tempo differences are inaudible; owner listening is required.
+  These are small discrete steps, not sample-scheduled continuous modulation.
+- `normal()` smoothly targets 1 **immediately**, without
+  waiting five minutes; the trial stays active for further commands.
+  `disable()` also returns smoothly to1 but refuses new corrections and ends the
+  trial at unit rate. Both clear the remembered correction; while suspended,
+  `normal()` clears it at once and `disable()` also disarms the trial. Re-arming
+  is allowed during healthy unit-rate playback or before startup.
+
+## Reserve estimate and explicit compensation
+
+`estimate()` is read-only and does not require arming. It returns the reserve
+view's shared six-hour-capped estimate, independently of the chart's
+History window or whether Reserve is visible. It returns `available: false` with
+a reason until at least ten minutes of confirmed within-section MSE support
+are available. Supported interruptions can reuse older support after the fresh
+resumption gates above. The fit grows up to six hours; shorter observed tails
+are allowed after the ten-minute minimum. Reloads start with no history.
+
+### Console estimate-source selection
+
+`reserveView.estimateSource('amber')` selects pre-append low (the default);
+`reserveView.estimateSource('purple')` selects periodic current reserve.
+`reserveView.estimateSource()` reports the selection. Invalid choices throw
+without changing it. The choice lasts until reload, including across station
+changes; it is not persisted. No new visible control is added.
+
+Switching reuses the already-collected measurement history, clears the previous
+readout, and starts a distinct source-labelled correction-history segment at the
+next sample. Earlier correction points are not recalculated. Trace visibility
+remains independent. The information panel names the source, and inspecting a
+correction point shows its original source and the shared six-hour cap.
+
+Amber uses each retained low's actual observation timestamp and media clock,
+not the later five-second sample clock. Missing fresh append observations make
+the amber estimate unavailable and break its continuous fitting tail; there is
+no fallback to purple or held amber measurement. Both sources now use the same
+experimental joint slope/free-section-level fit, ten-minute supported minimum,
+fixed six-hour cap and playback-continuity guards. A one-minute two-sided
+median/MAD level/impulse gate (factor four, 0.25s floor) quarantines ±30s, with a
+180s receipt hold before publishing, with an explicit unpublished-dependency barrier.
+Missing data and interruptions discard pending tails; only supported same-station
+gaps retain older confirmed evidence under the admission rules above. Frozen or
+unexplained clocks, unowned source/player changes and unknown rate writes remain
+hard faults. Known actuator rate writes retain history through media-clock
+normalization, including suspend/reset/resume writes. A tab visibility change alone
+does not invalidate it. The white Filtered sections
+trace uses one-minute trailing means placed at their mean observation times;
+filtering never crosses a detected boundary. Changing source also selects that
+source's already collected filtered sections, without rewriting correction history.
+Before edge detection, a negative excursion returning within at most thirty
+seconds may be omitted after a one-minute confirmation flank. Flank medians must
+agree within max(0.1s, three robust noise scales), with 80% returning-flank support;
+the departure must exceed max(0.25s, four preceding-flank noise scales). Each flank
+requires eight original observations spanning at least forty-five seconds. No
+positive-excursion omission or interpolation is added. Confirmed omissions retain
+section history. Isolated excursions no longer split a section on their own;
+unless omitted by the negative-impulse rule, they remain noisy observations in
+the within-section fit. Persistent flank-level contrast still splits either step
+direction. Contrast windows retain original coverage requirements and at least
+four non-omitted readings per flank. Retaining a section does not itself grant
+permission to refine; completion-time settling and deficit qualification still apply.
+This preserves longer evidence through bounded noise, not a guaranteed ±25ppm
+error bound: large retained outliers, small missed steps and changing noise
+occupancy can still bias an estimate, especially over short durations.
+Unsupported one-minute filter outputs still leave gaps. Publishing never revises
+previously released points. A three-minute nominal hold can lengthen if a dependent
+decision is not ready; stale estimates are withheld rather than force-published.
+Detection can miss small/noisy edges. The **display** normally uses the same
+amber/growing estimate as completion-time refinement. Explicit diagnostic source
+selection still cannot change refinement's amber input.
+
+The selection affects `reserveView.estimate()`, `streamRateControl.estimate()`
+and a later explicitly invoked `streamRateControl.compensate()`; changing the
+selection itself never changes playback. Automatic reserve thresholds continue
+using their existing native reserve measurement. Refinement explicitly requests
+amber/growing history from the shared estimate calculation, never the display selection.
+Existing running pages gain no command until separately deployed and reloaded.
+
+Available results contain `source` (`purple` or `amber`), `secondsPerHour`, `baseRate`, `nominalRate`,
+`mediaSecondsPerSecond`, `observedMinutes`, `sampleCount`, `sectionCount`,
+`delaySeconds` and `windowMinutes`, plus monotonic `sampleMs` and opaque
+`section`/`segment`/`epoch` basis IDs. `continuity` identifies the retained history;
+`supportedGap` explicitly classifies temporary unavailability. `interruption`
+reports pending gap reason/age/resumption; `retainedHistory` reports retained
+sample count and restart reason/age during fresh confirmation. `invalidation`
+names the most recent hard-clear cause, not a current health assessment.
+Old endpoint-delta
+and minute-median count/scatter fields are removed. Delay is explicit: an available
+estimate describes confirmed evidence, not the still-unconfirmed last three minutes.
+The single six-hour cap offers patient growing history across accepted sections.
+The window is no longer configurable in the UI or the reserve-view estimate API;
+`reserveView.estimate(source)` accepts only an optional diagnostic source.
+A growing fit can lag a recent direction change even while numerically stable;
+the settling test does not remove this limitation.
+The panel's **Remaining correction** is `(nominalRate - correctionBaseRate) * 1e6` ppm,
+while the **ⓘ** details retain the absolute **Balance target** relative to 1×.
+For example, −200ppm applied and −217.8ppm nominal means −17.8ppm remaining,
+not another −217.8ppm nudge. `estimate()` retains the absolute nominal rate
+alongside this normalized value; `compensate()` still uses the unchanged absolute
+rate contract. Automatic refinement uses the normalized value as described above.
+The reserve estimator is a public read-only primitive at `reserveView.estimate()`;
+it accepts only an optional source (`'amber'` or `'purple'`) without changing
+the selected display source. There is no configurable estimate window.
+It fits a common normalized slope using within-section covariance and variance,
+with independent levels for accepted level/rate sections. Between-section level
+differences contribute no slope leverage; known ramps need not restart history.
+A command still checks live source/readiness/rate as well as the last sample.
+Correlated noise, missed edges and changing supply can produce a misleading
+nominal rate. Reserve thresholds do not use the estimate; refinement uses its
+explicit fixed-source/window request and completion-time settling gate above.
+
+Normalization integrates advancing media time divided by actual playback rate.
+The fitted quantity is reserve plus media progress minus this unit-rate clock;
+its slope against that clock gives nominal balance relative to 1×. It accounts
+for non-unit rates and known ramps without substituting wall time. The result is
+an **absolute playback rate**, not a ppm nudge from the current target. It balances
+the measured trend only under the local linear-actuator/unchanged-supply model;
+it does not rebuild lost reserve by itself or prove producer/consumer clock drift.
+
+`compensate()` requires the existing armed/active MSE trial, healthy playback,
+a settled rate and a fresh usable estimate at invocation. It immediately sets
+an **absolute target**, clamped to ±500ppm, using the existing <5ppm/s ramp.
+Its local report event retains the requested rate, slope, observation duration
+and basis IDs. An unavailable estimate or unfinished ramp refuses the request;
+the existing target is unchanged. There is no deferred execution or old-fit queue.
+Lifecycle gates remain; visibility alone does not invalidate healthy playback.
+A known ramp retains normalized fitting history, but a new manual compensation
+still requires the actuator to have settled. This is one manually requested
+action, **not periodic correction or an automatic controller**.
+
+## Lifecycle and scheduling safety
+
+The following describes the repository's station-scoped implementation.
+Loaded pages retain their own version until a separately approved handover.
+
+`defaultPlaybackRate` remains **1 throughout**. On a new native MSE source, the
+remembered current rate is restored only after supported, healthy playback is
+verified; it is not inherited blindly through the media element's default.
+
+The selected playlist URL identifies the station, or the unwrapped endpoint
+when there is no playlist. Labels, proxies and blob/decoder identities do not
+identify stations. Selecting a different station clears correction and disarms
+control, even before playback starts. Only the current station
+is remembered in memory; switching away and back does not recall a preset,
+and reload discards correction. Supported m/p/t playback can then automatically
+enable control anew at 0ppm; other hosts remain opt-in.
+
+Pause, seek, native waiting, ending/error, decoder/source replacement and stop
+suspend control without forgetting the last applied correction. Unsupported
+backends or invalid pitch/rate conditions suspend its application at 1× until
+supported healthy playback returns. Stop detaches the timer and restores 1× so
+mix playback cannot inherit the rate; restarting the same station restores its
+correction. Native waits hold the current rate. Unfinished ramps are discarded;
+the held correction is the
+actual applied rate, not an uncompleted target. Explicit normal/disable clears
+remembered compensation instead of restoring it after recovery.
+
+A suspended trial accepts no new rate commands. It resumes after supported
+healthy playback returns, including replacement MSE sources. Estimator guards
+exclude faulty/outage observations; supported interruptions can retain confirmed
+sections after validation without fitting across an outage.
+The ±500ppm limit, normal healthy-playback slew and media capability checks remain.
+Pitch preservation stays off from app startup; the actuator never toggles it.
+Do not call internal `prepare`, `watch`, `stop` or `selectStation` hooks manually.
+
+Visibility alone does not hold ramps, smooth release, reference acquisition, recovery or refinement. Hidden playback qualifies while its observations remain timely and its media clock advances. Actual gaps over 15 seconds, missing reserve and non-advancing clocks reset recovery evidence; the last accepted reference/baseline remain. Every callback receives at most one second's slew credit, so throttling slows a ramp rather than causing a catch-up jump. Visibility remains in diagnostics. This does not disable browser throttling: Steve's tested workaround is to leave the app unmuted and silence outside the browser, rather than combining hidden playback with app mute.
+
+## Evidence and privacy
+
+`report()` returns an in-memory, bounded **512-event** local study with sequence
+numbers, monotonic/media times, command/reset records, targets and actual
+rate changes. `discardedEvents` counts overwritten entries. Save it deliberately
+before closing/reloading or before old entries rotate out. Ordinary diagnostic reports now include it under `rateControl`, subject to their existing size limit; trimmed controller events increase `discardedEvents`. The actuator itself does not upload, write files or persist across reload. Collector 6 handles local automatic refinement exports. No URL, metadata, audio or arbitrary library message is included in controller events.
+
+Existing RS sampling observes actual rates and native rate-change boundaries,
+but not targets or command intentions. During
+ramps its same-rate segment eligibility deliberately fragments; don't fit a
+constant-rate source slope across them. One setter/second avoids doubling native
+rate events via default-rate updates, but the collector's existing 120-markers/
+minute cap can still lose events during combined recovery/flooding; inspect its
+explicit loss counters. Five-second samples are not sample-accurate output proof.
+Already installed collectors are not updated by repository changes. Install the
+current version only at a separately agreed handover.
+
+Contract checks: `node --test tools/manual-stream-rate/actuator.test.mjs`.
+The station-scoped regression fails against the frozen pre-change actuator
+because an interruption changes −200ppm to 1×. Updated checks cover both signs,
+±500ppm, unfinished ramps/commands, same-station restarts, proxy/endpoint changes,
+unsupported backends, immediate relative/absolute corrections and explicit clearing. The real
+Chromium recovery case in `tests/stream-recovery.spec.js` uses only loopback
+synthetic audio and an isolated actuator scheduling clock: it retains −200ppm
+through native starvation/resumption and a real replacement MSE source, then
+clears it on station selection without starting the new station. Native media
+and library recovery clocks are not accelerated. Logs are under
+`.amp/in/artifacts/overnight-review-20261117/station-rate-*.log`.
+
+Local startup pitch-off and supported mid-session arming qualification is in
+`.amp/in/artifacts/startup-mid-session-arm/README.md`, with exact final-source
+captures under `final/`. No activation content jump was detected in the tested
+programme; this is not a universal inaudibility or deployment claim. The broad
+suite's four historical stale 4s scale-selector failures and successful temporary
+3s replays are recorded there; those records describe that validation snapshot,
+not the current test result.
+Native-output and recovery evidence is recorded in the thread's buffering
+assessment and `.amp/in/artifacts/manual-actuator/`. The wider ±500ppm envelope
+has separate native tone/reversal/unit-release/starvation-reset evidence in
+`.amp/in/artifacts/rate-500/README.md` (six silent captures at 44.1/48kHz,
+actual five-minute slots; no new native PCM-handoff or musical-inaudibility claim).
+Synthetic qualification does not establish musical inaudibility, live DVR
+benefit, 75-hour endurance or
+gapless PCM handoff. A later owner listening test and explicit narrow deployment/
+new-session approval remain separate gates.

@@ -17,6 +17,86 @@ const playbackDiagnostics = (() => {
   let lastTime = null;
   let progressAt = 0;
   let silentAt = null;
+  let silenceEpisode = null;
+
+  // Opt-in numeric pipeline evidence. Separate from the incident recorder:
+  // high-frequency progress never persists storage or records audio/metadata.
+  let arrivalState = null;
+  let arrivalSources = new WeakMap();
+  const arrivalProducers = { fetch: 0, vendor: 0 };
+  function arrivalProducer(name, version) {
+    if (name in arrivalProducers) arrivalProducers[name] = version;
+  }
+  function captureArrivals(enabled) {
+    arrivalSources = new WeakMap();
+    arrivalState = enabled ? { version: 1, sinceMs: performance.now(),
+      requests: [], decoders: [], droppedRequests: 0, droppedDecoders: 0, nextDecoder: 0 } : null;
+  }
+
+  function arrival(stage, detail) {
+    if (!arrivalState || !['headers', 'bytes', 'read-start', 'read-end', 'read-error',
+      'frames', 'append-start', 'append-return'].includes(stage)) return;
+    const ms = performance.now();
+    const append = stage.startsWith('append-');
+    let id = detail.request;
+    if (append) {
+      if (!arrivalSources.has(detail.source)) arrivalSources.set(detail.source, ++arrivalState.nextDecoder);
+      id = arrivalSources.get(detail.source);
+    }
+    if (!Number.isInteger(id) || id < 1) return;
+    const list = append ? arrivalState.decoders : arrivalState.requests;
+    let lane = list.find(item => item.id === id);
+    if (!lane) {
+      if (list.length === 4) {
+        list.shift();
+        arrivalState[append ? 'droppedDecoders' : 'droppedRequests']++;
+      }
+      lane = { id, sinceMs: ms };
+      list.push(lane);
+    }
+    if (detail.attempt !== undefined) lane.attempt = detail.attempt;
+    if (stage === 'read-end' && detail.done) lane.endedMs = ms;
+    if (stage === 'read-error') lane.failedMs = ms;
+    let position;
+    if (append) {
+      const audio = detail.audio, media = audio.currentTime, ranges = audio.buffered;
+      let end = null;
+      for (let n = 0; n < ranges.length; n++) {
+        if (ranges.start(n) <= media && media <= ranges.end(n)) { end = ranges.end(n); break; }
+      }
+      position = { ms, media, end, readyState: audio.readyState,
+        updating: detail.buffer.updating };
+      if (stage === 'append-return') {
+        lane.verifiedReturns = (lane.verifiedReturns || 0) + (detail.verified ? 1 : 0);
+        lane.failedReturns = (lane.failedReturns || 0) + (detail.failed ? 1 : 0);
+      }
+    }
+    const progress = lane[stage] ||= { calls: 0, total: 0, firstMs: ms, lastMs: ms, largestGapMs: 0 };
+    progress.largestGapMs = Math.max(progress.largestGapMs, ms - progress.lastMs);
+    progress.lastMs = ms;
+    progress.calls++;
+    progress.total += detail.count || 0;
+    if (position) progress.position = position;
+  }
+
+  function arrivalRead(reader, request) {
+    if (!arrivalState || !Number.isInteger(request)) return reader.read();
+    const capture = arrivalState;
+    arrival('read-start', { request });
+    return reader.read().then(result => {
+      if (arrivalState === capture) arrival('read-end', { request, count: result.value?.byteLength || 0, done: result.done });
+      return result;
+    }, error => {
+      if (arrivalState === capture) arrival('read-error', { request });
+      throw error;
+    });
+  }
+
+  function arrivals() {
+    if (!arrivalState) return null;
+    const { nextDecoder, ...snapshot } = arrivalState;
+    return JSON.parse(JSON.stringify({ ...snapshot, producers: arrivalProducers }));
+  }
 
   function safeUrl(value) {
     if (!value) return null;
@@ -131,6 +211,11 @@ const playbackDiagnostics = (() => {
           const pcm = messages.find(message => /^Synchronized old and new request with \d+(\.\d+)?% confidence\.$/.test(message));
           if (pcm) { details.sync = 'pcm'; details.confidence = Number(pcm.match(/\d+(\.\d+)?/)[0]); }
           if (messages.some(message => message === 'Unable to sync old and new request.')) details.sync = 'failed';
+          const later = messages.find(message => /^Later-frame CRC recovery skipped [1-9]\d{0,3} incoming frames\.$/.test(message));
+          if (details.sync === 'frames' && later) {
+            const skippedFrames = Number(later.match(/\d+/)[0]);
+            if (skippedFrames <= 8192) Object.assign(details, { crcPath: 'later', skippedFrames });
+          }
         }
         // State events fire before the library's state getter is updated;
         // their event type identifies the target state, not playback.libraryState.
@@ -139,9 +224,29 @@ const playbackDiagnostics = (() => {
     });
   }
 
-  function milestone(phase, { attempt = generation, httpStatus, mediaType, bufferSeconds } = {}) {
+  function milestone(phase, { attempt = generation, httpStatus, mediaType, bufferSeconds, starvationMs,
+    trigger, waitCount, waitingMs, windowMs, retryCount, retryDelayMs, recoveryMs, episodeMs, remainingMs, outcome } = {}) {
     if (['fetch-start', 'fetch-error', 'fetch-headers', 'fetch-first-byte'].includes(phase)) {
       transition(phase, { attempt, httpStatus });
+    }
+    const recovery = {
+      ...(['continuous', 'short-waits', 'repeated-waits', 'stalled-wait'].includes(trigger) ? { trigger } : {}),
+      ...(Number.isFinite(waitCount) ? { waitCount: Math.round(waitCount) } : {}),
+      ...(Number.isFinite(waitingMs) ? { waitingMs: Math.round(waitingMs) } : {}),
+      ...(Number.isFinite(windowMs) ? { windowMs: Math.round(windowMs) } : {}),
+      ...(Number.isFinite(starvationMs) ? { starvationMs: Math.round(starvationMs) } : {}),
+      ...(Number.isInteger(retryCount) ? { retryCount } : {}),
+      ...(Number.isFinite(retryDelayMs) ? { retryDelayMs: Math.round(retryDelayMs) } : {}),
+      ...(Number.isFinite(recoveryMs) ? { recoveryMs: Math.round(recoveryMs) } : {}),
+      ...(Number.isFinite(episodeMs) ? { episodeMs: Math.round(episodeMs) } : {}),
+      ...(Number.isFinite(remainingMs) ? { remainingMs: Math.round(remainingMs) } : {}),
+      ...(['not-started', 'deadline', 'episode-deadline', 'request-limit', 'restart-failed'].includes(outcome) ? { outcome } : {})
+    };
+    if (['patience-restart', 'patience-resumed', 'patience-timeout',
+      'http-retry-scheduled', 'http-retry-start', 'http-resumed', 'http-recovery-stopped'].includes(phase)) {
+      transition(phase, { attempt, httpStatus, ...recovery,
+        ...(Number.isFinite(bufferSeconds) ? { bufferSeconds: Math.round(bufferSeconds * 1000) / 1000 } : {})
+      });
     }
     const startup = startups.find(item => item.attempt === attempt);
     // Retain the first occurrence, not one entry per audio chunk or retry.
@@ -153,6 +258,7 @@ const playbackDiagnostics = (() => {
     if (httpStatus !== undefined) item.httpStatus = httpStatus;
     if (/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(mediaType)) item.mediaType = mediaType;
     if (Number.isFinite(bufferSeconds)) item.bufferSeconds = Math.round(bufferSeconds * 1000) / 1000;
+    Object.assign(item, recovery);
     startup.milestones.push(item);
     persist();
     window.dispatchEvent(new CustomEvent('playbackdiagnosticschange'));
@@ -165,7 +271,8 @@ const playbackDiagnostics = (() => {
     while (actions.length && Date.now() - Date.parse(actions[0].at) >= MAX_AGE) actions.shift();
     startups = startups.filter(item => Date.now() - Date.parse(item.at) < MAX_AGE);
     const saved = incidents.map(item => ({
-      ...item, events: item.events.slice(), errors: item.errors.slice(), recovery: (item.recovery || []).slice()
+      ...item, events: item.events.slice(), errors: item.errors.slice(), recovery: (item.recovery || []).slice(),
+      ...(item.silenceEpisodes ? { silenceEpisodes: item.silenceEpisodes.map(episode => ({ ...episode })) } : {})
     }));
     const result = {
       schemaVersion: 1,
@@ -179,6 +286,7 @@ const playbackDiagnostics = (() => {
           return { path: url.pathname.slice(0, 300), version: url.searchParams.get('v')?.slice(0, 100) || null };
         }),
       current: snapshot(),
+      rateControl: typeof streamRateControl === 'undefined' ? null : streamRateControl.report(),
       // Retain the existing primary field for older report consumers.
       incident: saved.find(item => item.attempt === attempt) || saved[saved.length - 1] || null,
       incidents: saved,
@@ -199,6 +307,10 @@ const playbackDiagnostics = (() => {
     // Count UTF-8 bytes, not characters. Trim frozen event histories before the
     // recent timeline so an older fault cannot crowd out recovery evidence.
     while (new TextEncoder().encode(JSON.stringify(result)).length > MAX_BYTES) {
+      if (result.rateControl?.events.length) {
+        result.rateControl.events.shift(); result.rateControl.discardedEvents++;
+        continue;
+      }
       const longest = saved.reduce((a, b) => a.events.length > b.events.length ? a : b, saved[0]);
       if (longest?.events.length) longest.events.shift();
       else if (result.recent.length) result.recent.shift();
@@ -225,7 +337,7 @@ const playbackDiagnostics = (() => {
   }
 
   function problem(reason, { category = null, priority = 1, persistent = false, source = null,
-    attempt = generation, httpStatus = null, errorName = null } = {}) {
+    attempt = generation, httpStatus = null, errorName = null, silence = null } = {}) {
     const now = Date.now();
     const at = new Date().toISOString();
     const failure = {
@@ -252,6 +364,13 @@ const playbackDiagnostics = (() => {
         priority, playback: snapshot(),
         recovery: transitions.filter(item => item.attempt === attempt).slice(-24)
       });
+    }
+    if (silence) {
+      incident.silenceEpisodes ||= [];
+      if (!incident.silenceEpisodes.includes(silence)) {
+        incident.silenceEpisodes.push(silence);
+        if (incident.silenceEpisodes.length > 6) incident.silenceEpisodes.splice(1, 1);
+      }
     }
     incident.lastAt = at;
     const matching = incident.errors.find(item => item.reason === reason && item.category === category &&
@@ -285,10 +404,23 @@ const playbackDiagnostics = (() => {
     } catch { return undefined; }
   }
 
+  function endSilence(recovered = false) {
+    if (silenceEpisode) {
+      silenceEpisode.outcome = recovered ? 'recovered' : 'observation-ended';
+      if (recovered) {
+        silenceEpisode.endedAt = silenceEpisode.lastObservedAt = new Date().toISOString();
+        silenceEpisode.durationMs = Math.round(performance.now() - silentAt);
+      }
+      silenceEpisode = null;
+      silentAt = null;
+      persist();
+    }
+  }
+
   function resetProgress() {
     lastTime = null;
     progressAt = performance.now();
-    silentAt = null;
+    endSilence();
   }
 
   function begin() {
@@ -321,6 +453,12 @@ const playbackDiagnostics = (() => {
         Date.now() - Date.parse(saved.incident.at) >= 0 &&
         Date.now() - Date.parse(saved.incident.at) < MAX_AGE) {
       incidents = saved.incidents || [{ ...saved.incident, attempt: 0, errors: [] }];
+      // A reload cannot establish when an earlier silent episode actually ended.
+      for (const incident of incidents) {
+        for (const episode of incident.silenceEpisodes || []) {
+          if (episode.outcome === 'ongoing') episode.outcome = 'observation-ended';
+        }
+      }
       startups = (saved.startups || []).slice(-6).map(item => ({ ...item, clock: null }));
       generation = Math.max(saved.attempt || 0, ...incidents.map(item => item.attempt));
       actions.push(...(saved.actions || []));
@@ -337,6 +475,7 @@ const playbackDiagnostics = (() => {
       if (type === 'error') problem('media-error');
       record(type);
       // The stream library loops a silent startup clip, emitting constant seeks.
+      if (type === 'emptied' || type === 'pause') endSilence();
       if (type === 'seeking' && !state.isStream) resetProgress();
     }, true);
   });
@@ -348,7 +487,7 @@ const playbackDiagnostics = (() => {
     else if (event.target.closest?.('[onclick^="playPresetStream("]')) record('control:preset-play');
   }, true);
   document.getElementById('volumeSlider').addEventListener('change', () => record('volume'));
-  window.addEventListener('pagehide', persist);
+  window.addEventListener('pagehide', () => { endSilence(); persist(); });
 
   setInterval(() => {
     if (incidents.length && incidents.every(item => Date.now() - Date.parse(item.firstError?.at || item.at) >= MAX_AGE)) clear();
@@ -370,10 +509,19 @@ const playbackDiagnostics = (() => {
     // Silence is only a suspicion: never restart or interrupt playback for it.
     if (advanced && sample.inputRms !== null && sample.inputRms < 0.00001 &&
         sample.volume > 0 && !sample.muted) {
-      if (silentAt === null) silentAt = now;
-      if (now - silentAt >= 30000) problem('silent-audio', { priority: 2, persistent: true });
-    } else silentAt = null;
+      const at = new Date().toISOString();
+      if (silentAt === null) {
+        silentAt = now;
+        silenceEpisode = { startedAt: at, lastObservedAt: at, durationMs: 0, endedAt: null, outcome: 'ongoing' };
+      }
+      silenceEpisode.lastObservedAt = at;
+      silenceEpisode.durationMs = Math.round(now - silentAt);
+      if (now - silentAt >= 60000) problem('silent-audio', { priority: 2, persistent: true, silence: silenceEpisode });
+    } else endSilence(advanced && sample.inputRms !== null && sample.inputRms >= 0.00001 &&
+      sample.volume > 0 && !sample.muted);
   }, 5000);
 
-  return { begin, problem, report, clear, milestone, watchStream, watchPlayer, requestAttempt, get attempt() { return generation; } };
+  return { begin, problem, report, clear, milestone, watchStream, watchPlayer, requestAttempt,
+    captureArrivals, arrivalProducer, arrival, arrivalRead, arrivals,
+    get attempt() { return generation; } };
 })();

@@ -56,7 +56,19 @@
 - **Purpose**: IcecastMetadataPlayer wrapper for stream playback (MSE)
 - **Dependencies**: core.js, player.js
 - **Used by**: player.html
-- **Features**: Stream play/stop, ICY metadata events, error handling with restart limits
+- **Features**: Stream play/stop, ICY metadata events, bounded connection recovery, station-scoped rate actuation and reserve-recovery/refinement ownership
+
+#### reserve-analysis.js
+- **Purpose**: Confirm section-local filtered observations and fit one normalized slope with independent section levels
+- **Dependencies**: None (also exercised directly in offline Node tests)
+- **Used by**: stream-reserve.js
+- **Contract**: Growing history capped at six hours; supported level/rate boundaries retain history, while unsupported continuity faults invalidate it
+
+#### stream-reserve.js
+- **Purpose**: Passive reserve/append sampling, retained-history validation, graph controls and read-only `reserveView.estimate(source)`
+- **Dependencies**: core.js, stream-player.js, reserve-analysis.js
+- **Used by**: visualiser.js, manual compensation and automatic refinement
+- **Contract**: Display and refinement share the six-hour estimator; History, scales and trace visibility affect drawing only. See [the rate-control guide](../tools/manual-stream-rate/README.md).
 
 #### visualiser.js
 - **Purpose**: Audio visualisation overlay (spectrum, waveform, spectral flux, autocorrelation)
@@ -342,6 +354,8 @@ queuestore.js     (queue save/load to file)
 stream-player.js  (IcecastMetadataPlayer wrapper for streams)
 player.js         (audio playback engine)
 tempo.js          (BPM detection, spawns tempo-worker.js Web Worker)
+reserve-analysis.js (confirmed sections and normalized slope estimation)
+stream-reserve.js (passive reserve history, estimate API and graph)
 visualiser.js     (audio visualisation overlay)
 meter.js          (EBU R128 output level meter)
 loudness-protection.js (Volume Ceiling — auto-reduce volume)
@@ -406,6 +420,8 @@ player.html adds: mixes.js → queue.js → queuestore.js → search.js → tips
 │   ├── stream-player.js    # IcecastMetadataPlayer wrapper
 │   ├── tempo.js            # BPM detection (main thread)
 │   ├── tempo-worker.js     # BPM detection (Web Worker)
+│   ├── reserve-analysis.js # Confirmed sections and normalized slope fitting
+│   ├── stream-reserve.js   # Passive reserve history, estimate API and graph
 │   ├── visualiser.js       # Audio visualisation overlay
 │   ├── meter.js            # EBU R128 output level meter
 │   ├── meter-processor.js  # AudioWorklet for LUFS metering

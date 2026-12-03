@@ -49,6 +49,10 @@ test.beforeAll(async () => {
       if (url.searchParams.get('unavailable') === 'true') session.unavailable = true;
       session.response.end(); res.end(); return;
     }
+    if (url.pathname === '/feed') {
+      sessions.get(id).feed(Number(url.searchParams.get('seconds')));
+      res.end(); return;
+    }
     if (url.pathname === '/timing') {
       res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
       // Many small appends expose cumulative rounding, unlike one large file.
@@ -85,16 +89,73 @@ test.beforeAll(async () => {
       res.setHeader('icy-metaint', '16384');
       res.setHeader('Access-Control-Expose-Headers', 'icy-metaint');
     }
+    if (kind === 'http') {
+      const session = previous || { requests: 0, closed: [], requestsAt: [] };
+      sessions.set(id, session);
+      session.response = res;
+      const request = ++session.requests;
+      session.requestsAt.push(Date.now());
+      res.on('close', () => session.closed.push(request));
+      const status = session.plan?.shift() ?? (url.searchParams.has('deny') ? 401 : 200);
+      if (status === 'headers') return; // Connection that never supplies headers.
+      if (status === 'network') {
+        // Fail the body, not a replayable GET before headers: browsers may
+        // transparently repeat the latter without a second JavaScript fetch.
+        res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Access-Control-Allow-Origin': '*' });
+        res.flushHeaders(); setTimeout(() => res.destroy(), 100); return;
+      }
+      if (Number.isInteger(status) && status !== 200) {
+        res.writeHead(status, { 'Access-Control-Allow-Origin': '*' });
+        res.end(); return;
+      }
+      if (status === 'body') {
+        res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Access-Control-Allow-Origin': '*' });
+        res.flushHeaders(); return;
+      }
+    }
     res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Access-Control-Allow-Origin': '*' });
+    if (kind === 'patience' || kind === 'http') {
+      const session = previous || sessions.get(id) || { requests: 0, closed: [] };
+      sessions.set(id, session);
+      session.response = res;
+      const request = kind === 'http' ? session.requests : ++session.requests;
+      let cursor = 0;
+      session.feed = seconds => write(Buffer.concat(Array.from({ length: count(seconds) },
+        () => original[1 + cursor++ % (original.length - 1)])));
+      const flow = request > 1 && url.searchParams.get('flow') === 'true'
+        ? setInterval(() => session.feed(1), 1000) : null;
+      session.endFlow = () => clearInterval(flow);
+      res.on('close', () => { if (kind !== 'http') session.closed.push(request); clearInterval(flow); });
+      const burst = Number(url.searchParams.get(request === 1 ? 'initial' : 'replacement') ?? 12);
+      if (burst) session.feed(burst);
+      return;
+    }
     if (!previous) {
-      sessions.set(id, { response: res });
-      write(Buffer.concat(original.slice(0, count(kind === 'outage' ? 2 : 12))));
+      const session = { response: res };
+      sessions.set(id, session);
+      if (kind === 'reserve') {
+        let cursor = 0;
+        session.feed = seconds => write(Buffer.concat(Array.from({ length: count(seconds) },
+          () => original[1 + cursor++ % (original.length - 1)])));
+        session.feed(Number(url.searchParams.get('initial') || 12));
+      } else {
+        write(Buffer.concat(original.slice(0, count(kind === 'outage' ? 2 : 12))));
+      }
     } else if (kind === 'outage' || previous.unavailable) {
       res.flushHeaders();
     } else {
-      const data = kind === 'crc' ? original : alternate;
+      const data = kind.startsWith('crc') ? original : alternate;
       let offset = count(8);
-      write(Buffer.concat(data.slice(offset, offset + count(3))));
+      const batch = data.slice(offset, offset + count(3));
+      if (kind.startsWith('crc-prefix')) {
+        const changed = kind === 'crc-prefix-long' ? 65 : 8;
+        batch.splice(0, changed, ...alternate.slice(offset, offset + changed));
+      }
+      if (kind === 'crc-middle') batch.splice(40, 8, ...alternate.slice(offset + 40, offset + 48));
+      if (kind === 'crc-prefix-split' || kind === 'crc-prefix-late') {
+        write(Buffer.concat(batch.slice(0, 8)));
+        setTimeout(() => write(Buffer.concat(batch.slice(8))), kind.endsWith('late') ? 750 : 150);
+      } else write(Buffer.concat(batch));
       offset += count(3);
       const timer = setInterval(() => {
         write(Buffer.concat(data.slice(offset, offset + count(1))));
@@ -112,7 +173,7 @@ test.afterAll(async () => {
   await new Promise(resolve => server.close(resolve));
 });
 
-async function start(page, kind = 'pcm', holdPlay = false) {
+async function start(page, kind = 'pcm', holdPlay = false, bufferLength = 0.25) {
   const id = `${Date.now()}-${kind}`;
   await page.route('**/*', route => {
     const url = route.request().url();
@@ -123,7 +184,7 @@ async function start(page, kind = 'pcm', holdPlay = false) {
   await page.addScriptTag({ url: `${origin}/vendor/icecast-metadata-player-1.17.13.main.min.js` });
   await page.evaluate(() => { window.playbackDiagnostics = { requestAttempt: () => undefined }; });
   await page.addScriptTag({ content: wrapper });
-  await page.evaluate(({ url, holdPlay }) => {
+  await page.evaluate(({ url, holdPlay, bufferLength }) => {
     window.audio = new Audio();
     window.events = [];
     const context = new AudioContext();
@@ -137,7 +198,7 @@ async function start(page, kind = 'pcm', holdPlay = false) {
       return Math.sqrt(data.reduce((sum, value) => sum + value * value, 0) / data.length);
     };
     window.player = new IcecastMetadataPlayer(url, {
-      audioElement: audio, metadataTypes: [], bufferLength: 0.25, retryTimeout: 1,
+      audioElement: audio, metadataTypes: [], bufferLength, retryTimeout: 1,
       onWarn: (...messages) => events.push({ type: 'sync', messages: messages.map(String), at: performance.now() }),
       onError: (...messages) => events.push({ type: 'error', messages: messages.map(String), at: performance.now() })
     });
@@ -155,7 +216,7 @@ async function start(page, kind = 'pcm', holdPlay = false) {
       };
     }
     document.querySelector('#start').onclick = () => { context.resume(); player.play(); };
-  }, { url: `${origin}/stream?id=${id}&kind=${kind}`, holdPlay });
+  }, { url: `${origin}/stream?id=${id}&kind=${kind}`, holdPlay, bufferLength });
   await page.click('#start');
   await expect.poll(() => page.evaluate(() => audio.currentTime)).toBeGreaterThan(0.3);
   await expect.poll(() => page.evaluate(() => rms())).toBeGreaterThan(0.01);
@@ -164,6 +225,506 @@ async function start(page, kind = 'pcm', holdPlay = false) {
 
 test.beforeEach(({ browserName }) => {
   test.skip(browserName !== 'chromium' && browserName !== 'firefox', 'Native recovery coverage is Chromium and Firefox');
+});
+
+test('all stations wait for ten seconds directly or through either proxy', async ({ page, baseURL }) => {
+  test.setTimeout(60000);
+  let id;
+  await page.addInitScript(() => {
+    localStorage.clear();
+    localStorage.setItem('streamsEverInitialized', 'true');
+  });
+  await page.route('**/*', route => {
+    const url = route.request().url();
+    if (url.startsWith(origin + '/') || url.startsWith(baseURL + '/')) return route.continue();
+    // Rewrite only these synthetic test inputs to loopback, before any network
+    // request. No DVR/proxy/station server is contacted.
+    const host = new URL(url).hostname;
+    if (host === '88.208.218.19' || host === 'proxy.invalid' || host === 'other-proxy.invalid' || host === 'radio.invalid') {
+      return route.continue({ url: `${origin}/stream?id=${id}&kind=reserve&initial=8` });
+    }
+    return route.abort();
+  });
+  await page.goto('/player.html');
+  await page.waitForFunction(() => liveProbeReady);
+  await page.mouse.click(1, 1);
+  const dvr = 'http://88.208.218.19:9106/stream';
+  for (const [index, url] of [
+    dvr,
+    `http://proxy.invalid/?url=${encodeURIComponent(dvr)}`,
+    `http://other-proxy.invalid/?url=${encodeURIComponent(dvr + '?listener=test')}`,
+    'http://88.208.218.19:9106/another-stream',
+    'http://radio.invalid/live'
+  ].entries()) {
+    id = `${Date.now()}-app-reserve-${index}`;
+    await page.evaluate(url => {
+      volume.mute();
+      // The common threshold must not depend on endpoint, proxy or display label.
+      playStream(url, 'Deepvibes Radio', true);
+    }, url);
+    await expect.poll(() => page.evaluate(() => aud.currentSrc.startsWith('blob:')
+      && aud.buffered.length && aud.buffered.end(0))).toBeGreaterThan(7.5);
+    await page.waitForTimeout(300);
+    expect(await page.evaluate(() => aud.currentTime)).toBe(0);
+    await expect(page.getByRole('status').filter({ hasText: 'Buffering…' })).toBeVisible();
+    await page.request.get(`${origin}/feed?id=${id}&seconds=3`);
+    await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(0.3);
+    await page.evaluate(() => streamStop());
+  }
+});
+
+test('station compensation survives native starvation and a forced MSE restart, but not station selection', async ({ page, baseURL }) => {
+  test.setTimeout(50000);
+  // Advance only the actuator's scheduling clock. The real media element,
+  // decoder, stream delivery and native waiting/playing events use real time.
+  await page.addInitScript(() => {
+    localStorage.clear(); localStorage.setItem('streamsEverInitialized', 'true');
+    let now = 0, serial = 0;
+    const timers = new Map();
+    window.rateClock = {
+      performance: { now: () => now, timeOrigin: Date.now() },
+      setInterval(fn, ms) { const id = ++serial; timers.set(id, { fn, ms, at: now + ms }); return id; },
+      clearInterval(id) { timers.delete(id); },
+      advance(ms) {
+        const until = now + ms;
+        while (timers.size) {
+          const next = Math.min(...[...timers.values()].map(t => t.at));
+          if (next > until) break;
+          now = next;
+          for (const t of [...timers.values()]) if (t.at === now) { t.at += t.ms; t.fn(); }
+        }
+        now = until;
+      }
+    };
+  });
+  await page.route('**/*', route => {
+    const url = route.request().url();
+    return url.startsWith(origin + '/') || url.startsWith(baseURL + '/') ? route.continue() : route.abort();
+  });
+  const source = await fs.readFile('stream-player.js', 'utf8');
+  const scheduled = source.replace('const streamRateControl = (() => {',
+    'const streamRateControl = ((performance, setInterval, clearInterval) => {')
+    .replace('})();\n// Navigation closes',
+      '})(rateClock.performance, rateClock.setInterval, rateClock.clearInterval);\n// Navigation closes');
+  expect(scheduled).not.toBe(source);
+  await page.route('**/stream-player.js*', route => route.fulfill({ contentType: 'text/javascript', body: scheduled }));
+  await page.goto('/player.html');
+  await page.waitForFunction(() => liveProbeReady);
+  await page.mouse.click(1, 1);
+  const id = `${Date.now()}-app-rate-first`;
+  const url = `${origin}/stream?id=${id}&kind=patience&initial=11&replacement=12`;
+  await page.evaluate(url => {
+    setCurrentStream(url, 'Synthetic station', 'https://station.invalid/station.pls');
+    playStream(url, 'Synthetic station', true);
+  }, url);
+  await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.2);
+  await page.evaluate(() => {
+    streamRateControl.arm();
+    streamRateControl.correct(-50); rateClock.advance(1000);
+  });
+  expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(.9999951, 9);
+  await page.evaluate(() => {
+    rateClock.advance(10000);
+    streamRateControl.correct(50); rateClock.advance(11000);
+  });
+  expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(1, 9);
+  await page.evaluate(() => {
+    streamRateControl.correct(-200); rateClock.advance(1000);
+  });
+  expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(.9999951, 9);
+  await expect(page.evaluate(() => streamRateControl.correct(25))).rejects.toThrow('ramp to finish');
+  await page.evaluate(() => {
+    rateClock.advance(40000);
+    window.waitRates = [];
+    aud.addEventListener('waiting', () => waitRates.push(aud.playbackRate));
+  });
+  expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(.9998, 9);
+  await expect.poll(() => page.evaluate(() => reserveView.estimate('purple').segment)).not.toBeUndefined();
+  const analysisContinuity = await page.evaluate(() => reserveView.estimate('purple').continuity);
+  await expect.poll(() => page.evaluate(() => waitRates.length), { timeout: 15000 }).toBeGreaterThan(0);
+  expect(await page.evaluate(() => waitRates[0])).toBeCloseTo(.9998, 9);
+  await page.evaluate(() => rateClock.advance(600000));
+  expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(.9998, 9);
+  const stalledAt = await page.evaluate(() => aud.currentTime);
+  await page.request.get(`${origin}/feed?id=${id}&seconds=4`);
+  await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(stalledAt + .2);
+  await page.evaluate(() => rateClock.advance(1000));
+  expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(.9998, 9);
+  const oldSource = await page.evaluate(() => aud.currentSrc);
+  await expect.poll(() => sessions.get(id).requests, { timeout: 20000 }).toBe(2);
+  await expect.poll(() => page.evaluate(() => aud.currentSrc)).not.toBe(oldSource);
+  await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.2);
+  await page.evaluate(() => rateClock.advance(1000));
+  expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(.9998, 9);
+  const resumedAnalysis = await page.evaluate(() => reserveView.estimate('purple'));
+  expect(resumedAnalysis.continuity, JSON.stringify(resumedAnalysis)).toBe(analysisContinuity);
+  await page.evaluate(url => setCurrentStream(url, 'Other station', 'https://station.invalid/other.pls'), url);
+  expect(await page.evaluate(() => aud.playbackRate)).toBe(1);
+  expect(await page.evaluate(() => streamRateControl.status().rememberedRate)).toBe(1);
+  await page.evaluate(() => streamStop());
+});
+
+test('buffered frame-matched reconnect preserves sampler continuity through actual native playback', async ({ page, baseURL }) => {
+  test.setTimeout(30000);
+  await page.addInitScript(() => {
+    localStorage.clear(); localStorage.setItem('streamsEverInitialized', 'true');
+  });
+  await page.route('**/*', route => {
+    const url = route.request().url();
+    return url.startsWith(origin + '/') || url.startsWith(baseURL + '/') ? route.continue() : route.abort();
+  });
+  await page.goto('/player.html');
+  await page.waitForFunction(() => liveProbeReady);
+  await page.mouse.click(1, 1);
+  const id = `${Date.now()}-app-retained-frames`;
+  await page.evaluate(url => {
+    setCurrentStream(url, 'Local frame-match control');
+    playStream(url, 'Local frame-match control', true);
+  }, `${origin}/stream?id=${id}&kind=crc`);
+  await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 10000 }).toBeGreaterThan(5.1);
+  const before = await page.evaluate(() => ({ source: aud.currentSrc,
+    continuity: reserveView.estimate('purple').continuity, media: aud.currentTime }));
+  await page.request.get(`${origin}/break?id=${id}`);
+  await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions.some(e => e.sync === 'frames')),
+    { timeout: 10000 }).toBe(true);
+  await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(before.media + 1);
+  expect(await page.evaluate(() => aud.currentSrc)).toBe(before.source);
+  expect(await page.evaluate(() => reserveView.estimate('purple').continuity)).toBe(before.continuity);
+  expect(await page.evaluate(() => streamRateControl.status().phase)).toBe('off');
+  await page.evaluate(() => streamStop());
+});
+
+for (const mode of [false, true]) test(`reserve recovery uses native MSE with ${mode === 'automatic' ? 'automatic test-site setup and reporting' : mode ? 'conditional refinement enabled' : 'a captured baseline'} without reconnecting`, async ({ page, baseURL, browserName }) => {
+  test.setTimeout(45000);
+  const automatic = mode === 'automatic', refine = mode !== false;
+  // The synthetic public origin talks only to a loopback stream server.
+  if (automatic && browserName === 'chromium') {
+    await page.context().grantPermissions(['local-network-access'], { origin: 'https://m.4st.uk' });
+  }
+  // Only the actuator clock is accelerated. Audio, buffered ranges, native
+  // events and local encoded delivery remain real; no personal stream is used.
+  await page.addInitScript(() => {
+    localStorage.clear(); localStorage.setItem('streamsEverInitialized', 'true');
+    let now = 0, callback = null;
+    window.reserveClock = {
+      performance: { now: () => now, timeOrigin: Date.now() },
+      setInterval(fn) { callback = fn; return 1; }, clearInterval() { callback = null; },
+      advance(ms) { for (let i = 0; i < ms; i += 1000) { now += 1000; callback?.(); } }
+    };
+  });
+  await page.route('**/*', async route => {
+    const url = new URL(route.request().url());
+    if (automatic && url.origin === 'https://m.4st.uk') {
+      // Fulfil the test hostname entirely from the local server; no live site access.
+      return route.fulfill({ response: await page.request.get(baseURL + url.pathname + url.search) });
+    }
+    return url.href.startsWith(origin + '/') || url.href.startsWith(baseURL + '/') ? route.continue() : route.abort();
+  });
+  const source = await fs.readFile('stream-player.js', 'utf8');
+  const scheduled = source.replace('const streamRateControl = (() => {',
+    'const streamRateControl = ((performance, setInterval, clearInterval) => {')
+    .replace('})();\n// Navigation closes',
+      '})(reserveClock.performance, reserveClock.setInterval, reserveClock.clearInterval);\n// Navigation closes');
+  expect(scheduled).not.toBe(source);
+  await page.route('**/stream-player.js*', route => route.fulfill({ contentType: 'text/javascript', body: scheduled }));
+  await page.goto(automatic ? 'https://m.4st.uk/player.html' : '/player.html');
+  await page.waitForFunction(() => liveProbeReady);
+  await page.mouse.click(1, 1);
+  if (automatic) {
+    await page.evaluate(() => {
+      window.controlFiles = new Map();
+      window.showDirectoryPicker = async () => ({
+        queryPermission: async () => 'granted',
+        getFileHandle: async (name, options) => {
+          if (!controlFiles.has(name) && !options?.create) throw Object.assign(new Error('Missing'), { name: 'NotFoundError' });
+          return { createWritable: async () => ({
+            write: async text => { controlFiles.set(name, text); }, close: async () => {}, abort: async () => {}
+          }) };
+        }
+      });
+    });
+    await page.addScriptTag({ content: await fs.readFile('tools/diagnostic-collector/collector.js', 'utf8') });
+    const started = await page.evaluate(() => diagnosticCollector.start());
+    expect(started.options).toEqual({ hours: 12, arrivals: true });
+    expect(started.arrivalProducers).toEqual({ fetch: 1, vendor: 1 });
+    // Automation keeps these pages visible, even with another foreground tab.
+    // Simulate the visibility signal while retaining real native MSE, clocks and
+    // events. This checks controller behavior, not browser throttling policy.
+    // The app stays unmuted, using only the test runner's private OS null sink.
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await expect.poll(() => page.evaluate(() => document.hidden)).toBe(true);
+    expect(await page.evaluate(() => state.muted || aud.muted || aud.volume === 0)).toBe(false);
+  }
+  const id = `${Date.now()}-app-reserve-control`;
+  await page.evaluate(url => {
+    setCurrentStream(url, 'Synthetic reserve control'); playStream(url, 'Synthetic reserve control', true);
+  }, `${origin}/stream?id=${id}&kind=patience&initial=18&replacement=18`);
+  await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.2);
+  if (automatic) {
+    await page.evaluate(() => reserveClock.advance(2000));
+    const control = await page.evaluate(() => streamRateControl.status());
+    expect(control.automatic).toBe(true);
+    expect(control.recovery.enabled).toBe(true); expect(control.recovery.refinementEnabled).toBe(true);
+  } else {
+    await page.evaluate(refine => {
+      streamRateControl.arm(); streamRateControl.correct(-200); reserveClock.advance(41000);
+      streamRateControl.recovery(true, { refine });
+    }, refine);
+  }
+  const originalSource = await page.evaluate(() => aud.currentSrc);
+  // Spaced clock advancement preserves real observed media progress at each
+  // accelerated five-second controller sample. No media property is mocked.
+  for (let i = 0; i < 14; i++) {
+    await page.waitForTimeout(100); await page.evaluate(() => reserveClock.advance(5000));
+  }
+  const reference = await page.evaluate(() => streamRateControl.status().recovery.reference);
+  expect(reference).toBeGreaterThan(12);
+  await expect.poll(() => page.evaluate(() => {
+    const t = aud.currentTime; return aud.buffered.end(0) - t;
+  })).toBeLessThan(reference - 2);
+  for (let i = 0; i < 62; i++) {
+    await page.waitForTimeout(100); await page.evaluate(() => reserveClock.advance(5000));
+  }
+  expect(await page.evaluate(() => streamRateControl.status().target)).toBe(.9995);
+  for (let i = 0; i < (automatic ? 22 : 13); i++) {
+    await page.waitForTimeout(100); await page.evaluate(() => reserveClock.advance(5000));
+  }
+  expect(await page.evaluate(() => aud.playbackRate)).toBe(.9995);
+  await page.request.get(`${origin}/feed?id=${id}&seconds=16`);
+  await expect.poll(() => page.evaluate(() => aud.buffered.end(0) - aud.currentTime)).toBeGreaterThan(reference);
+  for (let i = 0; i < 9; i++) {
+    await page.waitForTimeout(100); await page.evaluate(() => reserveClock.advance(5000));
+  }
+  // Only the controller clock was accelerated: real observations cannot supply
+  // the required long fit and thirty-minute settling support. Recovery must still
+  // finish, but enabling refinement alone must not change the captured baseline.
+  const baseline = automatic ? 1 : .9998;
+  const completed = await page.evaluate(() => streamRateControl.status());
+  expect(completed.recovery.mode).toBe('baseline');
+  expect(completed.recovery.refinementEnabled).toBe(refine);
+  expect(completed.recovery.refinementPending).toBe(false);
+  expect(completed.recovery.learnedPpm).toBeCloseTo(0, 6);
+  if (refine) expect(completed.recovery.refinementQualification).toMatchObject({ reason: 'estimate-unavailable', applied: false });
+  const report = await page.evaluate(() => streamRateControl.report());
+  expect(report.events.filter(e => e.type === 'reserve-refinement-qualified')).toHaveLength(refine ? 1 : 0);
+  expect(report.events.filter(e => e.type === 'reserve-baseline-refined')).toHaveLength(0);
+  expect(completed.target).toBeCloseTo(baseline, 12);
+  await page.evaluate(() => reserveClock.advance(110000));
+  expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(baseline, 12);
+  expect(await page.evaluate(() => streamRateControl.status().recovery.reference)).toBe(reference);
+  expect(await page.evaluate(() => aud.currentSrc)).toBe(originalSource);
+  expect(sessions.get(id).requests).toBe(1);
+  if (automatic) {
+    // With no accepted refinement there is no refinement-triggered report.
+    // Save explicitly to verify that diagnostics record the withheld decision.
+    await page.evaluate(() => diagnosticCollector.save());
+    const checkpoint = await page.evaluate(() => JSON.parse(controlFiles.get(diagnosticCollector.status().lastFile)));
+    expect(checkpoint.rateControl.status.recovery.baselinePpm).toBeCloseTo(0, 6);
+    expect(checkpoint.rateControl.status.recovery.refinementQualification).toMatchObject({ reason: 'estimate-unavailable', applied: false });
+    expect(checkpoint.rateControl.events.filter(e => e.type === 'reserve-baseline-refined')).toHaveLength(0);
+    expect(checkpoint.current.hidden).toBe(true);
+    expect(await page.evaluate(() => document.hidden)).toBe(true);
+    await page.evaluate(async () => { await diagnosticCollector.stop(); });
+    expect(await page.evaluate(() => diagnosticCollector.status().running)).toBe(false);
+  }
+  await page.evaluate(() => streamStop());
+});
+
+test('ten-second startup reserve survives cleanup and a six-second delivery gap', async ({ page }) => {
+  test.setTimeout(45000);
+  await start(page, 'reserve', false, 10);
+  const id = [...sessions.keys()].find(key => key.endsWith('-reserve'));
+  // Keep a substantial forward reserve while crossing multiple cleanup passes.
+  const retainedHistory = [];
+  for (let second = 0; second < 18; second++) {
+    await page.request.get(`${origin}/feed?id=${id}&seconds=1`);
+    await page.waitForTimeout(1000);
+    const behind = await page.evaluate(() => audio.buffered.start(0) > 0
+      ? audio.currentTime - audio.buffered.start(0) : null);
+    if (behind !== null) retainedHistory.push(behind);
+  }
+  expect(retainedHistory.length).toBeGreaterThan(5);
+  expect(Math.min(...retainedHistory)).toBeGreaterThan(3.5);
+  const before = await page.evaluate(() => ({
+    clock: audio.currentTime, start: audio.buffered.start(0),
+    ahead: audio.buffered.end(0) - audio.currentTime,
+    waits: events.filter(event => event.type === 'waiting').length
+  }));
+  expect(before.clock).toBeGreaterThan(16);
+  expect(before.start).toBeGreaterThan(0);
+  expect(before.start).toBeLessThan(before.clock - 3.5);
+  expect(before.ahead).toBeGreaterThan(8);
+  await page.waitForTimeout(6000);
+  expect(await page.evaluate(() => audio.currentTime)).toBeGreaterThan(before.clock + 5.5);
+  expect(await page.evaluate(() => events.filter(event => event.type === 'waiting').length)).toBe(before.waits);
+  expect(await page.evaluate(() => rms())).toBeGreaterThan(0.01);
+  await page.request.get(`${origin}/feed?id=${id}&seconds=6`);
+  await expect.poll(() => page.evaluate(() => audio.currentTime)).toBeGreaterThan(before.clock + 6.5);
+});
+
+for (const kind of ['crc', 'pcm']) {
+  test(`ten-second reserve recovers through ${kind} matching`, async ({ page }) => {
+    test.setTimeout(45000);
+    const disconnect = await start(page, kind, false, 10);
+    const before = await page.evaluate(() => ({ source: audio.src, clock: audio.currentTime }));
+    await disconnect();
+    await expect.poll(() => page.evaluate(kind => events.some(event => event.type === 'sync'
+      && event.messages.some(message => message.includes(kind === 'crc' ? 'overlapping audio' : '% confidence'))), kind),
+    { timeout: 15000 }).toBe(true);
+    if (kind === 'pcm') {
+      await expect.poll(() => page.evaluate(() => audio.src), { timeout: 15000 }).not.toBe(before.source);
+    } else {
+      expect(await page.evaluate(() => audio.src)).toBe(before.source);
+    }
+    await expect.poll(() => page.evaluate(() => player.state), { timeout: 15000 }).toBe('playing');
+    const clock = await page.evaluate(() => audio.currentTime);
+    await expect.poll(() => page.evaluate(() => audio.currentTime)).toBeGreaterThan(clock + 0.5);
+    await expect.poll(() => page.evaluate(() => rms())).toBeGreaterThan(0.01);
+    expect(await page.evaluate(() => events.some(event => event.type === 'retrytimeout'))).toBe(false);
+    expect(await page.evaluate(() => events.flatMap(event => event.messages || [])
+      .some(message => message.startsWith('Later-frame CRC recovery')))).toBe(false);
+  });
+}
+
+for (const kind of ['crc-prefix', 'crc-prefix-split', 'crc-middle', 'crc-prefix-late', 'crc-prefix-long']) {
+  test(`later CRC overlap handles ${kind}`, async ({ page }) => {
+    test.setTimeout(30000);
+    await page.addInitScript(() => {
+      window.appended = [];
+      const append = SourceBuffer.prototype.appendBuffer;
+      SourceBuffer.prototype.appendBuffer = function(data) {
+        appended.push(Array.from(new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength)));
+        return append.call(this, data);
+      };
+    });
+    const disconnect = await start(page, kind, false, 3);
+    const before = await page.evaluate(() => ({ source: audio.src, clock: audio.currentTime,
+      waits: events.filter(e => e.type === 'waiting').length }));
+    await disconnect();
+    const crc = !['crc-prefix-late', 'crc-prefix-long'].includes(kind);
+    await expect.poll(() => page.evaluate(crc => events.some(e => e.type === 'sync'
+      && e.messages.some(m => m.includes(crc ? 'overlapping audio' : '% confidence'))), crc),
+    { timeout: 15000 }).toBe(true);
+    const attribution = await page.evaluate(() => events.flatMap(e => e.messages || [])
+      .filter(message => message.startsWith('Later-frame CRC recovery')));
+    expect(attribution).toEqual(crc
+      ? [`Later-frame CRC recovery skipped ${kind === 'crc-middle' ? 48 : 8} incoming frames.`] : []);
+    if (!crc) await expect.poll(() => page.evaluate(() => audio.src), { timeout: 15000 }).not.toBe(before.source);
+    const clock = await page.evaluate(() => audio.currentTime);
+    await expect.poll(() => page.evaluate(() => audio.currentTime)).toBeGreaterThan(clock + 0.5);
+    expect(await page.evaluate(() => rms())).toBeGreaterThan(0.01);
+    if (crc) {
+      expect(await page.evaluate(() => audio.src)).toBe(before.source);
+      expect(await page.evaluate(() => audio.currentTime)).toBeGreaterThan(before.clock);
+      expect(await page.evaluate(() => events.filter(e => e.type === 'waiting').length)).toBe(before.waits);
+      // Decode containers only as far as extracting their MP3 payload. The
+      // actual appended frames must be the original contiguous programme,
+      // not a skipped or duplicated section that merely advances the clock.
+      const actual = frames(Buffer.concat((await page.evaluate(() => appended)).map(a => Buffer.from(a))));
+      const original = frames(await fs.readFile('tests/fixtures/recovery-128.mp3'));
+      const first = original.findIndex(frame => frame.equals(actual[0]));
+      expect(first).toBeGreaterThanOrEqual(0);
+      expect(first).toBeLessThanOrEqual(1);
+      expect(actual.length).toBeGreaterThan(count(12));
+      expect(Buffer.concat(actual).equals(Buffer.concat(original.slice(first, first + actual.length)))).toBe(true);
+    }
+  });
+}
+
+test('stop cancels a pending later CRC search', async ({ page }) => {
+  const disconnect = await start(page, 'crc-prefix-split', false, 3);
+  await disconnect();
+  await page.waitForTimeout(30);
+  await page.evaluate(() => player.stop());
+  await page.waitForTimeout(1200);
+  expect(await page.evaluate(() => player.state)).toBe('stopped');
+  expect(await page.evaluate(() => audio.paused)).toBe(true);
+  expect(await page.evaluate(() => audio.src.startsWith('blob:'))).toBe(false);
+  expect(await page.evaluate(() => events.flatMap(event => event.messages || [])
+    .some(message => message.startsWith('Later-frame CRC recovery')))).toBe(false);
+});
+
+test('passive pre-append observations describe actual replenishment without changing playback', async ({ page }) => {
+  test.setTimeout(45000);
+  const request = page.waitForRequest(request => request.url().startsWith(origin + '/stream?'));
+  await start(page, 'reserve', false, 3);
+  const id = new URL((await request).url()).searchParams.get('id');
+  await page.evaluate(() => {
+    window.appendObservations = []; window.appendInputs = []; window.abortNext = false;
+    window.abortedAppends = 0;
+    audio.addEventListener('reserveappend', event => appendObservations.push(event.detail));
+    const append = SourceBuffer.prototype.appendBuffer;
+    SourceBuffer.prototype.appendBuffer = function(data) {
+      const media = audio.currentTime;
+      let end = null;
+      for (let n = 0; n < audio.buffered.length; n++) {
+        if (audio.buffered.start(n) <= media && media <= audio.buffered.end(n)) end = audio.buffered.end(n);
+      }
+      const input = { media, end, reserve: end === null ? null : end - media };
+      appendInputs.push(input);
+      this.addEventListener('updateend', () => {
+        input.completedMedia = audio.currentTime;
+        for (let n = 0; n < audio.buffered.length; n++) {
+          if (audio.buffered.start(n) <= input.completedMedia && input.completedMedia <= audio.buffered.end(n)) {
+            input.completedEnd = audio.buffered.end(n);
+          }
+        }
+      }, { once: true });
+      const result = append.call(this, data);
+      if (abortNext) {
+        abortNext = false;
+        // Let native processing extend coverage while its terminal events are
+        // still queued. abort() then clears updating before those events run.
+        const until = performance.now() + 50;
+        while (performance.now() < until) { /* Deliberate isolated event-delivery delay. */ }
+        this.addEventListener('abort', () => { abortedAppends++; }, { once: true });
+        this.abort();
+      }
+      return result;
+    };
+  });
+  const feed = seconds => page.request.get(`${origin}/feed?id=${id}&seconds=${seconds}`);
+  await feed(1);
+  await expect.poll(() => page.evaluate(() => appendObservations.length)).toBe(1);
+  const observed = await page.evaluate(() => ({ observation: appendObservations[0], input: appendInputs[0],
+    reserve: audio.buffered.end(0) - audio.currentTime, source: audio.currentSrc, clock: audio.currentTime }));
+  expect(observed.observation.source).toBe(observed.source);
+  expect(Math.abs(observed.observation.reserve - observed.input.reserve)).toBeLessThan(0.05);
+  expect(observed.observation.rate).toBe(1);
+  expect(observed.observation.completedMs).toBeGreaterThanOrEqual(observed.observation.ms);
+  expect(observed.observation.completionMs).toBeGreaterThanOrEqual(0);
+  expect(observed.observation.end).toBe(observed.input.end);
+  expect(observed.observation.completedEnd).toBe(observed.input.completedEnd);
+  expect(Math.abs(observed.observation.completedMedia - observed.input.completedMedia)).toBeLessThan(0.05);
+  expect(observed.observation.completedMedia).toBeGreaterThanOrEqual(observed.observation.media);
+  expect(observed.observation.completedEnd - observed.observation.end).toBeGreaterThan(0.5);
+  expect(observed.reserve).toBeGreaterThan(observed.observation.reserve + 0.5);
+
+  await feed(1);
+  await expect.poll(() => page.evaluate(() => appendObservations.length)).toBe(2);
+  expect(await page.evaluate(() => audio.currentSrc)).toBe(observed.source);
+  await expect.poll(() => page.evaluate(() => audio.currentTime)).toBeGreaterThan(observed.clock);
+  expect(await page.evaluate(() => rms())).toBeGreaterThan(0.01);
+
+  await page.evaluate(() => audio.pause());
+  await feed(1);
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => appendObservations.length)).toBe(2);
+  // The existing player may replace its container when resumed; that is not
+  // caused by this observer and does not preserve the previous media clock.
+  await page.evaluate(() => audio.play());
+  await feed(1);
+  await expect.poll(() => page.evaluate(() => appendObservations.length)).toBe(3);
+  // Deliberate abort is not a continuity test: it can discard programme data
+  // or trigger container replacement. It must never be reported as a refill.
+  await page.evaluate(() => { abortNext = true; });
+  await feed(1);
+  await expect.poll(() => page.evaluate(() => abortedAppends)).toBe(1);
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => appendObservations.length)).toBe(3);
 });
 
 test('MP3 append boundaries do not accumulate timestamp drift', async ({ page }) => {
@@ -280,6 +841,748 @@ test('identical-frame reconnection continues without resetting the clock', async
   expect(delay).toBeGreaterThanOrEqual(950);
 });
 
+test('app offers Play after a terminal retry timeout and can restart', async ({ page, baseURL }) => {
+  test.setTimeout(65000);
+  const id = `${Date.now()}-app-terminal`;
+  const url = `${origin}/stream?id=${id}&kind=reserve&initial=11`;
+  await page.addInitScript(() => {
+    localStorage.clear();
+    localStorage.setItem('streamsEverInitialized', 'true');
+    localStorage.setItem('bpmEnabled', 'false');
+    localStorage.setItem('visualiserEnabled', 'false');
+  });
+  await page.route('**/*', route => {
+    const url = route.request().url();
+    return url.startsWith(origin + '/') || url.startsWith(baseURL + '/')
+      ? route.continue() : route.abort();
+  });
+  await page.goto('/player.html');
+  await page.waitForFunction(() => liveProbeReady);
+  await page.mouse.click(1, 1);
+  await page.evaluate(url => {
+    volume.mute();
+    playStream(url, 'Synthetic terminal timeout', true);
+  }, url);
+  await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 15000 }).toBeGreaterThan(0.5);
+  await expect(page.locator('#playPauseBtn')).toHaveText('❚❚');
+  await page.request.get(`${origin}/break?id=${id}&unavailable=true`);
+  await expect.poll(() => page.evaluate(() => streamPlayer.state)).toBe('retrying');
+  await expect(page.locator('#playPauseBtn')).toHaveText('❚❚');
+  await expect.poll(() => page.evaluate(() => streamPlayer.state), { timeout: 45000 }).toBe('stopped');
+  await expect(page.locator('#playPauseBtn')).toHaveText('▶');
+  await expect(page.locator('#timeDisplay')).toHaveText(/PAUSED/);
+  // A new connection to the same synthetic station can supply audio again.
+  sessions.delete(id);
+  await page.locator('#playPauseBtn').click();
+  await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 15000 }).toBeGreaterThan(0.5);
+  await expect(page.locator('#playPauseBtn')).toHaveText('❚❚');
+  await expect(page.locator('#timeDisplay')).toHaveText(/LIVE/);
+});
+
+test.describe('limited patience app recovery', () => {
+  test.beforeEach(async ({ page, baseURL }) => {
+    await page.addInitScript(() => {
+      localStorage.clear();
+      localStorage.setItem('streamsEverInitialized', 'true');
+      localStorage.setItem('bpmEnabled', 'false');
+      localStorage.setItem('visualiserEnabled', 'false');
+      window.programmeWaits = [];
+      window.addEventListener('DOMContentLoaded', () => {
+        document.querySelector('audio').addEventListener('waiting', () => {
+          const audio = document.querySelector('audio');
+          if (audio.src.startsWith('blob:') && audio.currentTime > 1) programmeWaits.push(performance.now());
+        });
+      });
+    });
+    await page.route('**/*', route => {
+      const url = route.request().url();
+      return url.startsWith(origin + '/') || url.startsWith(baseURL + '/') ? route.continue() : route.abort();
+    });
+    await page.goto('/player.html');
+    await page.waitForFunction(() => liveProbeReady);
+    await page.mouse.click(1, 1);
+  });
+
+  // Keep the real app/vendor and native MSE startup, then control only observed
+  // media time/reserve and browser time to replay sparse multi-minute evidence.
+  async function observePlayback(page, id, kind = 'patience', installClock = true) {
+    if (installClock) await page.clock.install();
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Recovery policy replay', true); },
+      `${origin}/stream?id=${id}&kind=${kind}&initial=12&replacement=0&flow=true`);
+    await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.5);
+    await page.evaluate(() => {
+      window.observation = { moving: true, reserve: 8, at: performance.now(), clock: aud.currentTime };
+      Object.defineProperty(aud, 'currentTime', { configurable: true, get: () => observation.clock
+        + (observation.moving ? (performance.now() - observation.at) / 1000 : 0),
+      set: value => {
+        observation.clock = value; observation.at = performance.now();
+        Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime').set.call(aud, value);
+      } });
+      Object.defineProperty(aud, 'buffered', { configurable: true, get: () => ({ length: 1,
+        start: () => 0, end: () => aud.currentTime + observation.reserve }) });
+      window.observeWait = () => {
+        observation.clock = aud.currentTime; observation.at = performance.now(); observation.moving = false;
+        aud.dispatchEvent(new Event('waiting'));
+      };
+      window.observePlaying = () => {
+        observation.at = performance.now(); observation.moving = true;
+        aud.dispatchEvent(new Event('playing'));
+      };
+    });
+    await page.clock.runFor(1000);
+  }
+
+  test('refilled native waits warn immediately and qualify only at the third start and five seconds', async ({ page }) => {
+    const id = `${Date.now()}-app-refilled-waits`;
+    await observePlayback(page, id);
+    const warning = page.getByRole('status').filter({ hasText: 'Playback issues detected…' });
+    await page.evaluate(() => observeWait());
+    await expect(warning).toBeVisible();
+    if (test.info().project.name === 'chromium') await page.screenshot({ path: '.amp/in/artifacts/recovery-warning.png' });
+    await page.clock.runFor(2000);
+    await page.evaluate(() => observePlaying());
+    // Playing alone must not dismiss feedback; clock progress must confirm it.
+    await expect(warning).toBeVisible();
+    await page.clock.runFor(500);
+    await expect(warning).toHaveCount(0);
+    await page.evaluate(() => observeWait());
+    await page.clock.runFor(2500);
+    expect(sessions.get(id).requests).toBe(1);
+    await page.evaluate(() => observePlaying());
+    await page.clock.runFor(500);
+    await page.evaluate(() => observeWait());
+    await page.clock.runFor(250);
+    expect(sessions.get(id).requests).toBe(1);
+    await page.clock.runFor(500);
+    await expect.poll(() => sessions.get(id).requests).toBe(2);
+    const restart = await page.evaluate(() => playbackDiagnostics.report().transitions.find(e => e.type === 'patience-restart'));
+    expect(restart).toMatchObject({ trigger: 'repeated-waits', waitCount: 3, windowMs: 30000 });
+    expect(restart.waitingMs).toBeGreaterThanOrEqual(5000);
+    expect(restart.bufferSeconds).toBe(8);
+    expect(restart.episodeMs).toBeLessThan(7000);
+    await expect(page.getByRole('status').filter({ hasText: 'Reconnecting…' })).toHaveCount(1);
+    if (test.info().project.name === 'chromium') await page.screenshot({ path: '.amp/in/artifacts/recovery-reconnecting.png' });
+    await page.locator('#playPauseBtn').click();
+    await expect(page.getByRole('status').filter({ hasText: /Playback issues|Reconnecting|Buffering/ })).toHaveCount(0);
+  });
+
+  test('a nonempty stalled wait qualifies at twenty seconds, but moving audio and old pairs do not', async ({ page }) => {
+    const id = `${Date.now()}-app-stalled-wait`;
+    await observePlayback(page, id);
+    await page.evaluate(() => aud.dispatchEvent(new Event('waiting')));
+    await page.clock.runFor(31000); // The programme clock still advances; this wait then expires.
+    expect(sessions.get(id).requests).toBe(1);
+    await page.evaluate(() => observeWait());
+    await page.clock.runFor(2000);
+    await page.evaluate(() => observePlaying());
+    await page.clock.runFor(500);
+    await page.evaluate(() => observeWait());
+    await page.clock.runFor(3100);
+    await page.evaluate(() => observePlaying());
+    await page.clock.runFor(30500); // That pair must expire before the next wait.
+    expect(sessions.get(id).requests).toBe(1);
+    await page.evaluate(() => observeWait());
+    await page.clock.runFor(19750);
+    expect(sessions.get(id).requests).toBe(1);
+    await page.clock.runFor(500);
+    await expect.poll(() => sessions.get(id).requests).toBe(2);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .find(e => e.type === 'patience-restart')?.trigger)).toBe('stalled-wait');
+  });
+
+  test('passive onset does not stop audio, but later recovery inherits its exhausted outer budget', async ({ page }) => {
+    const id = `${Date.now()}-app-episode-budget`;
+    await observePlayback(page, id);
+    await page.evaluate(() => observeWait());
+    await page.clock.runFor(1000);
+    await page.evaluate(() => observePlaying());
+    // Each short interruption prevents rearm, without qualifying replacement.
+    for (let i = 0; i < 3; i++) {
+      await page.clock.runFor(40000);
+      await page.evaluate(() => observeWait());
+      await page.clock.runFor(250);
+      await page.evaluate(() => observePlaying());
+    }
+    await page.clock.runFor(500);
+    expect(sessions.get(id).requests).toBe(1);
+    await expect(page.locator('#playPauseBtn')).toHaveText('❚❚');
+    await page.evaluate(() => observeWait());
+    await page.clock.runFor(20250);
+    await expect(page.locator('#playPauseBtn')).toHaveText('▶');
+    expect(sessions.get(id).requests).toBe(1);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(e => e.type === 'patience-timeout'))).toMatchObject({ outcome: 'episode-deadline', remainingMs: 0 });
+  });
+
+  test('pending decoder cleanup cannot extend the shared episode deadline', async ({ page }) => {
+    const id = `${Date.now()}-app-cleanup-budget`;
+    await observePlayback(page, id);
+    await page.evaluate(() => observeWait());
+    await page.clock.runFor(1000);
+    await page.evaluate(() => observePlaying());
+    for (let i = 0; i < 2; i++) {
+      await page.clock.runFor(40000);
+      await page.evaluate(() => observeWait());
+      await page.clock.runFor(250);
+      await page.evaluate(() => observePlaying());
+    }
+    await page.clock.runFor(10000);
+    await page.evaluate(() => {
+      const player = streamPlayer, detach = player.detachAudioElement.bind(player);
+      player.detachAudioElement = async () => {
+        await new Promise(resolve => { window.releaseCleanup = resolve; });
+        await detach();
+      };
+      observeWait();
+    });
+    await page.clock.runFor(20250);
+    await expect.poll(() => page.evaluate(() => Boolean(window.releaseCleanup))).toBe(true);
+    await page.clock.runFor(10000);
+    await expect(page.locator('#playPauseBtn')).toHaveText('▶');
+    await page.evaluate(() => releaseCleanup());
+    expect(sessions.get(id).requests).toBe(1);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(e => e.type === 'patience-timeout'))).toMatchObject({ outcome: 'episode-deadline' });
+  });
+
+  test('one healthy minute clears a passive episode and gives the next stall its own budget', async ({ page }) => {
+    const id = `${Date.now()}-app-passive-rearm`;
+    await observePlayback(page, id);
+    await page.evaluate(() => observeWait());
+    await page.clock.runFor(1000);
+    await page.evaluate(() => observePlaying());
+    await page.clock.runFor(121000); // Healthy playback crosses the old outer deadline.
+    await expect(page.locator('#playPauseBtn')).toHaveText('❚❚');
+    await page.evaluate(() => observeWait());
+    await page.clock.runFor(20250);
+    await expect.poll(() => sessions.get(id).requests).toBe(2);
+    const restart = await page.evaluate(() => playbackDiagnostics.report().transitions.find(e => e.type === 'patience-restart'));
+    expect(restart.episodeMs).toBeLessThan(21000);
+    expect(restart.remainingMs).toBeGreaterThan(99000);
+  });
+
+  for (const stalled of ['headers', 'body', 'playready']) test(`HTTP handoff and late ${stalled} share the first interruption deadline`, async ({ page }) => {
+    const id = `${Date.now()}-app-http-outer-deadline-${stalled}`;
+    await observePlayback(page, id, 'http');
+    await page.evaluate(() => observeWait());
+    await page.clock.runFor(1000);
+    await page.evaluate(() => observePlaying());
+    for (let i = 0; i < 2; i++) {
+      await page.clock.runFor(40000);
+      await page.evaluate(() => observeWait());
+      await page.clock.runFor(250);
+      await page.evaluate(() => observePlaying());
+    }
+    await page.clock.runFor(10000);
+    sessions.get(id).plan = [401, stalled === 'playready' ? 'body' : stalled];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .some(e => e.type === 'http-retry-scheduled'))).toBe(true);
+    await page.clock.runFor(2500);
+    await expect.poll(() => sessions.get(id).requests).toBe(3);
+    // Jump the monotonic clock only: no watchdog tick has had an opportunity
+    // to stop the request before its successful late HTTP response arrives.
+    await page.evaluate(stalled => {
+      const now = performance.now.bind(performance);
+      const expire = () => { performance.now = () => now() + 31000; };
+      if (stalled === 'playready') {
+        delete aud.currentTime; delete aud.buffered;
+        window.lateProgrammeStarts = 0;
+        aud.addEventListener('play', () => { if (aud.src.startsWith('blob:')) lateProgrammeStarts++; });
+        // The library emits this after real MSE buffering, immediately before
+        // its own programme play callback. Capture runs before that callback.
+        streamPlayer.addEventListener('playready', expire, { capture: true, once: true });
+      } else expire();
+    }, stalled);
+    const response = sessions.get(id).response;
+    if (stalled === 'headers') {
+      response.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Access-Control-Allow-Origin': '*' });
+      response.flushHeaders();
+    } else if (stalled === 'playready') {
+      // Valid ICY-framed MP3 reaches the decoder before expiry; only its final
+      // permission to play is delayed beyond the shared episode deadline.
+      const data = Buffer.concat(frames(await fs.readFile('tests/fixtures/recovery-128.mp3')).slice(0, count(12)));
+      for (let at = 0; at < data.length; at += 16384) {
+        response.write(data.subarray(at, at + 16384));
+        if (at + 16384 <= data.length) response.write(Buffer.from([0]));
+      }
+    } else response.write(Buffer.from([1])); // Expired bytes must not reach the decoder.
+    await expect(page.locator('#playPauseBtn')).toHaveText('▶');
+    expect(sessions.get(id).requests).toBe(3);
+    const result = await page.evaluate(() => playbackDiagnostics.report().transitions);
+    expect(result.findLast(e => e.type === 'http-recovery-stopped')).toMatchObject({ outcome: 'episode-deadline', remainingMs: 0 });
+    expect(result.some(e => e.type === 'http-resumed')).toBe(false);
+    if (stalled === 'playready') expect(await page.evaluate(() => lateProgrammeStarts)).toBe(0);
+    await expect(page.getByRole('status').filter({ hasText: /Playback issues|Reconnecting|Buffering/ })).toHaveCount(0);
+  });
+
+  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'provisional-retry']) test(`reserve refinement uses settled normalized completion evidence: ${kind}`, async ({ page }) => {
+    test.setTimeout(90000);
+    // Accelerate only the two reserve owners, as in the native recovery fixture
+    // above. Running every app/vendor timer for an hour is needlessly expensive.
+    await page.addInitScript(() => {
+      let now = 0, serial = 0;
+      const timers = new Map();
+      window.reserveClock = {
+        performance: { now: () => now, timeOrigin: Date.now() },
+        setInterval(fn, ms) { const id = ++serial; timers.set(id, { fn, ms, at: now + ms }); return id; },
+        clearInterval(id) { timers.delete(id); },
+        advance(ms) {
+          for (let i = 0; i < ms; i += 1000) {
+            now += 1000; reserveClock.beforeTick?.();
+            for (const t of [...timers.values()]) if (t.at <= now) { t.at += t.ms; t.fn(); }
+          }
+        }
+      };
+    });
+    const control = (await fs.readFile('stream-player.js', 'utf8'))
+      .replace('const streamRateControl = (() => {', 'const streamRateControl = ((performance, setInterval, clearInterval) => {')
+      .replace('})();\n// Navigation closes', '})(reserveClock.performance, reserveClock.setInterval, reserveClock.clearInterval);\n// Navigation closes');
+    const reserve = (await fs.readFile('stream-reserve.js', 'utf8'))
+      .replace('const reserveView = (() => {', 'const reserveView = ((performance, setInterval) => {')
+      .replace(/\}\)\(\);\s*$/, '})(reserveClock.performance, reserveClock.setInterval);');
+    await page.route('**/stream-player.js*', route => route.fulfill({ contentType: 'text/javascript', body: control }));
+    await page.route('**/stream-reserve.js*', route => route.fulfill({ contentType: 'text/javascript', body: reserve }));
+    await page.reload();
+    await page.waitForFunction(() => liveProbeReady); await page.mouse.click(1, 1);
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Completion replay', true); },
+      `${origin}/stream?id=${Date.now()}-app-completion-${kind}&kind=patience&initial=12&replacement=0&flow=true`);
+    await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.5);
+    await page.evaluate(kind => {
+      // Native startup is real. The following hour is an observation replay,
+      // not an hour of decoded programme; isolate unrelated real media faults.
+      window.requestAnimationFrame = () => 0;
+      for (const type of ['waiting', 'pause', 'ended', 'seeking', 'error', 'emptied']) {
+        aud.addEventListener(type, event => { if (event.isTrusted) event.stopImmediatePropagation(); }, true);
+      }
+      for (const [key, value] of Object.entries({ paused: false, ended: false, seeking: false, readyState: 4, error: null })) {
+        Object.defineProperty(aud, key, { configurable: true, get: () => value });
+      }
+      const clock = reserveClock.performance;
+      const media = aud.currentTime;
+      Object.defineProperty(aud, 'currentTime', { configurable: true, get: () => media + clock.now() / 1000 });
+      Object.defineProperty(aud, 'buffered', { configurable: true, get: () => ({ length: 1,
+        start: () => 0, end: () => aud.currentTime + (clock.now() < 70000 || clock.now() >= 4200000 ? 8.25 : 5) }) });
+      let amber = 8;
+      reserveClock.beforeTick = () => {
+        const ms = clock.now(), t = ms / 1000;
+        const balance = kind === 'near-balanced' ? 0 : kind === 'rising' ? 50
+          : kind === 'unstable' ? (t < 2500 ? -600 : 600) : -200;
+        // The replay's media clock advances at 1x. Produce a reserve slope
+        // whose independently specified nominal balance is correct at any rate.
+        amber += (1 + balance / 1e6) / aud.playbackRate - 1;
+        if (kind === 'boundary' && ms === 4100000 || kind === 'supported-step' && ms === 3900000) amber -= 3;
+        if (kind === 'provisional-retry' && ms === 4100000) {
+          streamRateControl.interrupt('retry'); amber += 3;
+        }
+        aud.dispatchEvent(new CustomEvent('reserveappend', { detail: { source: aud.currentSrc,
+          ms, media: aud.currentTime, rate: aud.playbackRate, completionMs: 1,
+          // Five-second minimum aggregation can extend an excursion's observed
+          // return interval; leave one sampling interval inside the 30s limit.
+          reserve: amber - (kind === 'returning-dip' && t >= 3900 && t < 3925 ? 2 : 0) } }));
+      };
+      // History and visibility cannot alter the shared six-hour estimate.
+      // A diagnostic source override must still leave learning on amber.
+      if (kind === 'near-balanced') reserveView.estimateSource('purple');
+      reserveView.show(false);
+      document.getElementById('reserveHistory').value = '0.25';
+      document.querySelector('[data-reserve-trace="correction"]').checked = false;
+      streamRateControl.arm(); streamRateControl.recovery(true, { refine: true });
+    }, kind);
+    // Yield after the entry ramp so native ratechange events are delivered at
+    // that boundary, rather than being queued until after the hour-long replay.
+    await page.evaluate(() => reserveClock.advance(500000));
+    await page.evaluate(() => reserveClock.advance(3600000));
+    const pending = await page.evaluate(() => streamRateControl.status().recovery);
+    expect(pending.mode).toBe('recovery'); expect(pending.baselinePpm).toBe(0);
+    expect(pending.refinementQualification.reason).toBe('recovery-in-progress');
+    if (kind === 'falling') {
+      const displayed = await page.evaluate(() => reserveView.estimate());
+      expect(displayed.available, JSON.stringify(displayed)).toBe(true);
+      expect(displayed.windowMinutes).toBe(360);
+      // History is 15m; the fit must also exceed the former 30m display cap.
+      expect(displayed.observedMinutes).toBeGreaterThan(30);
+      expect(displayed.nominalRate).toBeCloseTo(.9998, 6);
+      expect(pending.provisionalQualification.nominalBalancePpm).toBeCloseTo((displayed.nominalRate - 1) * 1e6, 1);
+    }
+    if (['boundary', 'provisional-retry'].includes(kind)) {
+      expect(pending.provisionalQualification).toMatchObject({ applied: false, requestedStepPpm: 100 });
+    }
+    if (kind === 'provisional-retry') {
+      expect(await page.evaluate(() => reserveView.estimate('amber'))).toMatchObject({ available: false, supportedGap: true });
+    }
+    await page.evaluate(() => reserveClock.advance(200000));
+    const completed = await page.evaluate(() => streamRateControl.status().recovery);
+    const applied = ['falling', 'boundary', 'supported-step', 'returning-dip', 'provisional-retry'].includes(kind);
+    expect(completed.mode).toBe('baseline');
+    expect(completed.baselinePpm).toBeCloseTo(applied ? -100 : 0, 6);
+    expect(completed.refinementQualification.applied).toBe(applied);
+    expect(completed.refinementQualification.reason).toBe(applied ? 'applied'
+      : kind === 'unstable' ? 'estimate-unstable' : 'within-deadband-or-not-depleting');
+    if (applied && ['supported-step', 'returning-dip'].includes(kind)) expect(completed.refinementQualification.supportedGaps).toBeGreaterThan(0);
+    if (['boundary', 'provisional-retry'].includes(kind)) {
+      expect(completed.refinementQualification.decisionSource).toBe('provisional');
+      expect(completed.refinementQualification.ms).toBe(pending.provisionalQualification.ms);
+      expect(completed.provisionalQualification).toBeNull();
+    }
+    if (applied) {
+      expect(completed.refinementQualification.remainingCorrectionPpm).toBeCloseTo(-200, 1);
+      expect(completed.refinementQualification.source).toBe('amber');
+      expect(completed.refinementQualification.windowMinutes).toBe(360);
+    }
+    const report = await page.evaluate(() => streamRateControl.report());
+    expect(report.events.filter(e => e.type === 'reserve-refinement-qualified')).toHaveLength(1);
+    expect(report.events.filter(e => e.type === 'reserve-baseline-refined')).toHaveLength(applied ? 1 : 0);
+    await page.locator('#playPauseBtn').click();
+  });
+
+  test('bounded HTTP recovery spaces retries, tolerates a network failure and retains correction', async ({ page }) => {
+    test.setTimeout(75000);
+    const id = `${Date.now()}-app-http-recover`;
+    await page.evaluate(url => {
+      volume.mute(); aud.preservesPitch = false; streamRateControl.arm();
+      playStream(url, 'HTTP recovery', true);
+    }, `${origin}/stream?id=${id}&kind=http&flow=true`);
+    await expect.poll(() => page.evaluate(() => streamRateControl.status().phase)).toBe('active');
+    await page.evaluate(() => streamRateControl.correct(-25));
+    await expect.poll(() => page.evaluate(() => aud.playbackRate), { timeout: 8000 }).toBeCloseTo(.999975, 8);
+    sessions.get(id).plan = [401, 'network', 200];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .find(event => event.type === 'http-resumed')?.retryCount), { timeout: 15000 }).toBe(2);
+    expect(sessions.get(id).requests).toBe(4);
+    const times = sessions.get(id).requestsAt;
+    for (const [index, delay] of [[2, 2000], [3, 5000]]) {
+      expect(times[index] - times[index - 1]).toBeGreaterThanOrEqual(delay - 100);
+    }
+    await expect.poll(() => page.evaluate(() => streamRateControl.status().phase)).toBe('active');
+    expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(.999975, 8);
+    await expect(page.locator('#timeDisplay')).toHaveText(/LIVE/);
+    await expect(page.getByRole('status').filter({ hasText: /Reconnecting…|Buffering…/ })).toHaveCount(0);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .some(event => event.type === 'patience-timeout' || event.type === 'http-recovery-stopped'))).toBe(false);
+    // A brief successful decoder is not a fresh recovery allowance.
+    sessions.get(id).plan = [401, 200];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(event => event.type === 'http-resumed')?.retryCount), { timeout: 35000 }).toBe(4);
+    expect(sessions.get(id).requests).toBe(6);
+    await page.locator('#playPauseBtn').click();
+  });
+
+  test('bounded HTTP recovery caps permanent denial and ends genuinely paused', async ({ page }) => {
+    test.setTimeout(75000);
+    const id = `${Date.now()}-app-http-denied`;
+    const reports = [];
+    await page.route('**/report.php', route => {
+      reports.push(route.request().postDataJSON()); return route.fulfill({ status: 204 });
+    });
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Permanent HTTP denial', true); },
+      `${origin}/stream?id=${id}&kind=http`);
+    await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.5);
+    sessions.get(id).plan = Array(6).fill(401);
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect(page.locator('#playPauseBtn')).toHaveText('▶', { timeout: 65000 });
+    await expect(page.locator('#timeDisplay')).toHaveText(/PAUSED/);
+    expect(sessions.get(id).requests).toBe(7); // Established play, denial, then five retries.
+    const times = sessions.get(id).requestsAt.slice(1);
+    for (const [index, delay] of [2000, 5000, 10000, 20000, 20000].entries()) {
+      expect(times[index + 1] - times[index]).toBeGreaterThanOrEqual(delay - 100);
+    }
+    const stopped = await page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(event => event.type === 'http-recovery-stopped'));
+    expect(stopped).toMatchObject({ httpStatus: 401, retryCount: 5, outcome: 'request-limit' });
+    expect(stopped.recoveryMs).toBeLessThan(60000);
+    await expect.poll(() => reports.length).toBe(1);
+    // The unchanged 30s stall monitor may report first; the hourly throttle
+    // must not send a second report when the bounded episode later expires.
+    expect(['stalled-playback', 'http-recovery-failed']).toContain(reports[0].fault.reason);
+    expect(await page.evaluate(() => playbackDiagnostics.report().incidents
+      .some(incident => incident.errors.some(error => error.reason === 'http-recovery-failed')))).toBe(true);
+    expect(reports[0].fault.httpStatuses).toEqual([401]);
+    await page.waitForTimeout(2300);
+    expect(sessions.get(id).requests).toBe(7);
+    await expect(page.getByRole('status').filter({ hasText: /Reconnecting…|Buffering…/ })).toHaveCount(0);
+  });
+
+  for (const stalled of ['headers', 'body']) {
+    test(`bounded HTTP recovery deadline includes missing ${stalled}`, async ({ page }) => {
+      test.setTimeout(100000);
+      const id = `${Date.now()}-app-http-${stalled}`;
+      await page.evaluate(url => { volume.mute(); playStream(url, 'Stalled HTTP recovery', true); },
+        `${origin}/stream?id=${id}&kind=http&initial=11`);
+      await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.5);
+      sessions.get(id).plan = [401, stalled];
+      // Headers case enters via a patience replacement, body case via library retry.
+      if (stalled === 'body') await page.request.get(`${origin}/break?id=${id}`);
+      await expect.poll(() => sessions.get(id).requests, { timeout: 30000 }).toBe(3);
+      await expect(page.locator('#playPauseBtn')).toHaveText('❚❚');
+      await expect(page.locator('#playPauseBtn')).toHaveText('▶', { timeout: 65000 });
+      const stopped = await page.evaluate(() => playbackDiagnostics.report().transitions
+        .findLast(event => event.type === 'http-recovery-stopped'));
+      expect(stopped).toMatchObject({ retryCount: 1, outcome: 'deadline' });
+      expect(stopped.recoveryMs).toBeGreaterThanOrEqual(60000);
+      expect(stopped.recoveryMs).toBeLessThan(61500);
+      expect(sessions.get(id).requests).toBe(3);
+      await expect.poll(() => sessions.get(id).closed.includes(3)).toBe(true);
+      await expect(page.locator('#timeDisplay')).toHaveText(/PAUSED/);
+    });
+  }
+
+  for (const action of ['pause', 'station-change']) {
+    test(`bounded HTTP recovery cancels pending retries on ${action}`, async ({ page }) => {
+      const id = `${Date.now()}-app-http-${action}`;
+      await page.evaluate(url => { volume.mute(); playStream(url, 'Cancelled HTTP recovery', true); },
+        `${origin}/stream?id=${id}&kind=http`);
+      await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.5);
+      sessions.get(id).plan = [401, 401];
+      await page.request.get(`${origin}/break?id=${id}`);
+      await expect(page.getByRole('status').filter({ hasText: 'Reconnecting…' })).toBeVisible();
+      await expect(page.locator('#playPauseBtn')).toHaveText('❚❚');
+      if (action === 'pause') await page.locator('#playPauseBtn').click();
+      else await page.evaluate(url => playStream(url, 'Next station', true),
+        `${origin}/stream?id=${id}-next&kind=patience`);
+      await page.waitForTimeout(3000);
+      expect(sessions.get(id).requests).toBe(2);
+      if (action === 'pause') await expect(page.locator('#timeDisplay')).toHaveText(/PAUSED/);
+      else {
+        await expect(page.locator('#nowPlaying')).toHaveText('Next station');
+        await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.5);
+      }
+      await expect(page.getByRole('status').filter({ hasText: 'Reconnecting…' })).toHaveCount(0);
+    });
+  }
+
+  test('bounded HTTP recovery never retries an initial denial', async ({ page }) => {
+    const id = `${Date.now()}-app-http-initial`;
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Initial denial', true); },
+      `${origin}/stream?id=${id}&kind=http&deny=true`);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .find(event => event.type === 'http-recovery-stopped')?.outcome)).toBe('not-started');
+    await expect(page.locator('#playPauseBtn')).toHaveText('▶');
+    await page.waitForTimeout(2300);
+    expect(sessions.get(id).requests).toBe(1);
+  });
+
+  test('bounded HTTP recovery rearms only after a minute of healthy programme playback', async ({ page }) => {
+    test.setTimeout(85000);
+    const id = `${Date.now()}-app-http-rearm`;
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Healthy HTTP recovery', true); },
+      `${origin}/stream?id=${id}&kind=http&flow=true`);
+    await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.5);
+    sessions.get(id).plan = [401, 200];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .find(event => event.type === 'http-resumed')?.retryCount)).toBe(1);
+    await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 65000 }).toBeGreaterThan(62);
+    sessions.get(id).plan = [401, 200];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .filter(event => event.type === 'http-resumed').length)).toBe(2);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(event => event.type === 'http-resumed')?.retryCount)).toBe(1);
+    expect(sessions.get(id).requests).toBe(5);
+    await page.locator('#playPauseBtn').click();
+  });
+
+  test('rapid sub-tick waits rebuild reserve once and share the continuous-starvation allowance', async ({ page, browserName }) => {
+    test.skip(browserName !== 'firefox', 'Chromium needs a larger native refill; this fixture reproduces Firefox sub-tick churn.');
+    test.setTimeout(70000);
+    const id = `${Date.now()}-app-short-waits`;
+    const errors = []; page.on('pageerror', error => errors.push(String(error)));
+    await page.route('**/report.php', route => route.fulfill({ status: 204 }));
+    let feeds = 0;
+    await page.exposeFunction('feedShortWait', async () => {
+      // Shorter than the 250ms watchdog tick: only native-event observation can
+      // reliably account for these waits. Feed real MP3, not synthetic events.
+      await new Promise(resolve => setTimeout(resolve, 150));
+      if (sessions.get(id)?.requests !== 1) return;
+      sessions.get(id).feed(++feeds < 24 ? .18 : 12);
+    });
+    await page.evaluate(() => {
+      aud.addEventListener('waiting', () => {
+        if (aud.currentSrc.startsWith('blob:') && aud.currentTime > 1) window.feedShortWait();
+      });
+    });
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Rapid short waits', true); },
+      `${origin}/stream?id=${id}&kind=patience&initial=11&replacement=12`);
+    await expect.poll(() => sessions.get(id)?.requests, { timeout: 30000 }).toBe(2);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .find(event => event.type === 'patience-resumed')?.bufferSeconds)).toBeGreaterThan(10);
+    const report = await page.evaluate(() => playbackDiagnostics.report());
+    const restart = report.transitions.find(event => event.type === 'patience-restart');
+    expect(restart.trigger).toBe('short-waits');
+    expect(restart.waitCount).toBeGreaterThanOrEqual(6);
+    expect(restart.waitingMs).toBeGreaterThanOrEqual(2000);
+    expect(restart.windowMs).toBe(15000);
+    expect(report.startups.at(-1).milestones.find(event => event.phase === 'patience-restart').trigger).toBe('short-waits');
+    expect(sessions.get(id).closed).toContain(1);
+    await expect(page.locator('#playPauseBtn')).toHaveText('❚❚');
+    // Changing trigger kind must not grant a second allowance before 60s healthy.
+    await expect(page.locator('#playPauseBtn')).toHaveText('▶', { timeout: 30000 });
+    expect(sessions.get(id).requests).toBe(2);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(event => event.type === 'patience-timeout')?.trigger)).toBe('continuous');
+    expect(errors).toEqual([]);
+  });
+
+  test('a burst of tiny native waits does not restart', async ({ page, browserName }) => {
+    test.skip(browserName !== 'firefox', 'Chromium needs a larger native refill; this fixture reproduces Firefox sub-tick churn.');
+    test.setTimeout(40000);
+    const id = `${Date.now()}-app-tiny-waits`;
+    let feeds = 0;
+    await page.exposeFunction('feedTinyWait', async () => {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      if (sessions.get(id)?.requests !== 1) return;
+      sessions.get(id).feed(++feeds < 7 ? .18 : 12);
+    });
+    await page.evaluate(() => {
+      aud.addEventListener('waiting', () => {
+        if (aud.currentSrc.startsWith('blob:') && aud.currentTime > 1) window.feedTinyWait();
+      });
+    });
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Tiny harmless waits', true); },
+      `${origin}/stream?id=${id}&kind=patience&initial=11&replacement=12`);
+    await expect.poll(() => feeds, { timeout: 25000 }).toBe(7);
+    await expect.poll(() => page.evaluate(() => aud.buffered.length &&
+      aud.buffered.end(aud.buffered.length - 1) - aud.currentTime)).toBeGreaterThan(10);
+    await page.waitForTimeout(2500);
+    expect(sessions.get(id).requests).toBe(1);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .some(event => event.type === 'patience-restart'))).toBe(false);
+    await page.locator('#playPauseBtn').click();
+  });
+
+  test('restarts once, rebuilds reserve with feedback, then stops a repeated starvation', async ({ page }) => {
+    test.setTimeout(75000);
+    const errors = []; page.on('pageerror', e => errors.push(String(e)));
+    const reports = [];
+    await page.route('**/report.php', route => {
+      reports.push(route.request().postDataJSON());
+      return route.fulfill({ status: 204 });
+    });
+    const id = `${Date.now()}-app-patience-burst`;
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Synthetic patience test', true); },
+      `${origin}/stream?id=${id}&kind=patience&initial=11&replacement=0`);
+    await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.3);
+    await expect.poll(() => sessions.get(id)?.requests, { timeout: 30000 }).toBe(2);
+    expect(sessions.get(id).closed).toContain(1);
+    await expect(page.getByRole('status').filter({ hasText: 'Reconnecting…' })).toBeVisible();
+    const restart = await page.evaluate(() => playbackDiagnostics.report().transitions.find(e => e.type === 'patience-restart'));
+    expect(restart.starvationMs).toBeGreaterThanOrEqual(10000);
+    expect(restart.starvationMs).toBeLessThan(12000);
+    await page.request.get(`${origin}/feed?id=${id}&seconds=4`);
+    await expect(page.getByRole('status').filter({ hasText: 'Buffering…' })).toBeVisible();
+    expect(await page.evaluate(() => aud.currentTime)).toBe(0);
+    await page.request.get(`${origin}/feed?id=${id}&seconds=9`);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .find(e => e.type === 'patience-resumed')?.bufferSeconds)).toBeGreaterThan(10);
+    await expect(page.getByRole('status').filter({ hasText: /Reconnecting…|Buffering…/ })).toHaveCount(0);
+    await expect(page.locator('#playPauseBtn')).toHaveText('❚❚');
+    // Less than one minute of normal playback must not grant another restart.
+    await expect(page.locator('#playPauseBtn')).toHaveText('▶', { timeout: 35000 });
+    await expect(page.locator('#timeDisplay')).toHaveText(/PAUSED/);
+    expect(sessions.get(id).requests).toBe(2);
+    expect(await page.evaluate(() => playbackDiagnostics.report().incidents
+      .some(i => i.reason === 'patience-restart-exhausted' || i.errors?.some(e => e.reason === 'patience-restart-exhausted')))).toBe(true);
+    await expect.poll(() => reports.length).toBe(1);
+    expect(reports[0].fault.reason).toBe('patience-restart-exhausted');
+    expect(reports[0]).not.toHaveProperty('diagnostics');
+    expect(errors).toEqual([]);
+  });
+
+  test('leaves short waits alone and a user pause cancels the pending restart', async ({ page }) => {
+    test.setTimeout(55000);
+    const id = `${Date.now()}-app-patience-pause`;
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Short stall', true); },
+      `${origin}/stream?id=${id}&kind=patience&initial=11`);
+    await expect.poll(() => page.evaluate(() => programmeWaits.length), { timeout: 18000 }).toBe(1);
+    await page.waitForTimeout(3000);
+    await page.request.get(`${origin}/feed?id=${id}&seconds=4`);
+    const clock = await page.evaluate(() => aud.currentTime);
+    await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(clock + .2);
+    expect(sessions.get(id).requests).toBe(1);
+    await expect.poll(() => page.evaluate(() => programmeWaits.length), { timeout: 10000 }).toBe(2);
+    await page.waitForTimeout(8000);
+    await page.locator('#playPauseBtn').click();
+    await expect(page.locator('#timeDisplay')).toHaveText(/PAUSED/);
+    await page.waitForTimeout(3000);
+    expect(sessions.get(id).requests).toBe(1);
+    await expect(page.getByRole('status').filter({ hasText: /Reconnecting…|Buffering…/ })).toHaveCount(0);
+  });
+
+  test('does not restart an obsolete station while old decoder cleanup is pending', async ({ page }) => {
+    test.setTimeout(45000);
+    const oldId = `${Date.now()}-app-patience-old`, nextId = `${Date.now()}-app-patience-next`;
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Old station', true); },
+      `${origin}/stream?id=${oldId}&kind=patience&initial=11`);
+    await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.3);
+    await page.evaluate(() => {
+      const player = streamPlayer, detach = player.detachAudioElement.bind(player);
+      player.detachAudioElement = async () => {
+        window.cleanupPending = true;
+        await new Promise(resolve => { window.releaseCleanup = resolve; });
+        player.detachAudioElement = detach;
+        await detach();
+      };
+    });
+    await expect.poll(() => page.evaluate(() => window.cleanupPending), { timeout: 30000 }).toBe(true);
+    await page.evaluate(url => playStream(url, 'New station', true),
+      `${origin}/stream?id=${nextId}&kind=patience&initial=12`);
+    await page.evaluate(() => releaseCleanup());
+    await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.3);
+    await expect(page.locator('#nowPlaying')).toHaveText('New station');
+    await expect(page.locator('#timeDisplay')).toHaveText(/LIVE/);
+    expect(sessions.get(oldId).requests).toBe(1);
+    expect(sessions.get(nextId).requests).toBe(1);
+    await expect(page.getByRole('status').filter({ hasText: /Reconnecting…|Buffering…/ })).toHaveCount(0);
+  });
+
+  test('permits another recovery only after a full minute of progressing playback', async ({ page }) => {
+    test.setTimeout(130000);
+    const id = `${Date.now()}-app-patience-rearm`;
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Rearmed recovery', true); },
+      `${origin}/stream?id=${id}&kind=patience&initial=11&replacement=11&flow=true`);
+    await expect.poll(() => sessions.get(id)?.requests, { timeout: 30000 }).toBe(2);
+    await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 70000 }).toBeGreaterThan(62);
+    sessions.get(id).endFlow();
+    await expect.poll(() => sessions.get(id).requests, { timeout: 30000 }).toBe(3);
+    await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.3);
+    await expect(page.locator('#timeDisplay')).toHaveText(/LIVE/);
+    await page.locator('#playPauseBtn').click();
+  });
+
+  test('does not compete with the library retry during a long wait', async ({ page }) => {
+    test.setTimeout(45000);
+    const id = `${Date.now()}-app-patience-retry`;
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Library retry', true); },
+      `${origin}/stream?id=${id}&kind=patience&initial=11&replacement=0`);
+    await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.3);
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => page.evaluate(() => streamPlayer.state)).toBe('retrying');
+    await expect.poll(() => page.evaluate(() => programmeWaits.length), { timeout: 18000 }).toBe(1);
+    await page.waitForTimeout(12000);
+    expect(sessions.get(id).requests).toBe(2);
+    expect(await page.evaluate(() => streamPlayer.state)).toBe('retrying');
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .some(e => e.type === 'patience-restart'))).toBe(false);
+    await page.locator('#playPauseBtn').click();
+    await expect(page.locator('#timeDisplay')).toHaveText(/PAUSED/);
+  });
+
+  test('bounds a replacement that never supplies headers or audio', async ({ page }) => {
+    test.setTimeout(65000);
+    const id = `${Date.now()}-app-patience-unavailable`;
+    await page.evaluate(url => { volume.mute(); playStream(url, 'Unavailable replacement', true); },
+      `${origin}/stream?id=${id}&kind=patience&initial=11&replacement=0`);
+    await expect.poll(() => sessions.get(id)?.requests, { timeout: 30000 }).toBe(2);
+    await expect(page.locator('#playPauseBtn')).toHaveText('▶', { timeout: 35000 });
+    await expect(page.locator('#timeDisplay')).toHaveText(/PAUSED/);
+    expect(sessions.get(id).requests).toBe(2);
+    await expect(page.getByRole('status').filter({ hasText: /Reconnecting…|Buffering…/ })).toHaveCount(0);
+  });
+});
+
 for (const kind of ['pcm', 'crc']) {
   test(`app listening time survives a real ${kind} reconnection`, async ({ page, baseURL }) => {
     test.setTimeout(45000);
@@ -299,24 +1602,41 @@ for (const kind of ['pcm', 'crc']) {
     await page.waitForFunction(() => liveProbeReady);
     // Mute output, not decoding: this uses the real app, library and media stack.
     await page.mouse.click(1, 1);
-    await page.evaluate(async url => {
+    await page.evaluate(url => {
       volume.mute();
       playStream(url, 'Synthetic recovery station', true);
-      await Promise.resolve();
+    }, `${origin}/stream?id=${id}&kind=${kind}`);
+    await page.waitForFunction(() => streamPlayer !== null);
+    await page.evaluate(() => {
       window.handoffs = [];
       streamPlayer.addEventListener('warn', event => handoffs.push(event.detail.map(String).join(' ')));
-    }, `${origin}/stream?id=${id}&kind=${kind}`);
+    });
     await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 15000 }).toBeGreaterThan(4);
+    await page.evaluate(() => updateVisualiserEnabled(true));
+    await page.locator('[data-vis="reserve"]').click();
+    await expect(page.locator('#reserveView')).toBeVisible();
+    await expect(page.locator('#waveformContainer')).toBeHidden();
+    await expect(page.locator('#reserveNow')).toHaveText(/\d+\.\d{3} s/);
+    await expect(page.locator('#reserveRateNow')).toHaveText('+0.0 ppm');
+    await page.selectOption('#reserveScale', '12');
+    // Selection/inspection is observational, not a seek, pause or rate command.
+    await page.locator('#reserveGraph').focus();
+    await page.keyboard.press('ArrowLeft');
+    expect(await page.evaluate(() => aud.playbackRate)).toBe(1);
+    expect(await page.evaluate(() => aud.paused)).toBe(false);
     const before = await page.evaluate(() => ({ source: aud.currentSrc, clock: aud.currentTime }));
-    await expect(page.locator('#timeDisplay')).toHaveText(/LIVE\s+0:0[34]/);
+    await expect(page.locator('#timeDisplay')).toHaveText(/LIVE/);
     await page.request.get(`${origin}/break?id=${id}`);
     await expect.poll(() => page.evaluate(kind => handoffs.some(message =>
       message.includes(kind === 'pcm' ? '% confidence' : 'overlapping audio')), kind), { timeout: 15000 }).toBe(true);
     if (kind === 'pcm') {
       await expect.poll(() => page.evaluate(() => aud.currentSrc), { timeout: 15000 }).not.toBe(before.source);
-      await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(0.7);
+      await expect(page.getByRole('status').filter({ hasText: 'Buffering…' })).toBeVisible();
+      // A new decoder must now accumulate ten seconds before it can resume.
+      await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 15000 }).toBeGreaterThan(0.7);
       expect(await page.evaluate(() => aud.currentTime)).toBeLessThan(before.clock);
     }
+    await expect(page.getByRole('status').filter({ hasText: 'Buffering…' })).toHaveCount(0);
     // The old media clock would now show under 4s after PCM replacement.
     // The session clock must preserve at least the original four seconds.
     const displayed = await page.locator('#timeDisplay').innerText();
@@ -324,5 +1644,8 @@ for (const kind of ['pcm', 'crc']) {
     const current = await page.evaluate(() => aud.currentTime);
     await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(current + 1.2);
     await expect(page.locator('#timeDisplay')).not.toHaveText(displayed);
+    await page.locator('[data-vis="spectrum"]').click();
+    await expect(page.locator('#reserveView')).toBeHidden();
+    await expect(page.locator('#waveformContainer')).toBeVisible();
   });
 }

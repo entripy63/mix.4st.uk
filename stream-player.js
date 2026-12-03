@@ -5,14 +5,31 @@
 // instead of ending silently. This triggers IcecastMetadataPlayer's internal
 // retry with seamless CRC32/PCM sync, surviving proxy timeouts (e.g. Cloud Run 60min).
 const _originalFetch = window.fetch;
+let _arrivalRequest = 0;
+let streamHttpFailure = null;
+let streamRecoveryAllowed = null;
+let streamHttpRecovering = false;
+playbackDiagnostics.arrivalProducer?.('fetch', 1);
 window.fetch = async function(...args) {
   const attempt = playbackDiagnostics.requestAttempt(args[0]);
+  // Capture the owner at request start: a late response must not act on a
+  // replacement decoder, even when it belongs to the same listening attempt.
+  const httpFailure = streamHttpFailure;
+  const recoveryAllowed = attempt !== undefined && attempt === playbackDiagnostics.attempt ? streamRecoveryAllowed : null;
+  const checkRecovery = () => {
+    if (recoveryAllowed && !recoveryAllowed()) throw new DOMException('Recovery expired or cancelled', 'AbortError');
+  };
+  checkRecovery();
   if (attempt !== undefined) playbackDiagnostics.milestone('fetch-start', { attempt });
   let response;
   try {
     response = await _originalFetch.apply(this, args);
   } catch (error) {
     if (attempt !== undefined) playbackDiagnostics.milestone('fetch-error', { attempt });
+    throw error;
+  }
+  try { checkRecovery(); } catch (error) {
+    response.body?.cancel().catch(() => {});
     throw error;
   }
   if (attempt !== undefined && response.status >= 400 && response.status <= 599) {
@@ -26,9 +43,12 @@ window.fetch = async function(...args) {
   if (attempt !== undefined) playbackDiagnostics.milestone('fetch-headers', {
     attempt, httpStatus: response.status, mediaType: ct
   });
+  if (attempt !== undefined && response.status >= 400 && response.status <= 599) httpFailure?.(response.status, attempt);
   // PLS/M3U playlists also use audio/* types, but their normal EOF must remain
   // readable by fetchPlaylist(), not become a synthetic stream failure.
   const isPlaylist = ct.includes('scpls') || ct.includes('mpegurl');
+  const arrivalRequest = attempt !== undefined && ct.startsWith('audio/') && !isPlaylist ? ++_arrivalRequest : undefined;
+  if (arrivalRequest !== undefined) playbackDiagnostics.arrival?.('headers', { request: arrivalRequest, attempt });
   let headers = response.headers;
   let body = response.body;
   const failOnClose = ct.startsWith('audio/') && !isPlaylist && !response.headers.get('Content-Length');
@@ -49,6 +69,12 @@ window.fetch = async function(...args) {
     let firstByte = true;
     body = body.pipeThrough(new TransformStream({
       transform(chunk, controller) {
+        // Error/playlist bodies retain ordinary fetch semantics for callers;
+        // only successful programme audio can revive a pending decoder.
+        if (response.ok && ct.startsWith('audio/') && !isPlaylist) checkRecovery();
+        if (arrivalRequest !== undefined && chunk.byteLength) playbackDiagnostics.arrival?.('bytes', {
+          request: arrivalRequest, attempt, count: chunk.byteLength
+        });
         if (firstByte && chunk.byteLength) {
           firstByte = false;
           if (attempt !== undefined) playbackDiagnostics.milestone('fetch-first-byte', { attempt, httpStatus: response.status });
@@ -60,17 +86,495 @@ window.fetch = async function(...args) {
     }));
   }
   if (headers !== response.headers || body !== response.body) {
-    return new Response(body, {
+    response = new Response(body, {
       status: response.status,
       statusText: response.statusText,
       headers,
     });
   }
+  // Numeric identity only; do not clone/tee/read ahead to observe arrival.
+  if (arrivalRequest !== undefined) Object.defineProperty(response, Symbol.for('mix.streamArrivalRequest'), { value: arrivalRequest });
   return response;
 };
 
 let streamPlayer = null;
+let streamGeneration = 0;
+let streamRecoveryTimer = null;
+let streamRecoveryEvents = null;
+let streamStopping = Promise.resolve();
 let streamPageUnloading = false;
+// Test sites automatically start reserve recovery and bounded refinement.
+// Other sites retain opt-in console control. See tools/manual-stream-rate/.
+const streamRateControl = (() => {
+  const LIMIT = 500 / 1e6;
+  const SLEW = 4.9 / 1e6;
+  let phase = 'off', reason = null;
+  let player = null, source = null, timer = null;
+  let target = 1, lastTick = null;
+  let station = null, rememberedRate = 1;
+  let automatic = ['m.4st.uk', 'p.4st.uk', 't.4st.uk'].includes(new URL(location.href).hostname);
+  // Recovery thresholds remain reserve-only. Refinement separately qualifies
+  // the settled, baseline-relative estimate at successful completion.
+  let recovery = null;
+  let sequence = 0;
+  const events = [];
+
+  function writeRate(rate) {
+    if (aud.playbackRate === rate) return;
+    aud.playbackRate = rate;
+    if (typeof reserveView !== 'undefined') reserveView.rateChange?.();
+  }
+  function log(type, details = {}) {
+    events.push({ sequence: ++sequence, ms: performance.now(), type,
+      media: aud.currentTime, actual: aud.playbackRate, target, ...details });
+    if (events.length > 512) events.shift();
+  }
+  function status() {
+    return { phase, reason, automatic, actual: aud.playbackRate, defaultRate: aud.defaultPlaybackRate,
+      target, rememberedRate, timeOrigin: performance.timeOrigin,
+      preservesPitch: aud.preservesPitch, hidden: document.hidden,
+      recovery: recovery && { enabled: recovery.enabled, mode: recovery.mode,
+        baselinePpm: (recovery.baseline - 1) * 1e6,
+        initialBaselinePpm: (recovery.initialBaseline - 1) * 1e6,
+        refinementEnabled: recovery.refine, refinementPending: recovery.refinementPending,
+        refinementQualification: recovery.qualification ?? null,
+        provisionalQualification: recovery.provisional ? { ...recovery.provisional,
+          qualificationAgeSeconds: (performance.now() - recovery.provisional.ms) / 1000,
+          expired: performance.now() > recovery.provisional.ms + 600000 } : null,
+        provisionalReason: recovery.provisionalReason ?? null,
+        learnedPpm: (recovery.baseline - recovery.initialBaseline) * 1e6,
+        reference: recovery.reference,
+        entryThreshold: recovery.reference === null ? null : Math.max(recovery.reference - 2, .75 * recovery.reference),
+        acquiredAt: recovery.acquiredAt, reason: recovery.reason,
+        pendingSeconds: recovery.pending === null ? 0 : (performance.now() - recovery.pending) / 1000 } };
+  }
+  function resetRecoveryObservation(why, retain = false) {
+    if (!recovery) return;
+    recovery.candidates = []; recovery.previous = null; recovery.pending = null;
+    recovery.lastSample = null; recovery.reason = why;
+    if (!retain) { recovery.estimates = []; recovery.estimate = null; clearProvisional(why); }
+  }
+  function observeRefinement(now) {
+    if (!recovery.refine) return;
+    const basis = typeof reserveView === 'undefined'
+      ? { available: false, reason: 'Reserve estimator not loaded.' } : reserveView.estimate('amber');
+    const previous = recovery.estimate;
+    recovery.estimate = basis;
+    if (basis.continuity === undefined || !basis.available && !basis.supportedGap
+      || previous && ['continuity', 'source', 'correctionBaseRate'].some(key => basis[key] !== previous[key])) {
+      recovery.estimates = [];
+      clearProvisional('evidence-invalidated');
+    }
+    const updates = recovery.estimates;
+    // Keep one boundary anchor for clipped support only, not count or spread.
+    while (updates.length > 1 && updates[1].ms < now - 1800000) updates.shift();
+    if (!updates.length) recovery.estimateGap = false;
+    if (!basis.available) {
+      if (basis.supportedGap && updates.length) recovery.estimateGap = true;
+      observeProvisional(now);
+      return;
+    }
+    // A supported analysis hole retains records, never manufactures new ones.
+    // Held estimates cannot earn repeated minute updates or fresh settling credit.
+    if (!updates.length || now - updates.at(-1).ms >= 60000 && basis.sampleMs > updates.at(-1).sampleMs) {
+      updates.push({ ms: now, sampleMs: basis.sampleMs, ppm: basis.remainingCorrectionPpm,
+        supportedGap: !!recovery.estimateGap });
+      recovery.estimateGap = false;
+    }
+    observeProvisional(now);
+  }
+  function qualifyRefinement(now) {
+    const basis = recovery.estimate, records = recovery.estimates;
+    const updates = records.filter(p => p.ms >= now - 1800000);
+    let supportedMs = 0, supportStart = null, supportEnd = null;
+    for (let i = 1; i < records.length; i++) {
+      const a = records[i - 1], b = records[i];
+      if (b.supportedGap || b.ms - a.ms > 90000 || b.sampleMs <= a.sampleMs) continue;
+      const start = Math.max(a.ms, now - 1800000), end = Math.min(b.ms, now);
+      if (end <= start) continue;
+      supportedMs += end - start; supportStart ??= start; supportEnd = end;
+    }
+    const result = { ms: now, source: 'amber', windowMinutes: 360, applied: false,
+      requestedStepPpm: 0, appliedStepPpm: 0, baselinePpm: (recovery.baseline - 1) * 1e6 };
+    if (!basis?.available) return { ...result, reason: 'estimate-unavailable', detail: basis?.reason };
+    const values = [...updates.map(p => p.ppm), basis.remainingCorrectionPpm];
+    Object.assign(result, { remainingCorrectionPpm: basis.remainingCorrectionPpm,
+      nominalBalancePpm: (basis.nominalRate - 1) * 1e6, section: basis.section,
+      segment: basis.segment, epoch: basis.epoch, continuity: basis.continuity,
+      sections: basis.sectionCount, supportedGaps: updates.filter(p => p.supportedGap).length,
+      observedMinutes: basis.observedMinutes,
+      ageSeconds: (now - basis.sampleMs) / 1000, updates: updates.length,
+      settlingMinutes: updates.length ? (now - updates[0].ms) / 60000 : 0,
+      spreadPpm: Math.max(...values) - Math.min(...values) });
+    result.supportedMinutes = supportedMs / 60000;
+    result.envelopeMinutes = supportStart === null ? 0 : (supportEnd - supportStart) / 60000;
+    if (basis.observedMinutes < 30 || result.supportedMinutes < 23 || result.envelopeMinutes < 29
+      || now - updates.at(-1).ms > 90000
+      || updates.some((p, i) => i && p.ms - updates[i - 1].ms > 90000 && !p.supportedGap)) {
+      return { ...result, reason: 'insufficient-settling-support' };
+    }
+    if (result.spreadPpm > 50) return { ...result, reason: 'estimate-unstable' };
+    // Rate-to-ppm conversion can move an exact tier by ~1e-10ppm. Round only
+    // sub-microppm representation error, not meaningful measurement differences.
+    const deficit = Math.round(-basis.remainingCorrectionPpm * 1e6) / 1e6;
+    result.requestedStepPpm = deficit > 150 ? 100 : deficit > 75 ? 50 : deficit > 25 ? 25 : 0;
+    return { ...result, reason: result.requestedStepPpm ? 'settled-deficit' : 'within-deadband-or-not-depleting' };
+  }
+  function clearProvisional(why) {
+    if (recovery.provisional) recovery.provisionalReason = why;
+    recovery.provisional = null;
+  }
+  function observeProvisional(now) {
+    if (!recovery.refinementPending || recovery.mode !== 'recovery') return;
+    const basis = recovery.estimate;
+    const cached = recovery.provisional;
+    if (cached && (now > cached.ms + 600000
+      || cached.baselinePpm !== (recovery.baseline - 1) * 1e6
+      || ['continuity', 'source', 'correctionBaseRate'].some(key => cached[key] !== basis[key]))) {
+      clearProvisional(now > cached.ms + 600000 ? 'expired' : 'evidence-invalidated');
+    }
+    const due = now >= recovery.nextProvisional;
+    if (!due && !recovery.provisional) return;
+    const qualification = qualifyRefinement(now);
+    if (['estimate-unstable', 'within-deadband-or-not-depleting'].includes(qualification.reason)) {
+      clearProvisional(qualification.reason);
+    }
+    if (!due) return;
+    recovery.nextProvisional += (Math.floor((now - recovery.nextProvisional) / 300000) + 1) * 300000;
+    if (qualification.requestedStepPpm && (!cached || basis.sampleMs > cached.sampleMs)) {
+      recovery.provisional = { ...qualification, sampleMs: basis.sampleMs,
+        correctionBaseRate: basis.correctionBaseRate, expiresAt: now + 600000 };
+      recovery.provisionalReason = null;
+    }
+  }
+  function suspendRecovery(why) {
+    if (!recovery) return;
+    recovery.refinementPending = false; recovery.estimates = []; recovery.estimate = null;
+    recovery.qualification = { direction: 'unknown', reason: why, applied: false };
+    recovery.enabled = false; resetRecoveryObservation(why);
+    log('reserve-suspended', { reason: why });
+  }
+  function sampleRecovery(now) {
+    if (!recovery?.enabled) return;
+    if (recovery.lastSample !== null && now - recovery.lastSample < 5000) return;
+    recovery.lastSample = now;
+    const clock = aud.currentTime;
+    let reserve = null;
+    for (let i = 0; i < aud.buffered.length; i++) {
+      if (aud.buffered.start(i) <= clock && clock <= aud.buffered.end(i)) {
+        reserve = aud.buffered.end(i) - clock; break;
+      }
+    }
+    observeRefinement(now);
+    if (!Number.isFinite(reserve) || !Number.isFinite(clock)) { resetRecoveryObservation('reserve-unavailable', true); return; }
+    const previous = recovery.previous;
+    recovery.previous = { now, clock, rate: aud.playbackRate };
+    if (!previous || now - previous.now > 15000 || now <= previous.now || clock <= previous.clock) {
+      recovery.candidates = []; recovery.pending = null;
+      recovery.reason = 'qualifying-playback'; return;
+    }
+    if (aud.playbackRate !== target) {
+      recovery.candidates = []; recovery.pending = null; recovery.reason = 'rate-ramping'; return;
+    }
+    // Resume the current mode before qualifying a fresh decoder's reserve.
+    const desired = recovery.mode === 'recovery' ? 1 - LIMIT : recovery.baseline;
+    if (target !== desired) {
+      recovery.pending = null; recovery.reason = 'rate-ramping';
+      apply({ targetRate: desired, reserveMode: recovery.mode }, true); return;
+    }
+    if (recovery.reference === null || recovery.referenceSource !== source) {
+      recovery.reason = 'acquiring-reference';
+      if (previous.rate !== desired) {
+        recovery.candidates = []; return;
+      }
+      recovery.candidates.push({ now, reserve });
+      if (now - recovery.candidates[0].now < 60000) return;
+      if (recovery.candidates.length < 10) { recovery.candidates = []; return; }
+      const values = recovery.candidates.map(sample => sample.reserve).sort((a, b) => a - b);
+      const mid = Math.floor(values.length / 2);
+      const previousReference = recovery.reference;
+      recovery.reference = values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
+      recovery.referenceSource = source;
+      recovery.acquiredAt = now; recovery.candidates = []; recovery.pending = null; recovery.reason = null;
+      log('reserve-reference', { reference: recovery.reference, previousReference, baseline: recovery.baseline });
+      return; // Acquisition earns no retrospective entry or exit credit.
+    }
+    recovery.reason = null;
+    const qualifies = recovery.mode === 'baseline'
+      ? reserve < Math.max(recovery.reference - 2, .75 * recovery.reference) : reserve >= recovery.reference;
+    if (!qualifies) { recovery.pending = null; return; }
+    if (recovery.pending === null) recovery.pending = now;
+    if (now - recovery.pending < (recovery.mode === 'baseline' ? 300000 : 30000)) return;
+    let refined = false;
+    if (recovery.mode === 'baseline') {
+      recovery.refinementPending = recovery.refine;
+      recovery.qualification = recovery.refine ? { reason: 'recovery-in-progress', applied: false } : null;
+      recovery.provisional = null; recovery.provisionalReason = null;
+      recovery.nextProvisional = now + 300000;
+    } else if (recovery.refinementPending) {
+      // Evaluate before the return ramp invalidates the fitted recovery section.
+      let qualification = { ...qualifyRefinement(now), decisionSource: 'fresh', completionMs: now };
+      const cached = recovery.provisional;
+      if (qualification.reason === 'estimate-unavailable' && recovery.estimate.supportedGap && cached) {
+        qualification = { ...cached, decisionSource: 'provisional', completionMs: now,
+          provisionalAgeSeconds: (now - cached.ms) / 1000, ageSeconds: (now - cached.sampleMs) / 1000 };
+      } else if (recovery.provisionalReason) qualification.provisionalReason = recovery.provisionalReason;
+      const next = Math.max(recovery.initialBaseline - 300 / 1e6,
+        1 - LIMIT + 25 / 1e6, recovery.baseline - qualification.requestedStepPpm / 1e6);
+      if (qualification.requestedStepPpm && next < recovery.baseline - 1e-12) {
+        const previousBaseline = recovery.baseline;
+        recovery.baseline = next;
+        refined = true;
+        qualification.appliedStepPpm = (previousBaseline - next) * 1e6;
+        log('reserve-baseline-refined', { previousBaseline, baseline: next,
+          initialBaseline: recovery.initialBaseline, ...qualification,
+          qualificationMs: qualification.ms, ms: now, applied: true, reason: 'applied' });
+      }
+      recovery.qualification = { ...qualification, applied: refined,
+        resultingBaselinePpm: (recovery.baseline - 1) * 1e6,
+        authorityLimited: qualification.requestedStepPpm > qualification.appliedStepPpm + 1e-6,
+        ...(qualification.requestedStepPpm ? { reason: refined ? 'applied' : 'authority-exhausted' } : {}) };
+      log('reserve-refinement-qualified', { ...recovery.qualification, qualificationMs: qualification.ms, ms: now });
+      recovery.refinementPending = false; recovery.estimates = []; recovery.estimate = null;
+      recovery.provisional = null;
+    }
+    recovery.mode = recovery.mode === 'baseline' ? 'recovery' : 'baseline'; recovery.pending = null;
+    apply({ targetRate: recovery.mode === 'recovery' ? 1 - LIMIT : recovery.baseline,
+      reserveMode: recovery.mode, reference: recovery.reference, reserve }, true);
+    if (refined) window.dispatchEvent(new Event('streamratecontrolrefined'));
+  }
+  function requireActive() {
+    if (phase !== 'active') throw new Error('Rate control is not active; call arm() before startup or during healthy unit-rate MSE playback.');
+    if (!valid()) { suspend('source-or-backend', true); throw new Error('Rate control is waiting for a supported source.'); }
+  }
+  function estimate() {
+    return typeof reserveView === 'undefined' ? { available: false, reason: 'Reserve estimator not loaded.' }
+      : reserveView.estimate();
+  }
+  function valid() {
+    return player === streamPlayer && player?.playbackMethod === 'mediasource'
+      && !aud.srcObject && aud.src === source && aud.currentSrc === source;
+  }
+  function invalidate(why) {
+    if (why === 'station-change') recovery = null;
+    else suspendRecovery(why);
+    clearInterval(timer); timer = null;
+    const wasEnabled = phase !== 'off';
+    phase = 'off'; reason = why; target = rememberedRate = 1;
+    // Only station changes or an explicit return to normal forget the correction.
+    if (wasEnabled) {
+      aud.defaultPlaybackRate = 1; writeRate(1);
+      log('reset', { reason });
+    }
+    player = null; source = null;
+  }
+  function selectStation(url, playlist = null) {
+    const selected = url === null ? null : new URL(playlist || unwrapProxiedUrl(url) || url, location.href).href;
+    if (station !== null && station !== selected) {
+      const armed = phase === 'armed';
+      invalidate('station-change');
+      if (armed) phase = 'armed'; // Explicitly armed for the next startup.
+    }
+    station = selected;
+  }
+  function healthy() {
+    return streamPlayer?.state === 'playing' && streamPlayer.playbackMethod === 'mediasource'
+      && !aud.srcObject && aud.src.startsWith('blob:') && aud.currentSrc === aud.src
+      && !aud.paused && !aud.ended && !aud.seeking && !aud.error && aud.readyState >= 3
+      && !aud.preservesPitch && aud.defaultPlaybackRate === 1
+      && Number.isFinite(aud.playbackRate) && Math.abs(aud.playbackRate - 1) <= LIMIT + 1e-12;
+  }
+  function suspend(why, resetRate = false) {
+    resetRecoveryObservation(why, true);
+    if (recovery?.enabled) observeRefinement(performance.now());
+    if (phase === 'off' || phase === 'armed') return;
+    if (phase === 'releasing') { invalidate('disabled-during-interruption'); return; }
+    target = rememberedRate;
+    if (resetRate) { aud.defaultPlaybackRate = 1; writeRate(1); }
+    if (phase !== 'suspended') {
+      phase = 'suspended'; reason = why;
+      log('suspend', { reason });
+    }
+  }
+  function tick() {
+    const now = performance.now(), elapsed = now - lastTick;
+    lastTick = now;
+    if (phase === 'starting' || phase === 'suspended') {
+      if (!healthy()) {
+        if (streamPlayer && streamPlayer.playbackMethod !== 'mediasource') suspend('unsupported-backend', true);
+        return;
+      }
+      const resumed = phase === 'suspended' || rememberedRate !== 1;
+      player = streamPlayer; source = aud.src;
+      writeRate(rememberedRate);
+      target = rememberedRate;
+      phase = 'active'; reason = null;
+      log(resumed ? 'resume' : 'active'); return;
+    }
+    if (!['active', 'releasing'].includes(phase)) return;
+    if (!valid() || !healthy()) {
+      const resetRate = !valid() || aud.preservesPitch || aud.defaultPlaybackRate !== 1
+        || !Number.isFinite(aud.playbackRate) || Math.abs(aud.playbackRate - 1) > LIMIT + 1e-12 || !!aud.error;
+      suspend('media-state-changed', resetRate); return;
+    }
+    // Visibility is diagnostic context, not a control interlock. Late callbacks
+    // get at most one second of slew credit; recovery separately rejects gaps.
+    const step = SLEW * Math.max(0, Math.min(1, elapsed / 1000));
+    const next = aud.playbackRate + Math.max(-step, Math.min(step, target - aud.playbackRate));
+    if (next !== aud.playbackRate) {
+      writeRate(next);
+      lastTick = performance.now(); // setter cost must not become extra slew credit
+      log('rate');
+    }
+    rememberedRate = target === 1 && !recovery?.enabled ? 1 : aud.playbackRate;
+    if (phase === 'releasing' && aud.playbackRate === 1) {
+      phase = 'off'; reason = 'released'; clearInterval(timer); timer = null;
+      log('released');
+    }
+    if (phase === 'active') {
+      if (automatic && !recovery) streamRateControl.recovery(true, { refine: true });
+      sampleRecovery(now);
+    }
+  }
+  function apply(command, automated = false) {
+    requireActive();
+    if (!healthy()) throw new Error('Correction requires healthy native MSE playback.');
+    if (aud.playbackRate !== target) throw new Error('A rate correction is still being applied; wait for the ramp to finish.');
+    if (!automated) { automatic = false; suspendRecovery('manual-correction'); }
+    const requested = command.targetRate ?? aud.playbackRate + command.deltaPpm / 1e6;
+    target = Math.max(1 - LIMIT, Math.min(1 + LIMIT, requested));
+    log('correct', { ...command, requestedRate: requested, limited: target !== requested });
+    return { ...status(), limited: target !== requested };
+  }
+  // Listeners exist only for armed rate control and are removed on stop.
+  function boundary(event) {
+    suspend(`media:${event.type}`, ['emptied', 'loadstart', 'error'].includes(event.type));
+    if (recovery && (state.userPausedStream || aud.seeking)) clearProvisional(`media:${event.type}`);
+  }
+  const boundaries = ['emptied', 'loadstart', 'pause', 'ended', 'seeking', 'waiting', 'error'];
+  function prepare() {
+    if (automatic && phase === 'off' && window.MediaSource && 'preservesPitch' in aud
+      && !aud.preservesPitch && aud.playbackRate === 1 && aud.defaultPlaybackRate === 1) {
+      phase = 'armed'; reason = null; target = 1;
+      log('arm', { automatic: true });
+    }
+    if (phase !== 'armed' && phase !== 'suspended') return;
+    boundaries.forEach(type => aud.addEventListener(type, boundary));
+    phase = 'starting'; log('prepare');
+  }
+  function watch(nextPlayer) {
+    if (phase !== 'starting' && phase !== 'suspended') return;
+    clearInterval(timer);
+    player = nextPlayer; lastTick = performance.now(); timer = setInterval(tick, 1000);
+  }
+  return {
+    arm() {
+      if (phase !== 'off' || aud.preservesPitch !== false
+        || aud.playbackRate !== 1 || aud.defaultPlaybackRate !== 1) {
+        throw new Error('Arming requires inactive rate control, pitch preservation off and unit playback rates.');
+      }
+      if (streamPlayer ? (streamPlayer.state !== 'playing' || streamPlayer.playbackMethod !== 'mediasource'
+        || aud.paused || aud.ended || aud.seeking || aud.error || aud.readyState < 3
+        || aud.srcObject || !aud.src.startsWith('blob:') || aud.currentSrc !== aud.src) : !aud.paused) {
+        throw new Error('Arm while fully stopped or during healthy native MSE playback.');
+      }
+      // Require the media capabilities, not a particular browser/version.
+      if (!window.MediaSource || !('preservesPitch' in aud)) throw new Error('Unsupported browser for rate control.');
+      automatic = false;
+      phase = 'armed'; reason = null; target = 1;
+      log('arm');
+      // Attach synchronously so an interruption immediately after arm() freezes
+      // commands too; only a new startup needs to wait for its first tick.
+      if (streamPlayer) { prepare(); watch(streamPlayer); tick(); }
+      return status();
+    },
+    correct(ppm) {
+      if (!Number.isFinite(ppm)) throw new Error('Choose a finite relative correction in ppm.');
+      return apply({ deltaPpm: ppm });
+    },
+    recovery(enabled = true, { refine = recovery?.refine ?? false } = {}) {
+      if (typeof enabled !== 'boolean') throw new Error('Choose true to enable reserve recovery or false to suspend it.');
+      if (typeof refine !== 'boolean') throw new Error('Choose true or false for experimental baseline refinement.');
+      if (!enabled) { automatic = false; suspendRecovery('manual-suspension'); return status(); }
+      requireActive();
+      if (!healthy() || aud.playbackRate !== target) {
+        throw new Error('Reserve recovery requires healthy MSE playback at a settled baseline.');
+      }
+      if (recovery?.enabled) {
+        recovery.refine = refine;
+        if (!refine) {
+          recovery.refinementPending = false; recovery.estimates = []; recovery.estimate = null;
+          clearProvisional('refinement-opt-out');
+          recovery.qualification = { direction: 'unknown', reason: 'refinement-opt-out', applied: false };
+        }
+        return status();
+      }
+      if (recovery && aud.playbackRate !== recovery.baseline) {
+        throw new Error('Return to the captured baseline before resuming reserve recovery; the reference is retained.');
+      }
+      if (aud.playbackRate <= 1 - LIMIT) throw new Error('The baseline leaves no reserve-recovery authority.');
+      recovery ||= { initialBaseline: aud.playbackRate, baseline: aud.playbackRate,
+        reference: null, acquiredAt: null, refinementPending: false };
+      recovery.refine = refine;
+      recovery.enabled = true; recovery.mode = 'baseline'; resetRecoveryObservation('acquiring-reference');
+      if (recovery.reference !== null) recovery.reason = 'qualifying-playback';
+      log('reserve-enabled', { baseline: recovery.baseline, reference: recovery.reference });
+      return status();
+    },
+    estimate,
+    compensate() {
+      requireActive();
+      const basis = estimate();
+      if (!basis.available) throw new Error(basis.reason);
+      return apply({ targetRate: basis.nominalRate,
+        requestedRate: basis.nominalRate, basisSegment: basis.segment, basisEpoch: basis.epoch,
+        basisRate: basis.baseRate, windowMinutes: basis.windowMinutes,
+        secondsPerHour: basis.secondsPerHour, observedMinutes: basis.observedMinutes });
+    },
+    normal() {
+      rememberedRate = 1;
+      if (phase === 'suspended' || phase === 'starting') {
+        target = 1; writeRate(1);
+      } else { requireActive(); target = 1; }
+      automatic = false;
+      suspendRecovery('manual-normal');
+      log('normal'); return status();
+    },
+    disable() {
+      automatic = false;
+      suspendRecovery('manual-disable');
+      rememberedRate = 1;
+      if (phase === 'armed') { phase = 'off'; reason = 'disarmed'; log('disarm'); }
+      else if (phase === 'starting' || phase === 'suspended') invalidate('disabled-before-playback');
+      else if (phase === 'active') {
+        requireActive(); target = 1; phase = 'releasing'; log('disable');
+      }
+      return status();
+    },
+    status,
+    report: () => ({ schema: 1, timeOrigin: performance.timeOrigin, status: status(),
+      discardedEvents: sequence - events.length, events: events.map(event => ({ ...event })) }),
+    // App lifecycle hooks, also used by arm() to attach without media writes.
+    prepare,
+    watch,
+    selectStation,
+    interrupt(why) {
+      if (typeof reserveView !== 'undefined') reserveView.interrupt?.(why);
+      resetRecoveryObservation(why, true);
+      if (recovery?.enabled) observeRefinement(performance.now());
+    },
+    stop(keepArmed = false) {
+      // Stopping media detaches the actuator, not the station's correction.
+      if (phase === 'armed' && keepArmed) return;
+      if (phase === 'armed') invalidate('disarmed');
+      else suspend('stop');
+      if (recovery && !keepArmed) clearProvisional('stop');
+      clearInterval(timer); timer = null; player = null; source = null;
+      if (phase !== 'off') { aud.defaultPlaybackRate = 1; writeRate(1); }
+      boundaries.forEach(type => aud.removeEventListener(type, boundary));
+    }
+  };
+})();
 // Navigation closes the input too; that is not a playback failure to recover from.
 window.addEventListener('beforeunload', () => { streamPageUnloading = true; });
 window.addEventListener('pageshow', () => { streamPageUnloading = false; });
@@ -79,61 +583,156 @@ const MSE_MAX_RESTARTS = 3;
 const MSE_RESTART_WINDOW = 60000; // 1 minute
 
 async function streamPlay(url, displayText) {
+  streamRateControl.selectStation(url, state.streamM3u);
   const attempt = playbackDiagnostics.attempt;
   playbackDiagnostics.milestone('stop-previous-start', { attempt });
-  await streamStop();
+  const stopping = streamStop(true);
+  const generation = streamGeneration;
+  await stopping;
+  const ownsPlayback = () => generation === streamGeneration && !streamPageUnloading
+    && state.isStream && !state.userPausedStream && attempt === playbackDiagnostics.attempt;
+  if (!ownsPlayback()) return;
   playbackDiagnostics.milestone('stop-previous-end', { attempt });
+  let started = false, played = false, usedRestart = false, replacing = false;
+  let httpRecovery = null;
+  const httpRetryDelays = [2000, 5000, 10000, 20000, 20000];
+  let starvationAt = null, healthyAt = null, replacementDeadline = null, interruptionAt = null;
+  let lastClock = null, lastSource = null, lastTick = performance.now();
+  let shortWaits = [], waitingAt = null, recoveryDetails = {};
+  let episodeAt = null, playbackToast = null, libraryRecovery = false;
+  const resetShortWaits = () => { shortWaits = []; waitingAt = null; };
+  const episodeDetails = () => episodeAt === null ? {} : {
+    episodeMs: performance.now() - episodeAt,
+    remainingMs: Math.max(0, episodeAt + 120000 - performance.now())
+  };
+  const beginEpisode = (now = performance.now()) => { episodeAt ??= now; };
+  const recoveryPending = () => replacing || libraryRecovery || replacementDeadline !== null || httpRecovery && !httpRecovery.resumed;
+  const allowRecovery = (required = recoveryPending()) => {
+    if (!ownsPlayback()) return false;
+    if (!required) return true;
+    const now = performance.now();
+    if (episodeAt !== null && now >= episodeAt + 120000) {
+      if (httpRecovery) stopHttpRecovery('episode-deadline');
+      else stopRecovery('patience-replacement-timeout', 'episode-deadline');
+      return false;
+    }
+    if (httpRecovery && !httpRecovery.resumed && now >= httpRecovery.deadline) {
+      stopHttpRecovery('deadline'); return false;
+    }
+    if (replacementDeadline !== null && now >= replacementDeadline) {
+      stopRecovery('patience-replacement-timeout', 'deadline'); return false;
+    }
+    return true;
+  };
+  const recoverySnapshot = () => {
+    const clock = aud.currentTime, source = aud.currentSrc;
+    let reserve = 0;
+    for (let i = 0; i < aud.buffered.length; i++) {
+      if (aud.buffered.start(i) <= clock && clock <= aud.buffered.end(i)) {
+        reserve = aud.buffered.end(i) - clock; break;
+      }
+    }
+    const programme = !replacing && ['playing', 'retrying'].includes(streamPlayer?.state)
+      && streamPlayer.playbackMethod === 'mediasource' && source.startsWith('blob:')
+      && source === aud.src && !aud.paused && !aud.seeking && !aud.error;
+    return { clock, source, reserve, programme, eligible: programme && streamPlayer.state === 'playing' };
+  };
 
   // Enable ICY metadata support on the proxy
   const icyUrl = url.includes('?') ? url + '&icy=1' : url + '?icy=1';
   playbackDiagnostics.watchStream(icyUrl, attempt);
 
-  const startPlayer = () => {
-    if (streamPageUnloading) return;
+  const stopPlayback = () => {
+    // Update intent before asynchronous teardown; an old completion must never
+    // pause a different station selected while cleanup was pending.
+    state.userPausedStream = true;
+    streamStop();
+    updatePlayPauseBtn(); updateTimeDisplay();
+  };
+  const startPlayer = (reconnecting = false) => {
+    if (!allowRecovery()) return;
+    lastClock = null;
+    lastSource = null;
+    healthyAt = starvationAt = null;
+    started = false;
+    resetShortWaits();
     playbackDiagnostics.milestone('player-start', { attempt });
-    streamPlayer = new IcecastMetadataPlayer(icyUrl, {
+    streamRateControl.prepare();
+    playbackToast = streamStartupFeedback.show(reconnecting ? 'Reconnecting…' : 'Connecting to stream…');
+    let playerStopped = false;
+    const player = streamPlayer = new IcecastMetadataPlayer(icyUrl, {
       audioElement: aud,
       metadataTypes: ['icy'],
-      bufferLength: 3,
+      // Startup/replacement threshold, not a target for an already-playing decoder.
+      bufferLength: STREAM_STARTUP_BUFFER_SECONDS,
       enableLogging: true,
       onLoad: () => playbackDiagnostics.milestone('library-load', { attempt }),
       onStreamStart: () => playbackDiagnostics.milestone('stream-start', { attempt }),
       onStream: () => playbackDiagnostics.milestone('stream-audio', { attempt }),
-      onBuffer: bufferSeconds => playbackDiagnostics.milestone('buffering', { attempt, bufferSeconds }),
-      onRetry: () => playbackDiagnostics.milestone('retry', { attempt }),
+      onBuffer: bufferSeconds => {
+        playbackDiagnostics.milestone('buffering', { attempt, bufferSeconds });
+        if (playerStopped || streamPlayer !== player || !ownsPlayback()) return;
+        if (!allowRecovery()) return;
+        streamStartupFeedback.update(playbackToast, 'Buffering…');
+      },
+      onRetry: () => {
+        playbackDiagnostics.milestone('retry', { attempt });
+        if (!playerStopped && streamPlayer === player && ownsPlayback()) {
+          if (episodeAt !== null && healthyAt === null) libraryRecovery = true;
+          if (!allowRecovery()) return;
+          streamRateControl.interrupt('retry');
+          resetShortWaits();
+          healthyAt = starvationAt = null;
+        }
+      },
       onMetadata: (metadata) => {
+        if (playerStopped || streamPlayer !== player || !ownsPlayback()) return;
         document.dispatchEvent(new CustomEvent('streamMetadata', {
           detail: { metadata, displayText }
         }));
       },
       onPlay: () => {
+        if (playerStopped || streamPlayer !== player || !ownsPlayback()) return;
+        if (!allowRecovery()) return;
+        // Library Playing can describe a placeholder, not advancing programme audio.
         playbackDiagnostics.milestone('playback-start', { attempt });
         updatePlayPauseBtn(); updateTimeDisplay();
       },
-      onStop: () => { updatePlayPauseBtn(); updateTimeDisplay(); },
+      onStop: () => {
+        playerStopped = true;
+        if (streamPlayer !== player || !ownsPlayback()) return;
+        if (!replacing && (!httpRecovery || httpRecovery.resumed)) {
+          clearInterval(streamRecoveryTimer); streamRecoveryTimer = null;
+          streamRecoveryEvents?.abort(); streamRecoveryEvents = null;
+        }
+        if (!replacing) streamStartupFeedback.clear(playbackToast);
+        updatePlayPauseBtn(); updateTimeDisplay();
+      },
       onError: (message, error) => {
         if (streamPageUnloading) return;
         try {
-          // Network errors (fetch failures, aborts) are retried by the library internally
           const msg = String(message || '') + ' ' + String(error?.message || '');
+          const isHttpError = error?.name === 'HTTP Response Error';
+          const httpStatus = isHttpError ? Number(/^(\d{3}) received from /.exec(error.message)?.[1]) || undefined : undefined;
           const isNetworkError = /network|fetch|abort/i.test(msg);
           playbackDiagnostics.problem('stream-error', {
-            category: isNetworkError ? 'network' : error?.name === 'NotAllowedError' ? 'autoplay' : 'decoder',
+            category: isHttpError ? 'http' : isNetworkError ? 'network' : error?.name === 'NotAllowedError' ? 'autoplay' : 'decoder',
             priority: isNetworkError ? 0 : 1,
-            attempt, errorName: error?.name || null,
+            attempt, errorName: error?.name || null, httpStatus,
             source: url
           });
-          if (isNetworkError) return;
-
+          // Preserve old diagnostic evidence without changing the current owner.
+          if (playerStopped || streamPlayer !== player || !ownsPlayback()) return;
           if (error?.name === 'NotAllowedError') {
-            // Browser blocked autoplay — stop the player and reset UI to paused
-            streamStop().then(() => {
-              state.userPausedStream = true;
-              updatePlayPauseBtn();
-              updateTimeDisplay();
-            });
+            stopPlayback();
             return;
           }
+          if (isHttpError || httpRecovery) {
+            recoverHttp(player, httpStatus);
+            return;
+          }
+          // Outside a bounded HTTP episode, keep the library's network recovery.
+          if (isNetworkError) return;
           // Non-network errors (e.g. MSE internal TypeError) — restart the stream
           const now = Date.now();
           mseRestarts.push(now);
@@ -142,16 +741,14 @@ async function streamPlay(url, displayText) {
           if (mseRestarts.length > MSE_MAX_RESTARTS) {
             playbackDiagnostics.problem('restart-limit', { priority: 2, persistent: true, source: url, attempt });
             console.error(`streamPlay: ${MSE_MAX_RESTARTS} restarts in ${MSE_RESTART_WINDOW / 1000}s, giving up:`, message, error);
-            streamStop().then(() => {
-              state.userPausedStream = true;
-              updatePlayPauseBtn();
-              updateTimeDisplay();
-            });
+            stopPlayback();
             return;
           }
           console.warn('streamPlay: non-network error, restarting stream:', message, error);
-          if (streamPlayer) {
-            streamStop().then(() => startPlayer());
+          if (played) beginEpisode();
+          if (allowRecovery(true)) {
+            replacementDeadline ??= performance.now() + 30000;
+            replacePlayer(player, true);
           }
         } catch (handlerError) {
           console.error('streamPlay: onError handler failed:', handlerError);
@@ -159,21 +756,253 @@ async function streamPlay(url, displayText) {
       },
     });
 
+    streamHttpFailure = (status, requestAttempt) => {
+      if (requestAttempt === attempt && !playerStopped && streamPlayer === player && ownsPlayback()) recoverHttp(player, status);
+    };
+    streamRecoveryAllowed = (owner = player) => owner === player && !playerStopped && streamPlayer === player && allowRecovery();
     playbackDiagnostics.watchPlayer?.(streamPlayer, attempt);
+    streamRateControl.watch(streamPlayer);
     streamPlayer.play();
   };
 
+  const stopRecovery = (reason, outcome) => {
+    playbackDiagnostics.milestone('patience-timeout', { attempt, ...recoveryDetails, ...episodeDetails(), outcome });
+    playbackDiagnostics.problem(reason, { attempt, priority: 2, persistent: true, source: url });
+    stopPlayback();
+  };
+  const stopHttpRecovery = (outcome, httpStatus = httpRecovery?.status) => {
+    playbackDiagnostics.milestone('http-recovery-stopped', {
+      attempt, httpStatus, retryCount: httpRecovery?.count ?? 0,
+      recoveryMs: httpRecovery ? performance.now() - httpRecovery.start : 0, ...episodeDetails(), outcome
+    });
+    playbackDiagnostics.problem('http-recovery-failed', {
+      attempt, category: 'http', httpStatus, priority: 2, persistent: true, source: url
+    });
+    stopPlayback();
+  };
+  const recoverHttp = (player, httpStatus) => {
+    if (replacing) return;
+    const now = performance.now();
+    if (!played) { stopHttpRecovery('not-started', httpStatus); return; }
+    beginEpisode(now);
+    if (!allowRecovery(true)) return;
+    if (!httpRecovery) {
+      httpRecovery = { start: now, deadline: now + 60000, count: 0, nextAt: null, resumed: false };
+      // HTTP recovery supersedes the shorter patience replacement deadline;
+      // both paths share the healthy-playback rearm, not stacked allowances.
+      replacementDeadline = null;
+      usedRestart = true;
+    }
+    if (httpStatus !== undefined) httpRecovery.status = httpStatus;
+    httpRecovery.resumed = false;
+    if (now >= httpRecovery.deadline) { stopHttpRecovery('deadline'); return; }
+    if (httpRecovery.count === httpRetryDelays.length) { stopHttpRecovery('request-limit'); return; }
+    const delay = httpRetryDelays[httpRecovery.count++];
+    streamHttpRecovering = true;
+    httpRecovery.nextAt = now + delay;
+    playbackDiagnostics.milestone('http-retry-scheduled', {
+      attempt, httpStatus, retryCount: httpRecovery.count, retryDelayMs: delay, recoveryMs: now - httpRecovery.start,
+      ...episodeDetails()
+    });
+    // Abort the library's retry loop before it can make uncontrolled requests.
+    // The existing watchdog owns the delay, cancellation and absolute deadline.
+    replacePlayer(player, true, true);
+  };
+  const replacePlayer = async (player, reconnecting = false, waitForHttp = false) => {
+    if (replacing || !ownsPlayback() || streamPlayer !== player) return;
+    if (!allowRecovery(true)) return;
+    replacing = true;
+    playbackToast = streamStartupFeedback.show('Reconnecting…');
+    resetShortWaits();
+    if (typeof reserveView !== 'undefined') reserveView.interrupt('buffer-reset');
+    streamRateControl.stop(true);
+    try {
+      await detachStreamPlayer(player);
+      if (streamPlayer === player && allowRecovery(true) && !waitForHttp) startPlayer(reconnecting);
+    } catch (error) {
+      if (ownsPlayback()) {
+        if (httpRecovery) stopHttpRecovery('restart-failed');
+        else stopRecovery('restart-failed');
+      }
+    } finally { replacing = false; }
+  };
+
+  const recoverStarvation = (now, reserve, details) => {
+    recoveryDetails = details;
+    beginEpisode(now);
+    if (!allowRecovery(true)) return;
+    if (usedRestart) { stopRecovery('patience-restart-exhausted'); return; }
+    usedRestart = true;
+    interruptionAt = starvationAt ?? waitingAt ?? now;
+    replacementDeadline = now + 30000;
+    playbackDiagnostics.milestone('patience-restart', {
+      attempt, ...details, ...episodeDetails(), starvationMs: now - interruptionAt, bufferSeconds: reserve
+    });
+    replacePlayer(streamPlayer, true);
+  };
+  const checkShortWaits = (now, reserve) => {
+    shortWaits = shortWaits.filter(wait => (wait.end ?? now) > now - 30000);
+    if (waitingAt === null) return;
+    for (const [windowMs, minimumCount, minimumMs, trigger] of [
+      [15000, 6, 2000, 'short-waits'], [30000, 3, 5000, 'repeated-waits']
+    ]) {
+      if (trigger === 'short-waits' && reserve > 0.12) continue;
+      const cutoff = now - windowMs;
+      const waits = shortWaits.filter(wait => trigger !== 'short-waits' || wait.nearEmpty);
+      const waitCount = waits.filter(wait => wait.start >= cutoff).length;
+      const waitingMs = waits.reduce((total, wait) =>
+        total + Math.max(0, (wait.end ?? now) - Math.max(wait.start, cutoff)), 0);
+      if (waitCount >= minimumCount && waitingMs >= minimumMs) {
+        recoverStarvation(now, reserve, { trigger, waitCount, waitingMs, windowMs });
+        return;
+      }
+    }
+  };
+  // Native events retain sub-tick waits. Playing closes the measured wait but
+  // only clock progress in the watchdog can establish healthy playback/rearm.
+  streamRecoveryEvents = new AbortController();
+  const recoveryEvent = event => {
+    if (!allowRecovery()) return;
+    const now = performance.now(), { eligible, programme, reserve } = recoverySnapshot();
+    if (event.type === 'waiting' && programme && started) {
+      beginEpisode(now);
+      healthyAt = null;
+      if (!eligible) libraryRecovery = true;
+      playbackToast = streamStartupFeedback.show('Playback issues detected…');
+      if (!allowRecovery()) return;
+    }
+    if (now - lastTick > 1500 || !eligible || !started ||
+        ['pause', 'seeking', 'emptied'].includes(event.type)) {
+      resetShortWaits();
+      healthyAt = starvationAt = null;
+      return;
+    }
+    if (event.type === 'waiting') {
+      healthyAt = null;
+      if (waitingAt === null) {
+        waitingAt = now;
+        shortWaits.push({ start: now, end: null, clock: aud.currentTime, nearEmpty: reserve <= 0.12 });
+        // Overflow drops old evidence conservatively, never grows without bound.
+        if (shortWaits.length > 64) shortWaits.shift();
+      }
+      checkShortWaits(now, reserve);
+    } else if (event.type === 'playing' && waitingAt !== null) {
+      shortWaits[shortWaits.length - 1].end = now;
+      waitingAt = null;
+    }
+  };
+  ['waiting', 'playing', 'play', 'pause', 'seeking', 'emptied'].forEach(type =>
+    aud.addEventListener(type, recoveryEvent, { signal: streamRecoveryEvents.signal }));
   startPlayer();
+  // Programme starvation, not silence, startup buffering or a library retry.
+  // One forced restart; rearm only after a full minute of progressing playback.
+  streamRecoveryTimer = setInterval(() => {
+    if (!allowRecovery()) { starvationAt = healthyAt = null; return; }
+    const now = performance.now(), elapsed = now - lastTick;
+    lastTick = now;
+    if (httpRecovery && !httpRecovery.resumed) {
+      if (now >= httpRecovery.deadline) { stopHttpRecovery('deadline'); return; }
+      if (!replacing && httpRecovery.nextAt !== null && now >= httpRecovery.nextAt) {
+        httpRecovery.nextAt = null;
+        playbackDiagnostics.milestone('http-retry-start', {
+          attempt, retryCount: httpRecovery.count, recoveryMs: now - httpRecovery.start, ...episodeDetails()
+        });
+        startPlayer(true);
+      }
+    }
+    const { clock, source, reserve, programme, eligible } = recoverySnapshot();
+    const advanced = source === lastSource && lastClock !== null && clock - lastClock > 0.02
+      && clock - lastClock <= elapsed / 1000 * 1.5 + 0.1
+      // Progress before the Waiting event cannot disprove the new stall.
+      && (waitingAt === null || clock - shortWaits[shortWaits.length - 1].clock > 0.02);
+    if (source !== lastSource) resetShortWaits();
+    lastClock = clock; lastSource = source;
+    if (elapsed <= 1500 && advanced && programme && aud.readyState >= 3) {
+      libraryRecovery = false;
+      streamStartupFeedback.clear(playbackToast);
+    }
+    if (elapsed > 1500 || !eligible) {
+      resetShortWaits();
+      starvationAt = healthyAt = null;
+      return;
+    }
+    if (advanced) {
+      starvationAt = null;
+      // Native Waiting is not proof of a stall when the programme clock moves.
+      if (waitingAt !== null) {
+        shortWaits[shortWaits.length - 1].end = now;
+        waitingAt = null;
+      }
+      if (aud.readyState >= 3) {
+        started = played = true;
+        if (httpRecovery && !httpRecovery.resumed) {
+          httpRecovery.resumed = true;
+          streamHttpRecovering = false;
+          playbackDiagnostics.milestone('http-resumed', {
+            attempt, retryCount: httpRecovery.count, recoveryMs: now - httpRecovery.start, bufferSeconds: reserve,
+            ...episodeDetails()
+          });
+        }
+        if (replacementDeadline !== null) {
+          playbackDiagnostics.milestone('patience-resumed', {
+            attempt, ...recoveryDetails, ...episodeDetails(), starvationMs: now - interruptionAt, bufferSeconds: reserve
+          });
+          replacementDeadline = null;
+        }
+        if (healthyAt === null) healthyAt = now;
+        if (now - healthyAt >= 60000) { usedRestart = false; httpRecovery = null; episodeAt = null; }
+      } else healthyAt = null;
+      return;
+    }
+    healthyAt = null;
+    if (started && waitingAt !== null) {
+      if (now - waitingAt >= 20000) {
+        recoverStarvation(now, reserve, { trigger: 'stalled-wait', waitingMs: now - waitingAt });
+        return;
+      }
+      checkShortWaits(now, reserve);
+      if (replacing || !ownsPlayback()) return;
+    }
+    if (!started || reserve > 0.12) { starvationAt = null; return; }
+    if (starvationAt === null) {
+      starvationAt = now;
+      beginEpisode(now);
+      playbackToast = streamStartupFeedback.show('Playback issues detected…');
+    }
+    if (now - starvationAt >= 10000) {
+      recoverStarvation(now, reserve, { trigger: 'continuous' });
+    } else checkShortWaits(now, reserve);
+  }, 250);
 }
 
-async function streamStop() {
-  if (streamPlayer) {
-    try { await streamPlayer.stop(); } catch (_) { /* abort expected */ }
-    streamPlayer.detachAudioElement();
-    streamPlayer = null;
-  }
+async function streamStop(keepArmed = false) {
+  streamGeneration++;
+  streamHttpFailure = null;
+  streamRecoveryAllowed = null;
+  streamHttpRecovering = false;
+  clearInterval(streamRecoveryTimer); streamRecoveryTimer = null;
+  streamRecoveryEvents?.abort(); streamRecoveryEvents = null;
+  streamStartupFeedback.clear();
+  streamRateControl.stop(keepArmed);
+  const player = streamPlayer;
+  streamPlayer = null;
+  await detachStreamPlayer(player);
+}
+
+function detachStreamPlayer(player) {
+  // Old cleanup must finish before any new player can own the shared element.
+  const stopping = streamStopping.then(async () => {
+    if (!player) return;
+    try { await player.stop(); } catch (_) { /* abort expected */ }
+    await player.detachAudioElement();
+  });
+  streamStopping = stopping.catch(() => {});
+  return stopping;
 }
 
 function streamIsActive() {
-  return streamPlayer !== null;
+  // Pending owned recovery is still cancellable with Pause, even while its
+  // decoder is detached between HTTP attempts. Terminal stops clear this flag.
+  return streamPlayer !== null && (streamHttpRecovering && !state.userPausedStream
+    || !['stopping', 'stopped'].includes(streamPlayer.state));
 }

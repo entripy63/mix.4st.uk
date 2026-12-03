@@ -278,6 +278,87 @@ test('stream playback enters live mode and supports pause/resume', async ({ page
   await expect(page.locator('#playPauseBtn')).toHaveClass(/playing/);
 });
 
+test('stream startup feedback survives callback-only playback and clears on pause or terminal stop', async ({ page }) => {
+  await page.waitForFunction(() => liveProbeReady);
+  await page.clock.install();
+  await page.evaluate(() => {
+    IcecastMetadataPlayer.prototype.play = function () {};
+    resolveStreamPlaybackUrl = () => new Promise(resolve => { window.finishConnecting = resolve; });
+    window._currentBrowsedPreset = { streams: [{ name: 'Feedback test station', m3u: 'https://radio.example/listen.pls' }] };
+    void playPresetStream(0);
+  });
+  const connecting = page.getByRole('status').filter({ hasText: 'Connecting to stream…' });
+  await expect(connecting).toBeVisible();
+  await page.clock.runFor(6000);
+  await expect(connecting).toBeVisible();
+  await page.evaluate(() => finishConnecting('https://proxy.example/?url=https%3A%2F%2Fradio.example%2Flive'));
+  await expect(connecting).toBeVisible();
+  await page.evaluate(() => {
+    window.firstStartupPlayer = streamPlayer;
+    streamPlayer.options.onBuffer(0.5);
+  });
+  const buffering = page.getByRole('status').filter({ hasText: 'Buffering…' });
+  await expect(buffering).toBeVisible();
+  await page.clock.runFor(6000);
+  await expect(buffering).toBeVisible();
+  await page.evaluate(() => streamPlayer.options.onPlay());
+  // A stub/library callback is not programme-clock progress.
+  await expect(buffering).toHaveCount(1);
+  // Internal decoder replacement reuses this player's callbacks after startup.
+  await page.evaluate(() => streamPlayer.options.onBuffer(2));
+  await expect(buffering).toBeVisible();
+  await page.evaluate(() => streamPlayer.options.onBuffer(4));
+  await expect(buffering).toHaveCount(1);
+  await page.evaluate(() => streamPlayer.options.onPlay());
+  await expect(buffering).toHaveCount(1);
+
+  // A pending preset owns feedback before its new player has been constructed.
+  await page.evaluate(() => { void playPresetStream(0); firstStartupPlayer.options.onBuffer(1); });
+  await expect(connecting).toBeVisible();
+  await expect(buffering).toHaveCount(0);
+
+  await page.evaluate(() => playStream('https://radio.example/second', 'Second station', true));
+  await expect(connecting).toBeVisible();
+  // Late callbacks from the old player cannot replace or dismiss newer feedback.
+  await page.evaluate(() => { firstStartupPlayer.options.onBuffer(1); firstStartupPlayer.options.onPlay(); });
+  await expect(connecting).toBeVisible();
+  await expect(buffering).toHaveCount(0);
+  await page.evaluate(() => { window.secondStartupPlayer = streamPlayer; });
+  await page.click('#playPauseBtn');
+  await expect(connecting).toHaveCount(0);
+  await page.evaluate(() => secondStartupPlayer.options.onBuffer(1));
+  await expect(buffering).toHaveCount(0);
+
+  await page.evaluate(() => playStream('https://radio.example/third', 'Third station', true));
+  await expect(connecting).toBeVisible();
+  await page.evaluate(() => { streamPlayer.options.onStop(); streamPlayer.options.onBuffer(1); });
+  await expect(connecting).toHaveCount(0);
+  await expect(buffering).toHaveCount(0);
+});
+
+test('failed or superseded preset resolution cannot leave stale startup feedback or start an abandoned station', async ({ page }) => {
+  await page.waitForFunction(() => liveProbeReady);
+  await page.evaluate(() => {
+    resolveStreamPlaybackUrl = () => new Promise(resolve => { window.finishConnecting = resolve; });
+    window._currentBrowsedPreset = { streams: [{ name: 'Pending station', m3u: 'https://radio.example/listen.pls' }] };
+    void playPresetStream(0);
+  });
+  const connecting = page.getByRole('status').filter({ hasText: 'Connecting to stream…' });
+  await expect(connecting).toBeVisible();
+  await page.evaluate(() => finishConnecting(null));
+  await expect(connecting).toHaveCount(0);
+  await expect(page.getByRole('status').filter({ hasText: 'Stream unavailable' })).toBeVisible();
+
+  await page.evaluate(() => { void playPresetStream(0); });
+  await expect(connecting).toBeVisible();
+  await page.evaluate(async () => {
+    await load('/__test__/mix.wav');
+    finishConnecting('https://radio.example/abandoned');
+  });
+  await expect(connecting).toHaveCount(0);
+  expect(await page.evaluate(() => state.isStream)).toBe(false);
+});
+
 test('listening time accumulates across clock resets, pauses and proxy changes, not stalls or placeholders', async ({ page }) => {
   await page.waitForFunction(() => liveProbeReady);
   await page.clock.install();
@@ -347,6 +428,41 @@ test('listening time accumulates across clock resets, pauses and proxy changes, 
   await page.waitForFunction(() => liveProbeReady);
   await page.evaluate(() => playStream('https://radio.example/live', 'Original station', true));
   await expect(page.locator('#timeDisplay')).toHaveText('LIVE  0:00');
+});
+
+test('reserve zoom icon supports keyboard activation without toggling playback', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1400, height: 800 });
+  await page.waitForFunction(() => liveProbeReady);
+  await page.evaluate(() => {
+    playStream('https://radio.example/live', 'Station', true);
+    storage.set('visualiserEnabled', true);
+    updateVisModeButtons();
+    setVisualiserMode('reserve');
+  });
+  const tabs = await page.locator('#middleTabs').boundingBox();
+  const controls = await page.locator('.reserve-controls').boundingBox();
+  expect(controls.y).toBeCloseTo(tabs.y, 0);
+  if (testInfo.project.name === 'chromium') {
+    await page.screenshot({ path: '.amp/in/artifacts/reserve-column-alignment.png',
+      clip: { x: 0, y: 0, width: 1400, height: 220 } });
+  }
+  await page.selectOption('#reserveScale', '36');
+  const zoom = page.getByRole('button', { name: 'Top half of reserve scale', exact: true });
+  const axis = page.locator('#reserveGraph text.reserve-axis');
+  await expect(zoom).toHaveAttribute('aria-pressed', 'false');
+  await zoom.press('Space');
+  await expect(zoom).toHaveAttribute('aria-pressed', 'true');
+  await expect(zoom).toHaveClass(/active/);
+  await expect(zoom).toHaveAttribute('title', 'Show full reserve scale');
+  await expect(axis).toHaveText(['Reserve (s)', '18', '21', '24', '27', '30', '33', '36']);
+  await expect(page.locator('#playPauseBtn')).toHaveClass(/playing/);
+  await page.evaluate(() => { setVisualiserMode('waveform'); setVisualiserMode('reserve'); });
+  await expect(zoom).toHaveClass(/active/);
+  await zoom.press('Enter');
+  await expect(zoom).toHaveAttribute('aria-pressed', 'false');
+  await expect(zoom).not.toHaveClass(/active/);
+  await expect(axis).toHaveText(['Reserve (s)', '0', '6', '12', '18', '24', '30', '36']);
+  await expect(page.locator('#playPauseBtn')).toHaveClass(/playing/);
 });
 
 test('listening time shows days across midnight without overflowing into media timing', async ({ page }) => {
@@ -509,7 +625,7 @@ test('playback diagnostics retain a redacted fault through switching and reload,
   await expect(page.locator('#diagnosticsSummary')).toContainText('No saved playback problem');
 });
 
-test('diagnostics preserve separate HTTP failures and the first fault through placeholder seeks and retries', async ({ page }) => {
+test('diagnostics preserve separate HTTP failures and the first fault through placeholder seeks and retries', async ({ page, baseURL }) => {
   await page.route('**/__test__/failure*', route => route.fulfill({
     status: route.request().url().includes('first') ? 503 : 415,
     contentType: 'text/plain', body: 'secret-response-body'
@@ -525,8 +641,19 @@ test('diagnostics preserve separate HTTP failures and the first fault through pl
   await page.evaluate(async () => {
     playStream('/__test__/failure-first?secret=hidden', 'First station');
     await streamPlay(state.streamUrl, 'First station');
-    await fetch(new Request(streamPlayer.url));
     window.firstStreamError = streamPlayer.options.onError;
+    window.firstStreamUrl = streamPlayer.url;
+    await fetch(new Request(streamPlayer.url));
+    showReport();
+  });
+  await expect(page.locator('#timeDisplay')).toContainText('PAUSED');
+  const firstFault = JSON.parse(await page.locator('#diagnosticsText').inputValue());
+  expect(firstFault.incident.firstError.httpStatus).toBe(503);
+  // Initial HTTP refusal is now terminal. Exercise the separate placeholder
+  // stall on a new, non-refused startup rather than pretending it kept playing.
+  await page.evaluate(async () => {
+    playStream('/__test__/stream.wav', 'Placeholder station');
+    await streamPlay(state.streamUrl, 'Placeholder station');
     aud.pause();
     Object.defineProperty(aud, 'currentSrc', { configurable: true, value: 'data:audio/mpeg;base64,secret-audio' });
   });
@@ -545,28 +672,34 @@ test('diagnostics preserve separate HTTP failures and the first fault through pl
     await page.clock.runFor(5000);
   }
   await page.evaluate(() => showReport());
-  await expect(page.locator('#diagnosticsSummary')).toContainText('stalled playback');
+  await expect(page.locator('#diagnosticsSummary')).toContainText('2 saved problems');
   const stalled = JSON.parse(await page.locator('#diagnosticsText').inputValue());
-  expect(stalled.incident.firstError.httpStatus).toBe(503);
-  expect(stalled.incident.events.some(event => event.type === 'source-selected')).toBe(true);
+  expect(stalled.incident.firstError.reason).toBe('stalled-playback');
+  expect(firstFault.incident.events.some(event => event.type === 'source-selected')).toBe(true);
   expect(stalled.recent.filter(event => event.type === 'seek').length).toBeLessThanOrEqual(7);
   expect(stalled.recent.some(event => event.type === 'seek' && event.count >= 200)).toBe(true);
 
   await page.evaluate(async () => {
     playStream('/__test__/failure-second?secret=hidden', 'Second station');
     await streamPlay(state.streamUrl, 'Second station');
+    const current = streamPlayer;
+    // Even a request launched now for an old watched URL belongs to its old
+    // attempt, not the currently installed HTTP-recovery owner.
+    await fetch(firstStreamUrl);
+    if (streamPlayer !== current) throw new Error('Old HTTP failure stopped the new station');
     const response = await fetch(new URL(streamPlayer.url, location.href));
     if (response.status !== 415 || await response.text() !== 'secret-response-body') throw new Error('Fetch behavior changed');
     firstStreamError('network error: secret-message', new TypeError('secret-message'));
     showReport();
   });
-  await expect(page.locator('#diagnosticsSummary')).toContainText('2 saved problems');
+  await expect(page.locator('#diagnosticsSummary')).toContainText('3 saved problems');
   const separate = JSON.parse(await page.locator('#diagnosticsText').inputValue());
-  expect(separate.incidents.map(item => item.firstError.httpStatus)).toEqual([503, 415]);
+  expect(separate.incidents.map(item => item.firstError.httpStatus)).toEqual([503, null, 415]);
   expect(separate.incidents[0].errors.some(error => error.category === 'network')).toBe(true);
   expect(separate.incident.httpStatus).toBe(415);
   expect(separate.actions.filter(action => action.type === 'source-selected').map(action => action.source.address))
-    .toEqual(['http://127.0.0.1:4173/__test__/failure-first', 'http://127.0.0.1:4173/__test__/failure-second']);
+    .toEqual(['/__test__/failure-first', '/__test__/stream.wav', '/__test__/failure-second']
+      .map(path => new URL(path, baseURL).href));
 
   await page.evaluate(async () => {
     for (let i = 0; i < 9; i++) {
@@ -575,7 +708,9 @@ test('diagnostics preserve separate HTTP failures and the first fault through pl
       await streamPlay(state.streamUrl, 'Retry station');
       await fetch(streamPlayer.url);
     }
-    // Model the real stream finally replacing the looping startup placeholder.
+    // A new successful startup follows the bounded initial-denial stops.
+    playStream('/__test__/stream.wav', 'Recovered station');
+    await streamPlay(state.streamUrl, 'Recovered station');
     Object.defineProperty(aud, 'currentSrc', { configurable: true, value: 'blob:recovered-stream' });
     aud.dispatchEvent(new Event('playing'));
   });
@@ -592,8 +727,8 @@ test('diagnostics preserve separate HTTP failures and the first fault through pl
   const retained = JSON.parse(text);
   expect(retained.incidents.length).toBeLessThanOrEqual(6);
   expect(retained.startups.length).toBeLessThanOrEqual(6);
-  expect(retained.startups[0].source.address).toBe('http://127.0.0.1:4173/__test__/failure-first');
-  expect(retained.incidents[0].firstError).toEqual(stalled.incident.firstError);
+  expect(retained.startups[0].source.address).toBe(new URL('/__test__/failure-first', baseURL).href);
+  expect(retained.incidents[0].firstError).toEqual(firstFault.incident.firstError);
   expect(retained.incident.firstError.httpStatus).toBe(415);
   expect(retained.recent.some(event => event.type === 'playing' && event.playback.media.address === 'blob:')).toBe(true);
   expect(Buffer.byteLength(JSON.stringify(retained))).toBeLessThanOrEqual(131072);
@@ -674,9 +809,16 @@ test('diagnostics retain a later reconnection handoff through samples, event flo
   await page.clock.install();
   await page.reload();
   await page.waitForFunction(() => liveProbeReady);
-  await page.evaluate(async () => {
-    playStream('https://radio.example/live?token=secret-url', 'Reconnecting station', true);
-    await Promise.resolve();
+  await page.evaluate(() => playStream('https://radio.example/live?token=secret-url', 'Reconnecting station', true));
+  await page.waitForFunction(() => streamPlayer !== null);
+  await page.evaluate(() => {
+    playbackDiagnostics.milestone('patience-restart', {
+      trigger: 'short-waits', waitCount: 7, waitingMs: 2345.6, windowMs: 15000,
+      starvationMs: 123.4, bufferSeconds: .024
+    });
+    playbackDiagnostics.milestone('http-retry-scheduled', {
+      httpStatus: 401, retryCount: 1, retryDelayMs: 2000, recoveryMs: 0, outcome: 'secret-not-an-outcome'
+    });
     window.originalPlayer = streamPlayer;
     streamPlayer.state = 'playing';
     streamPlayer.playbackMethod = 'mediasource';
@@ -691,12 +833,25 @@ test('diagnostics retain a later reconnection handoff through samples, event flo
   // startup milestone, or retain only the first network error's old context.
   await page.clock.fastForward(5 * 3600000);
   await page.evaluate(() => {
+    playbackDiagnostics.milestone('http-retry-scheduled', {
+      httpStatus: 503, retryCount: 2, retryDelayMs: 5000, recoveryMs: 2345.6
+    });
     streamPlayer.state = 'retrying';
     streamPlayer.dispatchEvent(new Event('retry'));
     streamPlayer.dispatchEvent(new Event('streamstart'));
     streamPlayer.dispatchEvent(new CustomEvent('warn', { detail: [
+      'Synchronized old and new request.',
+      'Later-frame CRC recovery skipped 48 incoming frames.', 'secret-warning'
+    ] }));
+    for (const count of ['0', '8193', '-1', '8.5', '8 incoming frames. secret-warning']) {
+      streamPlayer.dispatchEvent(new CustomEvent('warn', { detail: [
+        'Synchronized old and new request.', `Later-frame CRC recovery skipped ${count} incoming frames.`
+      ] }));
+    }
+    streamPlayer.dispatchEvent(new CustomEvent('warn', { detail: [
       'Reconnected successfully after retrying.',
-      'Synchronized old and new request with 98.76% confidence.', 'secret-warning'
+      'Synchronized old and new request with 98.76% confidence.',
+      'Later-frame CRC recovery skipped 48 incoming frames.', 'secret-warning'
     ] }));
     // The real library may emit this without calling the application's onError.
     streamPlayer.dispatchEvent(new CustomEvent('playbackerror', { detail: ['secret-error'] }));
@@ -707,15 +862,23 @@ test('diagnostics retain a later reconnection handoff through samples, event flo
     streamPlayer.dispatchEvent(new Event('stop'));
     streamPlayer.dispatchEvent(new Event('stopped'));
     streamPlayer.state = 'stopped';
+    // A terminal media failure retains this later recovery context. A stopped
+    // player must not manufacture another stalled-playback fault afterwards.
+    aud.dispatchEvent(new Event('error'));
   });
   await page.clock.runFor(40000);
   await page.evaluate(() => showReport());
   const stalled = JSON.parse(await page.locator('#diagnosticsText').inputValue());
-  expect(stalled.incident.reason).toBe('stalled-playback');
+  expect(stalled.incident.reason).toBe('media-error');
   expect(stalled.incident.firstError.reason).toBe('stream-error');
   expect(stalled.current).toMatchObject({ libraryState: 'stopped', playbackMethod: 'mediasource', userPaused: false });
   expect(stalled.transitions.filter(item => item.type === 'library:retry')).toHaveLength(2);
   expect(stalled.incident.recovery.find(item => item.sync === 'pcm')).toMatchObject({ confidence: 98.76 });
+  expect(stalled.incident.recovery.filter(item => item.crcPath)).toEqual([
+    expect.objectContaining({ sync: 'frames', crcPath: 'later', skippedFrames: 48 })
+  ]);
+  expect(stalled.incident.recovery.filter(item => item.crcPath !== 'later')
+    .every(item => !('skippedFrames' in item))).toBe(true);
   expect(stalled.incident.recovery.map(item => item.type)).toEqual(expect.arrayContaining([
     'library:playbackerror', 'library:stopping', 'media:pause', 'library:stop', 'library:stopped'
   ]));
@@ -743,6 +906,16 @@ test('diagnostics retain a later reconnection handoff through samples, event flo
   const text = await page.locator('#diagnosticsText').inputValue();
   const restored = JSON.parse(text);
   expect(restored.incidents[0].recovery).toEqual(stalled.incident.recovery);
+  expect(restored.startups[0].milestones.find(item => item.phase === 'patience-restart')).toMatchObject({
+    trigger: 'short-waits', waitCount: 7, waitingMs: 2346, windowMs: 15000,
+    starvationMs: 123, bufferSeconds: .024
+  });
+  expect(restored.startups[0].milestones.find(item => item.phase === 'http-retry-scheduled')).toMatchObject({
+    httpStatus: 401, retryCount: 1, retryDelayMs: 2000, recoveryMs: 0
+  });
+  expect(restored.incidents[0].recovery.findLast(item => item.type === 'http-retry-scheduled')).toMatchObject({
+    httpStatus: 503, retryCount: 2, retryDelayMs: 5000, recoveryMs: 2346
+  });
   expect(restored.transitions.some(item => item.type === 'library:retrytimeout')).toBe(true);
   expect(Buffer.byteLength(JSON.stringify(restored))).toBeLessThanOrEqual(131072);
   expect(text).not.toMatch(/secret-/);
@@ -873,6 +1046,13 @@ test('fault reports correlate upstream streams and page sessions without saving 
 });
 
 test('silent-audio diagnostics are bounded, preserve the original fault and expire', async ({ page }) => {
+  // Multiple clock-driven episodes and two reloads can exceed the default 30s.
+  test.setTimeout(60000);
+  const automatic = [];
+  await page.route('**/report.php', route => {
+    automatic.push(route.request().postDataJSON().fault);
+    return route.fulfill({ status: 204 });
+  });
   await page.clock.install();
   await page.reload();
   // Let initial restoration finish before selecting the test stream.
@@ -887,11 +1067,15 @@ test('silent-audio diagnostics are bounded, preserve the original fault and expi
   await page.evaluate(() => showReport());
   await expect(page.locator('#diagnosticsSummary')).toContainText('No saved playback problem');
   await page.evaluate(() => { testInputLevel = 0; volume.mute(); });
-  await page.clock.runFor(40000);
+  await page.clock.runFor(75000);
   await page.evaluate(() => showReport());
   await expect(page.locator('#diagnosticsSummary')).toContainText('No saved playback problem');
   await page.evaluate(() => volume.unmute());
-  await page.clock.runFor(45000);
+  // The first silent probe arrives within 5s: not yet 60s of observed silence.
+  await page.clock.runFor(60000);
+  await page.evaluate(() => showReport());
+  await expect(page.locator('#diagnosticsSummary')).toContainText('No saved playback problem');
+  await page.clock.runFor(5000);
   await page.evaluate(() => {
     showReport();
     streamPlayer.options.onError('network error', new TypeError('fetch failed'));
@@ -900,6 +1084,28 @@ test('silent-audio diagnostics are bounded, preserve the original fault and expi
   const initial = JSON.parse(await page.locator('#diagnosticsText').inputValue());
   expect(initial.incident.playback.currentTime).toBeGreaterThan(20);
   expect(initial.incident.playback.inputRms).toBe(0);
+  const episode = initial.incident.silenceEpisodes[0];
+  expect(episode).toMatchObject({ durationMs: 60000, endedAt: null, outcome: 'ongoing' });
+  expect(Date.parse(episode.lastObservedAt) - Date.parse(episode.startedAt)).toBe(60000);
+  await expect.poll(() => automatic.length).toBe(1);
+  expect(automatic[0].silence).toEqual({ durationMs: 60000, outcome: 'ongoing' });
+  await page.evaluate(() => { testInputLevel = 0.02; });
+  await page.clock.runFor(10000);
+  const recovered = await page.evaluate(() => playbackDiagnostics.report().incident.silenceEpisodes[0]);
+  expect(recovered).toMatchObject({ startedAt: episode.startedAt, durationMs: 65000, outcome: 'recovered' });
+  expect(Date.parse(recovered.endedAt) - Date.parse(recovered.startedAt)).toBe(65000);
+  expect(automatic).toHaveLength(1); // Recovery updates local evidence, not another email.
+  // Retain the original episode and the five latest ones, not an unbounded diary.
+  for (let i = 0; i < 7; i++) {
+    await page.evaluate(() => { testInputLevel = 0; });
+    await page.clock.runFor(65000);
+    await page.evaluate(() => { testInputLevel = 0.02; });
+    await page.clock.runFor(5000);
+  }
+  const episodes = await page.evaluate(() => playbackDiagnostics.report().incident.silenceEpisodes);
+  expect(episodes).toHaveLength(6);
+  expect(episodes[0]).toEqual(recovered);
+  expect(episodes.slice(1).every(item => item.outcome === 'recovered' && item.durationMs === 65000)).toBe(true);
   // Plenty of subsequent events must not displace the saved fault or grow it without bound.
   await page.evaluate(() => {
     for (let i = 0; i < 100; i++) {
@@ -916,6 +1122,41 @@ test('silent-audio diagnostics are bounded, preserve the original fault and expi
   await page.evaluate(() => showReport());
   await expect(page.locator('#diagnosticsSummary')).toContainText('No saved playback problem');
 });
+
+for (const interruption of ['mute', 'pause', 'buffer reset', 'reload', 'sampling gap']) {
+  test(`silence observation ends without claiming recovery on ${interruption}`, async ({ page }) => {
+    await page.route('**/report.php', route => route.fulfill({ status: 204 }));
+    await page.clock.install();
+    await page.reload();
+    await page.waitForFunction(() => liveProbeReady);
+    await page.evaluate(() => {
+      playStream('/__test__/stream.wav', 'Silent stream', true);
+      analyserNode.getFloatTimeDomainData = samples => samples.fill(0);
+    });
+    await page.clock.runFor(75000);
+    const before = await page.evaluate(() => playbackDiagnostics.report().incident.silenceEpisodes[0]);
+    expect(before.outcome).toBe('ongoing');
+    if (interruption === 'reload') await page.reload();
+    else if (interruption === 'sampling gap') await page.clock.fastForward(20000);
+    else {
+      await page.evaluate(kind => {
+        if (kind === 'mute') volume.mute();
+        else if (kind === 'pause') aud.pause();
+        else aud.dispatchEvent(new Event('emptied'));
+      }, interruption);
+      await page.clock.runFor(5000);
+    }
+    const after = await page.evaluate(() => playbackDiagnostics.report().incidents[0].silenceEpisodes[0]);
+    if (interruption === 'reload') {
+      // Unload persistence is best-effort; only the last saved observation is known.
+      expect(after).toMatchObject({ startedAt: before.startedAt, endedAt: null, outcome: 'observation-ended' });
+      expect(after.durationMs).toBeGreaterThanOrEqual(60000);
+      expect(after.durationMs).toBeLessThanOrEqual(before.durationMs);
+      expect(Date.parse(after.lastObservedAt) - Date.parse(after.startedAt)).toBe(after.durationMs);
+    } else expect(after).toEqual({ ...before, outcome: 'observation-ended' });
+    expect(after.endedAt).toBeNull();
+  });
+}
 
 test('search jungletrain stream uses proxy fallback and not direct http playback', async ({ page }) => {
   await page.route('**/mixes/search-index.json', route => {

@@ -6,7 +6,7 @@
   <meta content="text/html; charset=utf-8" http-equiv="Content-Type" />
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="common.css?v=2">
-  <link rel="stylesheet" href="player.css?v=2">
+  <link rel="stylesheet" href="player.css?v=76aad96334">
   <link rel="icon"
     href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎧</text></svg>">
 </head>
@@ -113,12 +113,89 @@
         <canvas id="visualiserCanvas"></canvas>
       </div>
       <div id="waveformResizeHandle"></div>
+      <section id="reserveView" aria-label="Forward reserve history" hidden>
+        <div class="reserve-controls">
+          <div class="reserve-scale-controls">
+            <button id="reserveTopHalf" class="tab-action-btn" type="button" aria-pressed="false"
+              aria-label="Top half of reserve scale" title="Show top half of reserve scale">
+              <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+                <path d="M2 10a8 8 0 0 1 16 0Z" fill="currentColor"/>
+                <circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="1.5"/>
+              </svg>
+            </button>
+            <label>Reserve scale <select id="reserveScale">
+              <option value="3">0–3s</option><option value="6">0–6s</option><option value="9">0–9s</option>
+              <option value="12">0–12s</option><option value="24">0–24s</option><option value="36">0–36s</option>
+              <option value="48">0–48s</option><option value="auto" selected>Auto</option>
+            </select></label>
+          </div>
+          <label class="reserve-history-control">History <select id="reserveHistory">
+            <option value="0.25" selected>15m</option><option value="1">1h</option>
+            <option value="2">2h</option><option value="3">3h</option>
+            <option value="6">6h</option><option value="12">12h</option>
+            <option value="24">1d</option><option value="48">2d</option>
+            <option value="72">3d</option><option value="120">5d</option>
+            <option value="168">7d</option>
+          </select></label>
+          <label class="reserve-rate-scale-control">Rate scale <select id="reserveRateScale" title="Symmetric ppm range around zero; display only">
+            <option value="150">150</option><option value="300">300</option>
+            <option value="600">600</option><option value="900">900</option>
+            <option value="auto" selected>Auto</option>
+          </select></label>
+          <button id="reserveInfoButton" class="tab-action-btn" type="button" popovertarget="reserveInfo"
+            aria-label="Reserve information" title="Reserve information">ⓘ</button>
+        </div>
+        <div class="reserve-values">
+          <span>Forward reserve <strong id="reserveNow">—</strong></span>
+          <span>Element rate <strong id="reserveRateNow">—</strong></span>
+          <span>Reserve slope <strong id="reserveSlope">—</strong></span>
+          <span><span id="reserveBalanceLabel">Remaining correction</span> <strong id="reserveBalance">—</strong></span>
+        </div>
+        <div id="reserveInfo" popover>
+          <strong>Reserve history and trend</strong>
+          <p id="reserveRecoveryStatus"></p>
+          <p>5s sampling · 7d local history</p>
+          <p>Estimates and automatic refinement use growing confirmed history capped at six hours, with at least ten minutes of supported observations required. History changes only the displayed timespan, not the estimate.</p>
+          <p id="reserveEstimateStatus"></p>
+          <p>Remaining correction is the estimated additional rate change from the normal learned baseline while reserve recovery is enabled, or from the fitted element rate otherwise: negative means slower, positive means faster, and zero means estimated balance. Balance target is the absolute estimated rate relative to 1×. Neither value includes an extra reserve-rebuilding margin. During recovery, Remaining correction stays relative to the normal baseline, not the temporary slowed rate; Reserve slope still measures the actual rebuilding reserve. The estimate does not control recovery. Fresh Remaining correction estimates continue to be plotted during recovery, relative to the normal baseline. Known controller rate changes are normalized, so recovery ramps can retain mature slope evidence; unresolved edges and invalid observations still leave gaps. Your checkbox choice is preserved. While fresh evidence is unavailable, the last displayed slope and correction stay dimmed and labelled “previous”. They retain their original measurement rate and correction reference, are not updated or used for control, and clear on a station change. Hover either value for its age and original element rate.</p>
+          <p>Negative ppm slows playback. Reserve uses the left-hand seconds scale; element rate, pink remaining correction and dashed blue Rate imbalance use the right-hand ppm scale. Rate imbalance is the uncorrected balance target relative to 1×, without subtracting the learned correction or temporary recovery rate. For example, an underlying −200ppm imbalance stays at −200ppm when a −100ppm baseline leaves −100ppm remaining correction. Their heights use independent scales. Use the checkboxes below the graph to show or hide each trace without changing collection, estimates or playback. Rate scale selects a fixed ±150, ±300, ±600 or ±900ppm range around zero. Auto (the default) follows only visible ppm traces, in ±300ppm steps up to ±900ppm. Values outside the selected scale are clipped, not flattened to the edge; original values remain available in readouts and cursor inspection. Scale and visibility choices last until reload and never change collection, estimates or playback.</p>
+          <p>Remaining correction records the fresh estimate at each sample, including during recovery and while this view or its checkbox-selected trace is hidden. It is the additional correction, not the absolute balance target. Relearning or unavailable estimates leave gaps; dimmed “previous” values are never plotted as new observations. Earlier estimates are never rewritten. This history shares the same retention and station/reload reset as reserve history.</p>
+          <p>Samples every 5s. Gaps mean unavailable or interrupted sampling, or reserve outside the displayed range, not necessarily interrupted audio. Reserve outside the displayed range is hidden rather than flattened at an edge; expand the scale or turn off Top half to reveal it. Top half doubles vertical reserve resolution by showing only the upper half of the selected scale (for example, 18–36s instead of 0–36s). Auto still chooses its upper limit from the visible history. The ppm scale, readouts, estimates and retained data are unchanged. Hover, tap or use arrow keys to inspect each observation's local date, clock time and timezone alongside its relative age. Local history retains up to 7 days / 126,000 observations and resets on station change or reload. Back and forward move half a History span; browsing holds the historical window while collection continues. Changing History while browsing preserves the window's centre, unless the oldest retained data or now limits the window. Latest resumes following and keeps range changes anchored to now. Expired history is no longer browsable. Readouts and estimates always use the latest data, independently of the displayed History span.</p>
+          <p>Amber pre-append low is the minimum headroom observed immediately before verified buffer-extending appends since the preceding sample. It is a phase-defined observation, not the exact internal trough. Several appends in a burst cannot overwrite its lowest reading. Missing new appends leave a gap, not a held value. Estimates and filtered sections default to amber pre-append low. The console commands <code>reserveView.estimateSource('amber')</code> and <code>reserveView.estimateSource('purple')</code> select their measurement; <code>reserveView.estimateSource()</code> reports the selection. The choice lasts until reload and reuses collected observations. Changing it clears the previous estimate and separates subsequent correction-history points without rewriting earlier ones. Amber uses its observation time and media clock and never falls back to purple when observations are missing. This also selects the estimate used by an explicit console compensation command, but does not change automatic reserve recovery or refinement.</p>
+          <p>The white Filtered sections trace uses one-minute trailing means placed at their mean observation times, with at least 180s receipt-time lookahead before publication. Confirmed returning downward excursions up to 30s are omitted. One-minute two-sided median/MAD checks quarantine ±30s around lasting level changes (0.25s contrast floor). Filters stay within individual sections. Remaining correction fits one normalized slope with separate levels for supported sections, so level-only steps and known recovery ramps need not restart long averaging. History is capped at six hours; at least ten minutes of within-section observations are required. Supported same-station retries, owned decoder replacements and missing-data gaps retain confirmed history only after validated resumption; outage and refill data earn no support. Deliberate pause/stop, unowned source changes and unexplained clocks/rates invalidate history. Detection is experimental: small or noisy disturbances may be missed, and long averaging can lag a genuine slope change. A stable estimate is not an accuracy guarantee. Automatic refinement normally uses fresh, settled evidence at recovery completion. Only an unavailable estimate through a supported gap may use a passing five-minute check cached for at most ten minutes; available failing evidence cannot be overridden. Supported analysis gaps retain earlier records but earn no new updates. Missing amber leaves gaps, with no silent purple fallback; console source selection changes both the displayed estimate and filtered sections.</p>
+          <p id="reserveAppendStatus"></p>
+          <p>Shaded bands show observed native waiting intervals after playback has begun; diamonds mark native emptied events (buffer resets), not proven audible dropouts. A wait can span a reset. Hover or tap near a marker, or inspect it with the graph's arrow keys, to open a floating event popup with local start/end times, duration and outcome. The selected event stays visible while Latest scrolls or the cursor crosses ordinary data; point near another event to switch. Leave the graph and popup, tap outside or press Escape to dismiss it. Tab from the focused graph reaches longer popup details for scrolling. Event text never expands the cursor readout. Very short waits have a minimum visible width; nearby markers may merge at broad scales, so zoom in for detail. Initial loading is not marked. Event history shares the retained sample window, with at most 2,000 events; count-limit omissions are disclosed above the graph. No events are inferred from missing samples.</p>
+          <p>This view never changes playback. Rate control is independent: supported test-site playback enables it automatically; other sites require explicit console opt-in.</p>
+          <button type="button" popovertarget="reserveInfo" popovertargetaction="hide">Close</button>
+        </div>
+        <div class="reserve-navigation">
+          <div id="reserveStatus" role="status"></div>
+          <div class="reserve-nav-buttons" role="group" aria-label="History navigation">
+            <button id="reserveBack" type="button" aria-label="Earlier history" title="Back half a History span" disabled>←</button>
+            <button id="reserveForward" type="button" aria-label="Later history" title="Forward half a History span" disabled>→</button>
+            <button id="reserveLatest" type="button" title="Follow the latest observations" disabled>Latest</button>
+          </div>
+        </div>
+        <svg id="reserveGraph" viewBox="0 0 500 184" role="img" tabindex="0"
+          aria-label="Reserve on the left seconds axis; playback rate, remaining correction and uncorrected rate imbalance on the right ppm axis, sharing one timeline. Shaded waiting bands and buffer-reset diamonds. Use left and right arrows to inspect traces and nearby events."></svg>
+        <div id="reserveEventInfo" popover="manual" role="tooltip" tabindex="0"></div>
+        <div class="reserve-legend" role="group" aria-label="Visible traces">
+          <label class="reserve-current-label"><input type="checkbox" data-reserve-trace="reserve" checked> Current reserve</label>
+          <label class="reserve-append-label"><input type="checkbox" data-reserve-trace="appendReserve" checked> Pre-append low: <strong id="reserveAppendNow">—</strong></label>
+          <label class="reserve-filtered-label"><input type="checkbox" data-reserve-trace="filteredReserve" checked> Filtered sections</label>
+          <label class="reserve-rate-label"><input type="checkbox" data-reserve-trace="rate" checked> Element rate</label>
+          <label class="reserve-correction-label"><input type="checkbox" data-reserve-trace="correction" checked> Remaining correction</label>
+          <label class="reserve-imbalance-label" title="Uncorrected balance target relative to 1×, independent of learned correction and recovery rate"><input type="checkbox" data-reserve-trace="imbalance" checked> Rate imbalance</label>
+        </div>
+        <div id="reserveInspect" aria-live="polite">Hover, tap or use arrow keys to inspect.</div>
+      </section>
       <canvas id="meterCanvas"></canvas>
       <div id="visualiserModes">
         <button class="vis-mode-btn active" data-vis="spectrum" title="Spectrum">▮▮▮</button>
         <button class="vis-mode-btn" data-vis="waveform" title="Waveform">∿</button>
         <button class="vis-mode-btn bpm-only" data-vis="flux" title="Spectral flux">⚡</button>
         <button class="vis-mode-btn bpm-only" data-vis="autocorr" title="Autocorrelation">∞</button>
+        <button class="vis-mode-btn" data-vis="reserve" title="Forward reserve and playback rate" aria-label="Forward reserve and playback rate">▤</button>
         <button class="vis-mode-btn" data-vis="off" title="Visualiser off">✕</button>
         <span class="vis-right-group">
           <button class="tip-btn tip-btn-bar" data-tip="visualiserModes" onclick="showTip('visualiserModes', this)" title="Tip">💡</button>
@@ -502,15 +579,17 @@
   </div>
 
   <script src="core.js?v=2"></script>
-  <script src="playback-diagnostics.js?v=1"></script>
+  <script src="playback-diagnostics.js?v=ba41c7f0ca"></script>
   <script src="ping.js?v=2"></script>
   <script src="mixes.js?v=2"></script>
   <script src="queue.js?v=2"></script>
   <script src="queuestore.js?v=2"></script>
-  <script src="vendor/icecast-metadata-player-1.17.13.main.min.js?v=5be23fad26"></script>
-  <script src="stream-player.js?v=2"></script>
+  <script src="vendor/icecast-metadata-player-1.17.13.main.min.js?v=d6ed388f20"></script>
+  <script src="stream-player.js?v=d644de0cf2"></script>
   <script src="player.js?v=2"></script>
   <script src="tempo.js?v=2"></script>
+  <script src="reserve-analysis.js?v=1"></script>
+  <script src="stream-reserve.js?v=e80d66b10a"></script>
   <script src="visualiser.js?v=2"></script>
   <script src="meter.js?v=2"></script>
   <script src="loudness-protection.js?v=2"></script>

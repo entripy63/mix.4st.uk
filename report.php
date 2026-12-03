@@ -58,9 +58,11 @@ $fault = null;
 // arbitrary client fields or accept the old detailed automatic upload format.
 if ($automatic) {
     $fault = $input['fault'] ?? null;
-    $valid = is_array($fault) && count($fault) === 9 &&
+    $valid = is_array($fault) && (count($fault) === 9 ||
+        (count($fault) === 10 && array_key_exists('silence', $fault))) &&
         ($fault['schemaVersion'] ?? null) === 1 &&
-        in_array($fault['reason'] ?? null, ['stalled-playback', 'silent-audio', 'restart-limit'], true) &&
+        in_array($fault['reason'] ?? null, ['stalled-playback', 'silent-audio', 'restart-limit',
+            'patience-restart-exhausted', 'patience-replacement-timeout', 'restart-failed', 'http-recovery-failed'], true) &&
         is_string($fault['sessionId'] ?? null) && preg_match('/^[a-f0-9]{32}$/D', $fault['sessionId']) &&
         array_key_exists('streamFingerprint', $fault) && ($fault['streamFingerprint'] === null ||
             (is_string($fault['streamFingerprint']) && preg_match('/^[a-f0-9]{64}$/D', $fault['streamFingerprint']))) &&
@@ -68,6 +70,13 @@ if ($automatic) {
         is_string($fault['browser'] ?? null) &&
         preg_match('/^(Other|(Firefox|Chrome|Safari) [0-9]{1,4})$/D', $fault['browser']) &&
         is_array($fault['assets'] ?? null) && array_values($fault['assets']) === $fault['assets'] && count($fault['assets']) <= 4;
+    if ($valid && array_key_exists('silence', $fault)) {
+        $silence = $fault['silence'];
+        $valid = is_array($silence) && count($silence) === 2 &&
+            isset($silence['durationMs']) && is_int($silence['durationMs']) &&
+            $silence['durationMs'] >= 0 && $silence['durationMs'] <= 9007199254740991 &&
+            in_array($silence['outcome'] ?? null, ['ongoing', 'recovered', 'observation-ended'], true);
+    }
     if ($valid) {
         foreach ($fault['httpStatuses'] as $status) {
             if (!is_int($status) || $status < 400 || $status > 599) $valid = false;

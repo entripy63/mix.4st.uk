@@ -1,0 +1,646 @@
+// Passive native-buffer/rate history. No audio processing, playback writes or I/O.
+// Loaded before visualiser.js; sampling is independent of the selected mode.
+const reserveView = (() => {
+  const panel = document.getElementById('reserveView');
+  const graph = document.getElementById('reserveGraph');
+  const plotLeft = 32, plotRight = 44;
+  const eventInfo = document.getElementById('reserveEventInfo');
+  let inspectEvents = false, selectedEvents = [], eventAnchor = null;
+  function dismissEvents() {
+    inspectEvents = false; selectedEvents = []; eventAnchor = null;
+    eventInfo.hidePopover();
+    graph.removeAttribute('aria-describedby');
+  }
+  const historySelect = document.getElementById('reserveHistory');
+  const scaleSelect = document.getElementById('reserveScale');
+  const rateScaleSelect = document.getElementById('reserveRateScale');
+  const topHalf = document.getElementById('reserveTopHalf');
+  const backButton = document.getElementById('reserveBack');
+  const forwardButton = document.getElementById('reserveForward');
+  const latestButton = document.getElementById('reserveLatest');
+  const DAY = 86400000;
+  const clockFormat = new Intl.DateTimeFormat('en-GB', {
+    day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23', timeZoneName: 'short'
+  });
+  const rows = [], events = [];
+  let waiting = null, hasPlayed = false, droppedThrough = null;
+  let station = null, source = null, segment = 0, cursor = null, estimateEpoch = 0;
+  let appendLow = null, appendSince = performance.now();
+  let lastEstimate = null; // Display only; never supplied to estimate() or rate control.
+  let selectedEstimateSource = 'amber';
+  const analyses = { amber: new ReserveAnalysis(), purple: new ReserveAnalysis() };
+  const gaps = { amber: null, purple: null };
+  let analysisPlayer = null, recordedRate = aud.playbackRate;
+  function beginGap(name, reason, named = false, replacement = false) {
+    const now = performance.now(), analysis = analyses[name];
+    if (gaps[name] && !gaps[name].named && now - gaps[name].since > 120000) {
+      analysis.reset(false, 'unclassified-gap-expired'); gaps[name] = null;
+    }
+    if (!gaps[name]) {
+      const since = Math.min(now, (rows.at(-1)?.ms ?? now) + 5000);
+      analysis.interrupt(since, reason);
+      gaps[name] = { since, reason, named, readyAt: null, previous: null,
+        allowSource: false, allowPlayer: false, automaticPause: false };
+    }
+    if (named) {
+      if (gaps[name].priming) { analysis.interrupt(gaps[name].since, reason); gaps[name].priming = false; }
+      Object.assign(gaps[name], { named, reason, readyAt: null, previous: null });
+    }
+    if (replacement) Object.assign(gaps[name], { allowSource: true,
+      allowPlayer: gaps[name].allowPlayer || replacement === 'player', automaticPause: true });
+  }
+  function interruptAnalysis(reason = 'source-or-media-state') {
+    if (['retry', 'buffer-reset'].includes(reason) && hasPlayed && currentStation() === station
+      && !state.userPausedStream && !aud.seeking && !aud.srcObject
+      && streamPlayer?.playbackMethod === 'mediasource') {
+      for (const name of Object.keys(analyses)) beginGap(name, reason, true, reason === 'buffer-reset' && 'player');
+    } else {
+      for (const [name, analysis] of Object.entries(analyses)) { analysis.reset(false, reason); gaps[name] = null; }
+    }
+    recordedRate = aud.playbackRate;
+  }
+  // The actuator supplies the exact media-clock position of its known writes;
+  // asynchronously delivered native ratechange events cannot reconstruct ramps.
+  function rateChange() {
+    const change = { ms: performance.now(), media: aud.currentTime, rate: ppm(aud.playbackRate) };
+    for (const analysis of Object.values(analyses)) analysis.rateChange(change);
+    recordedRate = aud.playbackRate;
+  }
+  let viewEnd = null; // Null follows live sampling; a timestamp holds a historical window.
+  let windowMs = Number(historySelect.value) * 3600000;
+
+  const ppm = value => (value - 1) * 1e6;
+  const signed = value => (value < -0.05 ? '−' : '+') + Math.abs(value).toFixed(1);
+  function currentStation() {
+    if (state.isStream && (state.streamM3u || state.streamUrl)) {
+      const url = new URL(state.streamM3u || state.streamUrl, window.location.href);
+      return state.streamM3u ? url.href : url.searchParams.get('url') || url.href;
+    }
+    return null;
+  }
+  // Keep only a bounded summary, not a per-packet history. The minimum prevents
+  // later, fuller appends in a burst from overwriting its first low observation.
+  aud.addEventListener('reserveappend', ({ detail: observation }) => {
+    const now = performance.now();
+    if (!state.isStream || aud.srcObject || streamPlayer?.playbackMethod !== 'mediasource'
+      || aud.paused || aud.seeking || aud.ended || observation.source !== aud.currentSrc
+      || observation.ms < appendSince || now - observation.ms > 15000
+      || observation.rate !== aud.playbackRate) return;
+    if (!appendLow) appendLow = { ...observation, count: 1 };
+    else {
+      const count = appendLow.count + 1;
+      const completionMs = Math.max(appendLow.completionMs, observation.completionMs);
+      if (observation.reserve < appendLow.reserve) appendLow = { ...observation };
+      Object.assign(appendLow, { count, completionMs });
+    }
+  });
+
+  function finishWait(reason, now = performance.now()) {
+    if (!waiting) return;
+    Object.assign(waiting, { endMs: now, endWallMs: Date.now(), reason });
+    waiting = null;
+  }
+  function observeEvent(type) {
+    // Initial loading and a newly selected station are not recovery failures.
+    if (!hasPlayed || currentStation() !== station) return;
+    const now = performance.now();
+    const native = !aud.srcObject && !String(aud.currentSrc || aud.src).startsWith('data:')
+      && streamPlayer?.playbackMethod === 'mediasource';
+    if (type === 'waiting' && native && !waiting && !aud.paused && !aud.seeking && !state.userPausedStream) {
+      waiting = { type: 'waiting', ms: now, wallMs: Date.now(), endMs: null };
+      events.push(waiting);
+    }
+    if (type === 'emptied' && (native || rows.at(-1)?.rate != null)) {
+      events.push({ type: 'reset', ms: now, wallMs: Date.now() });
+    }
+    if (['playing', 'pause', 'seeking', 'ended', 'error'].includes(type)) finishWait(type, now);
+  }
+
+  function sample(interrupted = false) {
+    const now = performance.now();
+    const selected = currentStation();
+    if (selected !== station) {
+      rows.length = 0; cursor = null; source = null; segment++; appendLow = null; viewEnd = null;
+      events.length = 0; waiting = null; hasPlayed = false; droppedThrough = null;
+      station = selected;
+      lastEstimate = null;
+      interruptAnalysis();
+    }
+    if (station) {
+      if (streamPlayer !== analysisPlayer) {
+        if (!Object.values(gaps).some(gap => gap?.allowPlayer)) interruptAnalysis('unowned-player-change');
+        analysisPlayer = streamPlayer;
+        for (const gap of Object.values(gaps)) if (gap) gap.allowPlayer = false;
+      }
+      const media = aud.currentTime;
+      const currentSource = aud.srcObject || aud.currentSrc || aud.src;
+      const changedSource = currentSource !== source;
+      if (changedSource) {
+        if (source && !Object.values(gaps).some(gap => gap?.allowSource)) interruptAnalysis('unowned-source-change');
+        source = currentSource; segment++; appendLow = null;
+      }
+      let reserve = null;
+      const native = !aud.srcObject && String(currentSource).startsWith('blob:')
+        && streamPlayer?.playbackMethod === 'mediasource';
+      if (native && Number.isFinite(media)) {
+        for (let i = 0; i < aud.buffered.length; i++) {
+          if (aud.buffered.start(i) <= media && media <= aud.buffered.end(i)) {
+            reserve = aud.buffered.end(i) - media;
+            break;
+          }
+        }
+      }
+      const last = rows.at(-1);
+      if (last && (now - last.ms > 15000 || media < last.media
+          || media - last.media > (now - last.ms) / 1000 * aud.playbackRate + 1)) {
+        if (now - last.ms <= 15000 && !changedSource
+          && !Object.values(gaps).some(gap => gap?.allowSource)) interruptAnalysis('media-clock-jump');
+        else for (const name of Object.keys(analyses)) if (!gaps[name]) beginGap(name, 'missing-input');
+        segment++; appendLow = null; appendSince = now;
+      }
+      if (state.userPausedStream || aud.ended || aud.seeking || aud.srcObject || !Number.isFinite(media)
+        || !Number.isFinite(aud.playbackRate) || aud.playbackRate !== recordedRate
+        || streamPlayer?.playbackMethod && streamPlayer.playbackMethod !== 'mediasource'
+        || aud.paused && !Object.values(gaps).some(gap => gap?.automaticPause)) interruptAnalysis();
+      const running = native && !aud.paused && !aud.ended && !aud.seeking && !state.userPausedStream;
+      const appended = running && !interrupted && appendLow && now - appendLow.ms <= 15000
+        && (!last || now - last.ms <= 15000) ? appendLow : null;
+      rows.push({ ms: now, wallMs: Date.now(), media, reserve, rate: native ? ppm(aud.playbackRate) : null,
+        segment, running, estimateEpoch,
+        appendReserve: appended?.reserve ?? null, appendCount: appended?.count ?? 0,
+        appendAgeMs: appended ? now - appended.ms : null, appendMs: appended?.ms ?? null,
+        appendMedia: appended?.media ?? null,
+        appendCompletionMs: appended?.completionMs ?? null,
+        eligible: running && !interrupted && aud.readyState >= 3 && streamPlayer.state === 'playing' });
+      const row = rows.at(-1);
+      for (const [name, analysis] of Object.entries(analyses)) {
+        const amber = name === 'amber';
+        const valid = row.eligible && row.reserve > 0 && media > 0 && (!amber || appended);
+        if (gaps[name] && !gaps[name].named && now - gaps[name].since > 120000) {
+          analysis.reset(false, 'unclassified-gap-expired'); gaps[name] = null;
+        }
+        if (!valid) {
+          if (running || gaps[name]?.automaticPause) beginGap(name, 'missing-input');
+          if (gaps[name]) {
+            if (gaps[name].priming) { analysis.interrupt(gaps[name].since, gaps[name].reason); gaps[name].priming = false; }
+            gaps[name].readyAt = null; gaps[name].previous = null;
+          }
+          continue;
+        }
+        const point = {
+          ms: amber ? appended.ms : now, receiptMs: now,
+          reserve: amber ? appended.reserve : reserve, media: amber ? appended.media : media,
+          rate: amber ? ppm(appended.rate) : row.rate, context: estimateEpoch, row
+        };
+        const gap = gaps[name];
+        if (gap) {
+          const previous = gap.previous;
+          gap.previous = point;
+          if (!previous || point.media <= previous.media || point.ms <= previous.ms) {
+            if (gap.priming) { analysis.interrupt(gap.since, gap.reason); gap.priming = false; }
+            gap.readyAt = null; continue;
+          }
+          gap.readyAt ??= now;
+          if (gap.named && now - gap.readyAt < 60000) {
+            // Overlap admission with the analyser's startup exclusion. The gap
+            // still owns readiness/replacement permissions and publishes nothing.
+            if (analysis.clean.length) { analysis.push(point); gap.priming = true; }
+            continue;
+          }
+          gaps[name] = null;
+        }
+        const committed = analysis.push(point);
+        for (const point of committed) point.row[name + 'Filtered'] = {
+          ms: point.ms, reserve: point.reserve, section: point.section, omitted: point.omitted
+        };
+      }
+      // Fresh estimates remain baseline-relative during recovery. Unavailable
+      // evidence still leaves a gap; remembered readouts never fill history.
+      const trend = estimate();
+      rows.at(-1).correction = trend.available ? trend.remainingCorrectionPpm : null;
+      rows.at(-1).imbalance = trend.available ? ppm(trend.nominalRate) : null;
+      rows.at(-1).correctionSource = selectedEstimateSource;
+      // Explicit memory and age bounds, even under repeated media events.
+      while (rows.length && (rows[0].ms < now - 7 * DAY || rows.length > 126000)) rows.shift();
+      if (rows.at(-1).eligible && reserve !== null) hasPlayed = true;
+      // An emptied source or temporary startup placeholder is not proof of a
+      // backend switch: a wait may legitimately continue across buffer resets.
+      if (!streamPlayer || ['stopping', 'stopped'].includes(streamPlayer.state)) finishWait('player stopped', now);
+      else if (streamPlayer?.playbackMethod && streamPlayer.playbackMethod !== 'mediasource') finishWait('backend changed', now);
+      const oldest = rows[0].ms;
+      for (let i = events.length - 1; i >= 0; i--) {
+        if (events[i] !== waiting && (events[i].endMs ?? events[i].ms) < oldest) events.splice(i, 1);
+      }
+      // Keep an ongoing interval even during an event storm. Disclose count loss
+      // rather than silently presenting an incomplete event history as complete.
+      while (events.length > 2000) {
+        const [removed] = events.splice(events[0] === waiting ? 1 : 0, 1);
+        droppedThrough = Math.max(droppedThrough ?? 0, removed.endMs ?? removed.ms);
+      }
+      if (droppedThrough < oldest) droppedThrough = null;
+    }
+    appendLow = null; // Never carry a remembered trough into a window without new appends.
+    appendSince = now; // A late completion cannot import a pre-sample observation.
+    render();
+  }
+
+  function estimateSource(value = selectedEstimateSource) {
+    if (!['purple', 'amber'].includes(value)) throw new Error('Choose purple or amber.');
+    if (value !== selectedEstimateSource) {
+      selectedEstimateSource = value;
+      lastEstimate = null;
+      render();
+    }
+    return selectedEstimateSource;
+  }
+
+  function observationReason(amber) {
+    const last = rows.at(-1), now = performance.now();
+    if (!last || !last.eligible || last.reserve === null || last.rate === null
+      || now - last.ms > 15000 || last.estimateEpoch !== estimateEpoch
+      || currentStation() !== station || (aud.srcObject || aud.currentSrc || aud.src) !== source
+      || aud.paused || aud.ended || aud.seeking || state.userPausedStream || aud.readyState < 3
+      || streamPlayer?.playbackMethod !== 'mediasource' || streamPlayer.state !== 'playing'
+      || streamPlayer !== analysisPlayer || aud.playbackRate !== recordedRate) {
+      return 'Waiting for fresh, uninterrupted MSE playback at a steady rate.';
+    }
+    if (amber && (last.appendReserve === null || last.appendAgeMs === null
+      || now - last.ms + last.appendAgeMs > 15000 || !Number.isFinite(last.appendMedia))) {
+      return 'Waiting for fresh pre-append observations.';
+    }
+    return null;
+  }
+
+  function estimate(estimateSource = selectedEstimateSource) {
+    const minutes = 360;
+    if (!['purple', 'amber'].includes(estimateSource)) throw new Error('Choose purple or amber.');
+    const reason = observationReason(estimateSource === 'amber');
+    if (reason && !gaps[estimateSource] && currentStation() === station && hasPlayed
+      && streamPlayer === analysisPlayer && aud.playbackRate === recordedRate && !aud.paused
+      && !aud.ended && !aud.seeking && !state.userPausedStream && !aud.srcObject
+      && streamPlayer?.playbackMethod === 'mediasource') beginGap(estimateSource, 'missing-input');
+    const last = rows.at(-1);
+    const analysis = analyses[estimateSource], gap = gaps[estimateSource];
+    if (gap && !gap.named && performance.now() - gap.since > 120000) {
+      analysis.reset(false, 'unclassified-gap-expired'); gaps[estimateSource] = null;
+    }
+    const result = analysis.estimate(minutes, performance.now());
+    if (reason || gaps[estimateSource]) Object.assign(result, { available: false,
+      reason: reason || 'Retained history; validating resumed playback.',
+      supportedGap: !!gaps[estimateSource] && analysis.clean.length > 0,
+      interruption: gaps[estimateSource] && { reason: gap.reason,
+        ageSeconds: (performance.now() - gap.since) / 1000, resuming: gap.readyAt !== null } });
+    const recovery = typeof streamRateControl === 'undefined' ? null : streamRateControl.status().recovery;
+    // The fit already accounts for actual rate history, including recovery ramps.
+    // Keep the normal baseline and continuity metadata even through analysis gaps.
+    result.correctionBaseRate = recovery?.enabled ? 1 + recovery.baselinePpm / 1e6 : aud.playbackRate;
+    if (result.available) result.remainingCorrectionPpm = (result.nominalRate - result.correctionBaseRate) * 1e6;
+    return { ...result, source: estimateSource, windowMinutes: minutes,
+      segment: last?.segment, epoch: last?.estimateEpoch };
+  }
+
+  function render() {
+    if (currentStation() !== station) lastEstimate = null;
+    if (panel.hidden) return;
+    const now = performance.now();
+    // Retention and larger spans can move the earliest complete window forward.
+    const earliestEnd = Math.min(now, (rows[0]?.ms ?? now) + windowMs);
+    if (viewEnd !== null) {
+      viewEnd = Math.max(earliestEnd, viewEnd);
+      if (viewEnd >= now) viewEnd = null;
+    }
+    const to = viewEnd ?? now, from = to - windowMs;
+    const data = rows.filter(row => row.ms >= from && row.ms <= to);
+    backButton.disabled = to <= earliestEnd;
+    forwardButton.disabled = latestButton.disabled = viewEnd === null;
+    const last = rows.at(-1);
+    const maxReserve = data.reduce((max, row) => Math.max(max, row.reserve ?? 0, row.appendReserve ?? 0), 0);
+    const scale = scaleSelect.value === 'auto' ? Math.max(6, Math.ceil(maxReserve / 6) * 6) : Number(scaleSelect.value);
+    const minimum = topHalf.getAttribute('aria-pressed') === 'true' ? scale / 2 : 0;
+    const minReserve = data.reduce((min, row) => row.running
+      ? Math.min(min, row.reserve ?? Infinity, row.appendReserve ?? Infinity) : min, Infinity);
+    const recovery = typeof streamRateControl === 'undefined' ? null : streamRateControl.status().recovery;
+    document.getElementById('reserveRecoveryStatus').textContent =
+      `Recovery (${recovery?.enabled ? 'enabled' : 'disabled'}) · reference: `
+      + (recovery?.reference == null ? '—' : recovery.reference.toFixed(3) + ' s')
+      + ' · entryThreshold: '
+      + (recovery?.entryThreshold == null ? '—' : recovery.entryThreshold.toFixed(3) + ' s');
+    const recovering = recovery?.enabled && recovery.mode === 'recovery';
+    const showRate = panel.querySelector('[data-reserve-trace="rate"]').checked;
+    const showCorrection = panel.querySelector('[data-reserve-trace="correction"]').checked;
+    const showImbalance = panel.querySelector('[data-reserve-trace="imbalance"]').checked;
+    const maxRate = data.reduce((max, row) => Math.max(max,
+      showRate ? Math.abs(row.rate ?? 0) : 0, showCorrection ? Math.abs(row.correction ?? 0) : 0,
+      showImbalance ? Math.abs(row.imbalance ?? 0) : 0), 0);
+    // Unit-rate conversion can put an exact 300ppm boundary a few ulps above it.
+    const rateScale = rateScaleSelect.value === 'auto'
+      ? Math.min(900, Math.max(300, Math.ceil((maxRate - 1e-6) / 300) * 300))
+      : Number(rateScaleSelect.value);
+    document.getElementById('reserveNow').textContent = last?.reserve == null ? '—' : last.reserve.toFixed(3) + ' s';
+    document.getElementById('reserveRateNow').textContent = last?.rate == null ? '—' : signed(last.rate) + ' ppm';
+    const appendFresh = last?.running && last.appendReserve !== null && last.appendAgeMs !== null
+      && now - last.ms + last.appendAgeMs <= 15000;
+    document.getElementById('reserveAppendNow').textContent = appendFresh ? last.appendReserve.toFixed(3) + ' s' : '—';
+    document.getElementById('reserveAppendStatus').textContent = appendFresh
+      ? `Pre-append low: minimum of ${last.appendCount} verified append observations since the preceding sample; `
+        + `low observed ${((now - last.ms + last.appendAgeMs) / 1000).toFixed(1)}s ago. `
+        + `Largest completion-callback interval ${(last.appendCompletionMs).toFixed(1)}ms.`
+      : 'No fresh verified pre-append observation in the latest sampling window. Current reserve remains independent.';
+    let message = !station ? 'Select a live stream to collect reserve history.'
+      : last?.rate == null ? 'Native MSE reserve unavailable for this source/backend.'
+      : !last.running ? 'Playback paused or interrupted; traces break here.' : '';
+    if (last && now - last.ms > 15000) message = 'Latest observation is stale; no samples are backfilled.';
+    if (maxReserve > scale) message += ` ↑ Trace clipped; window maximum ${maxReserve.toFixed(3)} s.`;
+    if (minReserve < minimum) message += ` ↓ Trace clipped below ${minimum} s; window minimum ${minReserve.toFixed(3)} s.`;
+    if (maxRate > rateScale + 1e-6) message += ` Ppm trace clipped at ±${rateScale} ppm.`;
+    if (viewEnd !== null) message = 'Viewing history · readouts stay live. ' + message;
+    if (droppedThrough !== null && from <= droppedThrough) message += ' Older event markers omitted (count limit).';
+    document.getElementById('reserveStatus').textContent = message.trim();
+    const trend = estimate();
+    if (trend.available) lastEstimate = trend;
+    const displayed = trend.available ? trend : lastEstimate;
+    const stale = !trend.available && displayed !== null;
+    const previous = stale ? ' (previous)' : '';
+    const slope = document.getElementById('reserveSlope');
+    const balance = document.getElementById('reserveBalance');
+    slope.textContent = displayed
+      ? `${displayed.secondsPerHour < 0 ? '−' : '+'}${Math.abs(displayed.secondsPerHour).toFixed(3)} s/h${previous}` : '—';
+    balance.parentElement.title = recovering
+      ? 'Remaining correction and its trace are relative to the normal baseline, not the temporary recovery rate; this is not a recovery instruction.' : '';
+    balance.textContent = displayed
+      ? signed(displayed.remainingCorrectionPpm) + ' ppm' + previous : '—';
+    const staleDetail = stale
+      ? `Previous estimate from ${((now - displayed.sampleMs) / 60000).toFixed(1)}m ago at element rate ${signed(ppm(displayed.baseRate))} ppm; not updating and not the current remaining correction.` : '';
+    for (const value of [slope, balance]) {
+      value.classList.toggle('reserve-estimate-stale', stale);
+      value.title = staleDetail;
+    }
+    document.getElementById('reserveEstimateStatus').textContent = trend.available
+      ? `${trend.observedMinutes.toFixed(1)}m supported across ${trend.sectionCount} sections · ${trend.sampleCount} observations · joint slope with separate section levels · confirmed through ${trend.delaySeconds.toFixed(0)}s ago. Balance target ${signed(ppm(trend.nominalRate))} ppm (${trend.nominalRate.toFixed(7)}× relative to 1×).`
+        + (Math.abs(ppm(trend.nominalRate)) > 500 ? ' Outside trial limits; applying will clamp.' : '')
+      : trend.reason + (stale ? ' ' + staleDetail : '');
+    document.getElementById('reserveEstimateStatus').textContent =
+      `Estimate source: ${selectedEstimateSource === 'amber' ? 'Amber pre-append low' : 'Purple current reserve'}. `
+      + document.getElementById('reserveEstimateStatus').textContent;
+    if (recovering && displayed) {
+      document.getElementById('reserveEstimateStatus').textContent +=
+        ` Remaining correction ${signed(displayed.remainingCorrectionPpm)} ppm${previous}: balance only, relative to normal baseline ${signed(ppm(displayed.correctionBaseRate))} ppm; not a recovery instruction.`;
+    }
+
+    // Lay out in CSS pixels, keeping tick text readable at narrow widths.
+    const width = graph.clientWidth, right = width - plotRight, plotWidth = right - plotLeft;
+    graph.setAttribute('viewBox', `0 0 ${width} 184`);
+    const x = ms => plotLeft + (ms - from) / windowMs * plotWidth;
+    const yr = value => 154 - (value - minimum) / (scale - minimum) * 130;
+    const yp = value => 89 - value / rateScale * 65;
+    const text = (xx, yy, label, anchor = 'start', className = '') =>
+      `<text class="${className}" x="${xx}" y="${yy}" text-anchor="${anchor}">${label}</text>`;
+    let svg = text(plotLeft, 14, 'Reserve (s)', 'start', 'reserve-axis')
+      + text(right, 14, 'Rate (ppm)', 'end', 'reserve-rate-axis');
+    const visibleEvents = events.filter(event => event.ms <= to && (event.endMs ?? (event.type === 'waiting' ? now : event.ms)) >= from);
+    const describeEvent = event => {
+      const start = clockFormat.format(event.wallMs);
+      if (event.type === 'reset') return `Buffer reset: ${start}`;
+      const elapsed = (event.endMs ?? now) - event.ms;
+      const duration = elapsed < 1000 ? `${Math.round(elapsed)}ms` : `${(elapsed / 1000).toFixed(1)}s`;
+      const reason = { playing: 'resumed', pause: 'paused', seeking: 'seek' }[event.reason] || event.reason;
+      return `Waiting: ${start} — ${event.endMs === null ? 'ongoing' : clockFormat.format(event.endWallMs)}`
+        + ` (${duration}${reason ? ', ' + reason : ''})`;
+    };
+    // Merge overlapping screen bands only for drawing; retain every interval and
+    // its real timestamps for inspection. A subpixel wait still gets a 2px mark.
+    const bands = [], resets = new Map();
+    for (const event of visibleEvents) {
+      const xx = Math.max(plotLeft, x(event.ms));
+      if (event.type === 'reset') {
+        const column = Math.round(xx);
+        if (!resets.has(column)) resets.set(column, []);
+        resets.get(column).push(event);
+      } else {
+        const end = Math.min(right, Math.max(xx + 2, x(event.endMs ?? now)));
+        const band = bands.at(-1);
+        const left = Math.min(xx, right - 2);
+        if (band && left <= band.end) band.end = Math.max(band.end, end);
+        else bands.push({ left, end });
+      }
+    }
+    for (const band of bands) svg += `<rect class="reserve-wait" x="${band.left}" y="24" width="${band.end - band.left}" height="130"/>`;
+    // One timeline and plot area; independent, colour-matched axes. Equal
+    // heights of differently scaled traces do not imply equal quantities.
+    for (let i = 0; i <= 6; i++) {
+      const value = minimum + i * (scale - minimum) / 6, y = yr(value), rate = (i - 3) * (rateScale / 3);
+      svg += `<path class="reserve-grid" d="M${plotLeft} ${y}H${right}"/>`
+        + text(plotLeft - 7, y + 4, value, 'end', 'reserve-axis')
+        + text(right + 7, y + 4, rate > 0 ? '+' + rate : rate, 'start', 'reserve-rate-axis');
+    }
+    const ticks = plotWidth < 280 ? 2 : 4;
+    for (let i = 0; i <= ticks; i++) {
+      const ago = now - to + windowMs * (ticks - i) / ticks;
+      const label = !ago ? 'Now' : ago >= DAY ? '−' + +(ago / DAY).toFixed(2) + 'd'
+        : ago >= 3600000 ? '−' + +(ago / 3600000).toFixed(2) + 'h'
+          : '−' + +(ago / 60000).toFixed(1) + 'm';
+      svg += text(plotLeft + plotWidth * i / ticks, 176, label, i === 0 ? 'start' : i === ticks ? 'end' : 'middle');
+    }
+    // Preserve first/last and min/max in each screen column for EACH trace.
+    // Keep discontinuity boundaries too: missing observations must not be joined.
+    function path(key, y) {
+      const points = [];
+      let bucket = [];
+      const flush = () => {
+        if (!bucket.length) return;
+        const min = bucket.reduce((a, b) => a[key] < b[key] ? a : b);
+        const max = bucket.reduce((a, b) => a[key] > b[key] ? a : b);
+        points.push(...[...new Set([bucket[0], min, max, bucket.at(-1)])].sort((a, b) => a.ms - b.ms));
+        bucket = [];
+      };
+      let previous = null;
+      for (const original of data) {
+        const filtered = original[selectedEstimateSource + 'Filtered'];
+        // A confirmed omission is not missing input or a new filter section.
+        // Other absent/unsupported filtered points still leave a display gap.
+        if (key === 'filteredReserve' && filtered?.omitted) continue;
+        const row = key === 'filteredReserve' ? { ...original,
+          ms: filtered?.ms ?? original.ms, filteredReserve: filtered?.reserve ?? null,
+          segment: filtered?.section } : original;
+        // Keep out-of-scale points so clipping retains boundary crossings.
+        if (row[key] == null || !row.running) { flush(); points.push(null); previous = null; continue; }
+        if (previous && (row.segment !== previous.segment
+          || key !== 'filteredReserve' && row.ms - previous.ms > 15000
+          || ['correction', 'imbalance'].includes(key) && (row.estimateEpoch !== previous.estimateEpoch
+            || row.correctionSource !== previous.correctionSource))) {
+          flush(); points.push(null);
+        }
+        if (bucket.length && Math.floor(x(row.ms)) !== Math.floor(x(bucket[0].ms))) flush();
+        bucket.push(row); previous = row;
+      }
+      flush();
+      let move = true;
+      return points.map(row => {
+        if (!row) { move = true; return ''; }
+        const command = move ? 'M' : 'L'; move = false;
+        return `${command}${x(row.ms).toFixed(2)} ${y(row[key]).toFixed(2)}`;
+      }).join(' ');
+    }
+    svg += `<defs><clipPath id="reserveTraceClip"><rect x="${plotLeft}" y="24" width="${plotWidth}" height="130"/></clipPath></defs>`
+      + `<g clip-path="url(#reserveTraceClip)">`;
+    for (const [key, className, y] of [
+      ['reserve', 'reserve-trace', yr], ['appendReserve', 'reserve-append', yr],
+      ['filteredReserve', 'reserve-filtered', yr],
+      ['rate', 'reserve-rate', yp],
+      ['correction', 'reserve-correction', yp], ['imbalance', 'reserve-imbalance', yp]
+    ]) {
+      if (key === 'correction' ? showCorrection : panel.querySelector(`[data-reserve-trace="${key}"]`).checked) {
+        svg += `<path class="${className}" d="${path(key, y)}"/>`;
+      }
+    }
+    svg += '</g>';
+    for (const [xx, group] of resets) {
+      const label = group.length === 1 ? describeEvent(group[0]) : `${group.length} buffer resets (inspect for times)`;
+      svg += `<path class="reserve-reset" role="img" aria-label="${label}" d="M${xx} 25l4 5-4 5-4-5Z"/>`;
+    }
+    const inspect = document.getElementById('reserveInspect');
+    if (cursor !== null && data.length) {
+      const time = from + cursor * windowMs;
+      const row = data.reduce((a, b) => Math.abs(a.ms - time) < Math.abs(b.ms - time) ? a : b);
+      const xx = x(row.ms);
+      svg += `<path class="reserve-cursor" d="M${xx} 24V154"/>`;
+      inspect.textContent = `${clockFormat.format(row.wallMs)} · ${((now - row.ms) / 60000).toFixed(1)}m ago · `
+        + (row.reserve == null ? 'reserve unavailable' : `${row.reserve.toFixed(3)}s`)
+        + (row.appendReserve == null ? '' : ` · low ${row.appendReserve.toFixed(3)}s`)
+        + (row.rate == null ? '' : ` · rate ${signed(row.rate)}ppm`)
+        + (row.correction == null ? ' · correction unavailable'
+          : ` · remaining ${signed(row.correction)}ppm (6h trend) · ${row.correctionSource}`)
+        + (row.imbalance == null ? ' · imbalance unavailable' : ` · imbalance ${signed(row.imbalance)}ppm`)
+        + (!row.running ? ' · interrupted' : '');
+      const nearby = visibleEvents.filter(event => {
+        const end = event.endMs ?? (event.type === 'waiting' ? now : event.ms);
+        return x(event.ms) <= x(time) + 6 && x(end) >= x(time) - 6;
+      });
+      const retainedEvents = new Set(events);
+      selectedEvents = selectedEvents.filter(event => retainedEvents.has(event));
+      // Only deliberate inspection selects events; redraws and quiet graph areas
+      // retain both the selection and its screen anchor as Latest scrolls.
+      if (inspectEvents && nearby.some(event => !selectedEvents.includes(event))) {
+        selectedEvents = nearby; eventAnchor = cursor;
+      }
+      inspectEvents = false;
+      if (selectedEvents.length) {
+        eventInfo.textContent = selectedEvents.slice(0, 3).map(describeEvent).join('\n')
+          + (selectedEvents.length > 3 ? `\n${selectedEvents.length - 3} more events here; zoom in for detail.` : '');
+        if (!eventInfo.matches(':popover-open')) eventInfo.showPopover();
+        graph.setAttribute('aria-describedby', eventInfo.id);
+        const rect = graph.getBoundingClientRect(), popup = eventInfo.getBoundingClientRect();
+        eventInfo.style.left = Math.max(12, Math.min(rect.left + plotLeft + eventAnchor * plotWidth + 12, innerWidth - popup.width - 12)) + 'px';
+        eventInfo.style.top = Math.max(12, Math.min(rect.top + 36, innerHeight - popup.height - 12)) + 'px';
+      } else dismissEvents();
+    } else {
+      inspect.textContent = 'Hover, tap or use arrow keys to inspect.';
+      dismissEvents();
+    }
+    graph.innerHTML = svg;
+  }
+  function show(visible) {
+    if (!visible) dismissEvents();
+    panel.hidden = !visible;
+    document.getElementById('waveformContainer').hidden = visible;
+    document.getElementById('waveformResizeHandle').hidden = visible;
+    render();
+  }
+  function navigate(direction) {
+    const now = performance.now();
+    const end = (viewEnd ?? now) + direction * windowMs / 2;
+    viewEnd = end >= now ? null : end;
+    cursor = null;
+    render();
+  }
+  backButton.addEventListener('click', () => navigate(-1));
+  forwardButton.addEventListener('click', () => navigate(1));
+  latestButton.addEventListener('click', () => { viewEnd = null; cursor = null; render(); });
+  historySelect.addEventListener('change', () => {
+    const nextWindowMs = Number(historySelect.value) * 3600000;
+    // Preserve the historical centre; Latest remains anchored to now.
+    if (viewEnd !== null) viewEnd += (nextWindowMs - windowMs) / 2;
+    windowMs = nextWindowMs;
+    cursor = null;
+    render();
+  });
+  scaleSelect.addEventListener('change', render);
+  rateScaleSelect.addEventListener('change', render);
+  panel.querySelectorAll('[data-reserve-trace]').forEach(input => input.addEventListener('change', render));
+  topHalf.addEventListener('click', () => {
+    const zoomed = topHalf.getAttribute('aria-pressed') !== 'true';
+    topHalf.setAttribute('aria-pressed', String(zoomed));
+    topHalf.classList.toggle('active', zoomed);
+    topHalf.title = zoomed ? 'Show full reserve scale' : 'Show top half of reserve scale';
+    render();
+  });
+  const inspect = event => {
+    inspectEvents = true;
+    const rect = graph.getBoundingClientRect();
+    cursor = Math.max(0, Math.min(1, (event.clientX - rect.left - plotLeft) / (rect.width - plotLeft - plotRight)));
+    render();
+  };
+  graph.addEventListener('pointermove', inspect);
+  graph.addEventListener('click', inspect);
+  graph.addEventListener('pointerleave', event => {
+    if (!eventInfo.contains(event.relatedTarget)) dismissEvents();
+  });
+  eventInfo.addEventListener('pointerleave', event => {
+    if (!graph.contains(event.relatedTarget)) dismissEvents();
+  });
+  for (const element of [graph, eventInfo]) element.addEventListener('focusout', event => {
+    if (!graph.contains(event.relatedTarget) && !eventInfo.contains(event.relatedTarget)) dismissEvents();
+  });
+  document.addEventListener('pointerdown', event => {
+    if (!graph.contains(event.target) && !eventInfo.contains(event.target)) dismissEvents();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') dismissEvents();
+  });
+  window.addEventListener('resize', render);
+  graph.addEventListener('keydown', event => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault();
+      inspectEvents = true;
+      cursor = Math.max(0, Math.min(1, (cursor ?? 1) + (event.key === 'ArrowRight' ? 1 : -1) / 100));
+      render();
+    }
+  });
+  // Capture short native waits between periodic observations without touching recovery.
+  ['waiting', 'playing', 'pause', 'emptied'].forEach(type => aud.addEventListener(type, () => {
+    observeEvent(type);
+    if (hasPlayed && currentStation() === station && !state.userPausedStream && !aud.seeking
+      && (streamPlayer === analysisPlayer || Object.values(gaps).some(gap => gap?.allowPlayer))
+      && streamPlayer?.playbackMethod === 'mediasource'
+      && (type === 'waiting' || type === 'emptied')) {
+      for (const name of Object.keys(analyses)) beginGap(name, `media:${type}`, true, type === 'emptied' && 'source');
+    } else if (type === 'pause' && !Object.values(gaps).some(gap => gap?.automaticPause)) interruptAnalysis();
+    segment++; appendLow = null; appendSince = performance.now();
+    sample(type !== 'playing');
+  }));
+  ['ratechange', 'seeking', 'seeked', 'loadstart', 'ended', 'error'].forEach(type =>
+    aud.addEventListener(type, () => {
+      if (type === 'ratechange' && aud.playbackRate === recordedRate) { render(); return; }
+      // Loading a recognized replacement can itself restore the browser's
+      // default rate before the actuator resumes. There is no live clock to
+      // integrate here; re-anchor its first observations at the actual rate.
+      if (type === 'ratechange' && aud.playbackRate === 1
+        && Object.values(gaps).some(gap => gap?.automaticPause)
+        && Object.values(analyses).every(analysis => !analysis.last)) { rateChange(); return; }
+      const wasWaiting = waiting;
+      observeEvent(type);
+      if (['loadstart', 'error'].includes(type) && hasPlayed && currentStation() === station
+        && !state.userPausedStream && !aud.seeking
+        && (streamPlayer === analysisPlayer || Object.values(gaps).some(gap => gap?.allowPlayer))
+        && (streamPlayer?.playbackMethod === 'mediasource'
+          || !streamPlayer?.playbackMethod && Object.values(gaps).some(gap => gap?.automaticPause))) {
+        for (const name of Object.keys(analyses)) beginGap(name, `media:${type}`, type === 'loadstart', type === 'loadstart' && 'source');
+        appendLow = null; appendSince = performance.now(); return;
+      }
+      estimateEpoch++; appendLow = null; appendSince = performance.now(); interruptAnalysis(`media:${type}`);
+      if (type === 'ratechange' || wasWaiting && !waiting) render();
+    }));
+  setInterval(sample, 5000);
+  return { show, estimate, estimateSource, rateChange, interrupt: interruptAnalysis };
+})();

@@ -413,10 +413,18 @@ async function playPresetStream(index) {
   const stream = preset.streams[index];
   const name = stream.name || stream.m3u;
 
-  showToast('Connecting to stream...');
+  const connectingToast = streamStartupFeedback.show('Connecting to stream…');
 
-  // Resolve stream URL (probe without persisting to user streams)
-  const resolvedUrl = await resolveStreamPlaybackUrl(stream.m3u);
+  // Resolve stream URL (probe without persisting to user streams).
+  let resolvedUrl;
+  try {
+    resolvedUrl = await resolveStreamPlaybackUrl(stream.m3u);
+  } catch {
+    resolvedUrl = null;
+  }
+  // A newer selection or cancellation owns the feedback now.
+  if (!connectingToast.isConnected) return;
+  streamStartupFeedback.clear(connectingToast);
 
   if (!resolvedUrl) {
     showToast('Stream unavailable');

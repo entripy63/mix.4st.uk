@@ -22,7 +22,7 @@ function resizeVisualiserCanvas() {
 
 function startVisualiser() {
     if (visualiserAnimId) return;
-    if (visualiserMode === 'off') return;
+    if (visualiserMode === 'off' || visualiserMode === 'reserve') return;
     if (!storage.getBool('visualiserEnabled', true)) {
         return;
     }
@@ -258,7 +258,8 @@ function setVisualiserMode(mode) {
     visZoomBtn.hidden = mode !== 'autocorr';
     visZoomBtn.classList.toggle('active', visZoomed);
 
-    if (mode === 'off') {
+    reserveView.show(mode === 'reserve' && storage.getBool('visualiserEnabled', true));
+    if (mode === 'off' || mode === 'reserve') {
         stopVisualiser();
     } else if (audioCtx && !aud.paused) {
         // Restart if audio is playing but visualiser was stopped (e.g. was 'off')
@@ -277,6 +278,7 @@ function toggleVisZoom() {
 function updateVisModeButtons() {
     const visEnabled = storage.getBool('visualiserEnabled', true);
     visModes.style.display = visEnabled ? '' : 'none';
+    reserveView.show(visualiserMode === 'reserve' && visEnabled);
 
     const bpmEnabled = storage.getBool('bpmEnabled', true);
     document.querySelectorAll('.vis-mode-btn.bpm-only').forEach(btn => {

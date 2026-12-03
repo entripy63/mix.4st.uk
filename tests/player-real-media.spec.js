@@ -72,6 +72,7 @@ test.beforeEach(async ({ page }) => {
 
 test('mix playback with real media increases current time', async ({ page }) => {
   await page.goto('/player.html');
+  expect(await page.evaluate(() => aud.preservesPitch)).toBe(false);
   await page.evaluate(async () => {
     await playMix({
       name: 'Real Media Mix',
@@ -87,6 +88,7 @@ test('mix playback with real media increases current time', async ({ page }) => 
 
   await expect(page.locator('#timeDisplay')).toContainText('/');
   await expect(page.locator('#playPauseBtn')).toHaveClass(/playing/);
+  expect(await page.evaluate(() => aud.preservesPitch)).toBe(false);
 });
 
 test('stream playback with real media shows live state and advances', async ({ page }) => {

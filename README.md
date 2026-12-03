@@ -1,17 +1,49 @@
 # mix.4st.uk
 website
 
+For ordinary current-working-set test deployment to m, p or t, follow the [rollout guide](docs/ROLLOUT.md), which owns the procedure and the separate browser/collector handover.
+
 ## Stream recovery
+
+This README describes repository behaviour, not the version currently served by
+each site or loaded in each listening tab. Historical deployments and validation
+are recorded separately in [STREAM-RECOVERY.md](docs/STREAM-RECOVERY.md).
+Deployment does not update existing tabs or collectors; those require a separately
+agreed handover. No deployment or session change accompanies these commits.
 
 The vendored Icecast player includes a local retry/handoff fix. See
 [STREAM-RECOVERY.md](docs/STREAM-RECOVERY.md) for its recovery policy,
-reproducible patch, regression tests and narrow deployment/rollback boundaries.
+reproducible patch, regression tests and runtime dependencies.
 
 For controlled real-stream tests, player.opt9 has an isolated synthetic MP3
 source at `https://t.4st.uk/test-radio/tone.mp3`, disabled between tests. Its
 SSH-only tone/silence/hold controls and safety limits are documented in
 [tools/test-radio/README.md](tools/test-radio/README.md). It uses the ordinary
 Add stream path without app or live-proxy modifications.
+
+## Stream startup feedback
+
+Startup feedback keeps **Connecting to stream…** visible during preset
+resolution and connection, then shows **Buffering…** when the player reports
+buffering. It stays until the native programme clock advances, or is cleared by
+pause, stop, source replacement or terminal player stop; a library Playing
+callback or startup placeholder alone cannot clear it. Programme interruptions
+show **Playback issues detected…**, replaced by **Reconnecting…** only when
+recovery begins, then **Buffering…** as appropriate. Recovery paths share an
+episode-onset two-minute outer budget; see [the recovery policy](docs/STREAM-RECOVERY.md#poor-playback-recovery-and-shared-deadline).
+Unavailable presets receive the existing failure toast. Obsolete resolution
+results and old player callbacks cannot take over newer startup feedback. This is informational only: startup thresholds,
+playback rates, reserve targets and retry policy are unchanged by that feedback.
+
+Every station requests a ten-second startup
+buffer, replacing the DVR-only ten-second / other-stations three-second split.
+This also applies to replacement decoders, not to already-playing buffers.
+Startup bursts can satisfy it immediately; otherwise the Buffering message stays
+while the missing audio arrives. A local feedback fix also restores that message
+when an internal replacement decoder buffers, and clears it on resumed playback
+or stop without letting superseded players overwrite newer connection feedback.
+Timed fades use the same ten-second startup
+allowance. See [startup reserve details](docs/STREAM-RECOVERY.md#dvr-startup-reserve-trial).
 
 ## Live listening time
 
@@ -36,16 +68,277 @@ media clock used by diagnostics are unchanged. Tests cover controlled long
 durations and full-app reconnections with real local MP3/ICY decoding in Chromium
 and Firefox; this is not a claim of weeks-long endurance testing.
 
+## Forward reserve visualiser
+
+Choose **Reserve** in the visualiser mode bar (with visualisation enabled).
+One shared-timeline plot shows native MSE forward reserve on the left seconds
+axis and the audio element's playback rate on the right ppm axis relative to 1×.
+Negative ppm slows playback. There is no separate target trace;
+rate-control targets and ramp behaviour are unchanged.
+This passive view never arms the trial, changes playback or closes the loop.
+
+A pink **Remaining correction** trace records the
+fresh estimated additional correction every five seconds on the shared ppm axis,
+including during reserve recovery, normalized relative to the normal baseline.
+Unavailable estimates still leave gaps; earlier points remain visible and
+contribute to ppm scaling when in view. The checkbox choice is retained, and the
+Remaining correction headline stays visible with its normal fresh/previous indication.
+It is not the absolute balance target. Collection continues with the panel or
+trace hidden; unavailable/relearning periods leave gaps instead of plotting the
+remembered previous readout. Display and refinement share a growing six-hour
+estimate; there is no separate Trend window control. Earlier estimates are not
+rewritten. History shares the existing age/count bounds and station/reload reset.
+Dashed blue **Rate imbalance** records the same
+estimate's absolute balance target relative to 1×, independently of applied
+correction. For example, −200ppm imbalance with a −100ppm learned baseline
+leaves −100ppm Remaining correction. It remains valid during recovery and
+shares correction history's gaps, provenance and retention; cursor inspection
+shows its value. Neither trace changes analysis or control.
+Six colour-matched checkboxes independently show/hide current reserve,
+pre-append low, white filtered sections, element rate, remaining correction and
+rate imbalance.
+All default visible; choices last until reload and change drawing and the ppm
+axis range, not collection, estimation or playback. Waiting/reset markers stay visible.
+
+Displayed/manual estimates fit one normalized slope
+with a separate level for each accepted section, defaulting to amber pre-append
+low (no automatic source switch or missing-amber fallback). Confirmed level-only
+steps and known controller rate changes preserve mature history rather than
+restarting averaging. Actual rate writes, including ramps, are normalized using
+the media clock; free section levels avoid accumulated step-height error.
+
+The white **Filtered sections** trace still shows section-local one-minute means
+at their mean observation timestamps. A **180-second receipt hold** and dependency
+barrier allow bounded returning-dip confirmation before the existing two-sided
+median/MAD detector quarantines ±30s around real/ambiguous edges. Confirmed
+negative excursions returning within thirty seconds, with matching one-minute
+flanks, are omitted without inventing samples. Filters never average across an
+edge or known rate boundary. Supported same-station retries and owned buffer
+resets now retain confirmed history with independent levels and clock origins.
+Missing-input gaps retain evidence provisionally for at most 120s, without
+renewing that deadline on repeated samples. Validated resumption, a 60s named-event
+quarantine, normal lookahead and one newly confirmed minute are required before
+reuse. No outage/refill samples or made-up gap data enter the fit. Deliberate
+pause/stop, unowned source changes and unexplained clock/rate faults still clear it.
+History ages during outages and expires after six real hours. Small/noisy
+discontinuities can be missed; patient averaging can lag a genuine slope change.
+At least ten minutes of within-section support are required from a fresh start.
+The shared estimate caps retained history at six hours. Both sources collect
+while hidden; console source selection switches filtered sections and estimates.
+
+Refinement decides once at successful recovery
+completion from settled, baseline-normalized Remaining correction. It requests
+amber/growing history capped at six hours independently of graph controls,
+requires at least thirty observed minutes and twenty-three supported minutes
+across a twenty-nine-minute envelope in the last thirty minutes, within a 50ppm
+range, and applies 100/50/25ppm steps for
+deficits above 150/75/25ppm respectively. Supported analysis gaps retain earlier
+records without earning updates; records age normally. Fresh available output
+normally decides at completion. Five-minute checks during recovery can retain
+one passing qualification for ten real minutes, usable only if completion's
+estimate is unavailable through an explicitly supported gap. Available but
+unsettled, unstable or non-depleting evidence cannot be overridden; changes to
+baseline/evidence identity, contrary qualified evidence and unsupported gaps
+invalidate the cached pass. No decision is applied early or backfilled.
+Known section/rate changes no longer erase
+settling support; supported same-station reconnections/resets can retain it too.
+Unsupported holes, deliberate interruptions and baseline changes clear support.
+Outside that bounded provisional exception, unavailable, unsettled or near-balanced evidence means no refinement, never a
+delayed recovery exit. Same-recovery interruptions retain the opportunity but
+always clear health/entry/exit persistence credit. Ordinary reserve thresholds,
+slew and learning limits are unchanged. Stability is not proof of accuracy;
+one-way learning remains.
+See the [rate-control guide](tools/manual-stream-rate/README.md).
+
+Choose a 15-minute, 1-hour, 2-hour, 3-hour, 6-hour, 12-hour, **1d, 2d, 3d, 5d or 7d** history
+and a **0–3s, 0–6s, 0–9s, 0–12s, 0–24s, 0–36s, 0–48s or Auto** reserve scale (default Auto).
+The **◓ Top half** icon button shows the upper half of the
+selected reserve range (for example 18–36s), doubling vertical resolution without
+changing the ppm axis, sampling, readouts, estimates or playback. It defaults off,
+uses the shared icon-button highlight when selected and exposes its next action
+on hover (Show top half / Show full reserve scale). Enter and Space also toggle it.
+Auto continues to choose its upper limit from the visible data. Below-range
+reserve is hidden with a clipping notice, not flattened at the bottom; switching
+Top half off reveals it again. Waiting and reset markers remain visible.
+Boundary clipping preserves the visible part
+of a trace crossing either scale edge, rather than dropping the whole connecting
+line. Both reserve traces are cropped to the plot; out-of-range values are not
+flattened onto its edges. Missing data, source/reset boundaries and interruptions
+still break the line; the rate trace and all measurements are unchanged.
+Display ranges do not change the six-hour estimate or rate control.
+Both axes share six horizontal intervals; Auto
+rounds up in six-second increments. **Rate scale**
+selects a fixed ±150, ±300, ±600 or ±900ppm range around zero, or **Auto** (default).
+Auto uses only visible element-rate/correction/imbalance traces in the displayed
+history and spans ±300, ±600 or at most ±900ppm (±300 when all three are hidden).
+Fixed scales stay selected across recovery, visibility and History changes;
+choices last until reload and do not change collection, estimates or playback. Out-of-range
+portions are clipped with a notice; original values remain available in readouts
+and cursor inspection. These are display scales, not actuator limits. Fixed scales
+flag clipping and show the window's maximum. The graph
+hides above-scale portions of both reserve traces instead of
+flattening them at the top; wider scales reveal the retained values, without
+changing sampling, estimates or rate control. Hover, tap or focus the chart and
+use Left/Right to inspect all traces at the same recorded time. Fewer timeline
+labels are shown at narrow widths to avoid overlap.
+The cursor readout uses short `low` and
+`rate` labels, leaving append counts in the information popup. The cursor readout
+keeps two fixed lines; event details instead appear in a floating popup near the
+marker on hover, tap or graph-arrow inspection, without moving the app. The
+selected event and popup position stay latched while Latest scrolls or the cursor
+crosses ordinary data; pointing near another event switches the selection.
+Leaving the graph and popup, Escape or tapping outside dismisses it. Tab from the
+graph accesses longer popup text, which scrolls within the viewport.
+
+**Waiting and buffer-reset markers:** quiet shaded
+bands show observed native `waiting` → `playing` intervals after playback has
+begun; outlined diamonds mark native `emptied` events, labelled **Buffer reset**.
+Neither proves an audible dropout or a particular internal decoder change.
+A wait can span a reset. Hover/tap near a marker or use the cursor's arrow keys
+for local event times, waiting duration and its outcome (resumed, ongoing,
+paused, seek or termination). Very short waits remain visible; crowded bands
+and same-column reset symbols merge visually, not in the event record. Zoom
+in for individual events. Pauses/seeks/terminal events end pending waits without
+claiming recovery; station changes clear history and initial loading is not
+marked. No events are inferred from low reserve, sampling gaps or retries.
+Markers retain the same seven-day/sample window, bounded to 2,000 events;
+if that count cap drops events, the graph status discloses the omission.
+Existing traces, discontinuity breaks, estimator and playback are unchanged.
+
+The top row groups Half/Full with Reserve scale on the left, History between
+the scale controls, and Rate scale with Info on the right, including when wrapped.
+The **ⓘ**
+button opens fit details and explanations without using permanent panel height;
+click/tap or keyboard activation opens it, and Close, Escape or clicking outside
+closes it. Current values and clipping/availability warnings remain visible.
+The displayed estimates and automatic refinement use growing confirmed history
+capped at six hours; History changes only the plotted timespan. Reserve slope
+is shown in seconds/hour. The main **Remaining correction** readout shows the estimated
+additional rate change from the normal learned baseline while recovery is enabled
+(otherwise the fitted element rate), approaching zero when
+compensation balances depletion. The **ⓘ** details retain the absolute **Balance
+target** relative to 1×. For example, −200ppm applied with a −217.8ppm balance
+target leaves −17.8ppm remaining. Negative remaining correction means slower,
+positive means faster; neither estimate adds a reserve-rebuilding margin.
+The actuator's absolute `nominalRate` contract is unchanged. Locally, estimation
+requires at least ten minutes of confirmed within-section support, not six hours
+of waiting. A joint slope with independent section levels retains history through
+confirmed steps and known rate ramps without deriving slope from step amplitudes.
+Supported automatic same-station interruptions retain confirmed history only
+after validated resumption; unavailable/refill data earn no fitted support.
+Deliberate pause/stop, seeks, unsupported source changes and unexplained
+clocks/rates invalidate analysis. Visibility alone is not a boundary.
+Freshness and current source/rate/readiness are rechecked on every
+console estimate request.
+
+While a fresh estimate is unavailable, the last
+shown slope and remaining correction stay dimmed with a **(previous)** label.
+They retain the original measurement rate, rather than being rebased after a
+correction. Hover either value, or open ⓘ, for its age and original element rate.
+A fresh fit replaces them automatically; changing station clears
+the remembered display. This is display memory only: the estimator remains
+unavailable during qualification and rate control cannot use the retained value.
+
+The nominal rate is the current element rate multiplied by the ratio of observed
+supply-clock slope to media-clock slope (supply = media progress + reserve).
+For example, at .99985×, losing .432s/hour with media progress at .99985s/s
+suggests .99973×. This assumes locally linear rate actuation and similar future
+supply, not a measured producer clock or a guarantee of zero drift. The information
+panel gives clean duration, observation count and confirmation delay, not a statistical
+confidence claim: burst timing, missed edges, changing supply and browser clocks can
+still bias the result. The view itself never acts.
+See [manual rate control](tools/manual-stream-rate/README.md) for explicit console
+inspection and immediate manual corrections with ±500ppm bounds and gentle
+ramps. `correct(ppm)` adjusts the settled correction
+relatively; `compensate()` uses a fresh estimate as an absolute target. Both
+refuse overlapping ramps. Nudge-size controls, slower/faster, auto/rebuild and
+cancel are removed, including all five-minute rate-control scheduling.
+A reserve-recovery controller
+captures the settled baseline and a healthy startup-minute reserve
+reference. Five minutes below max(S−2s, 0.75S) targets −500ppm total; 30 seconds
+at/above S returns to that baseline. `streamRateControl.recovery()` enables it;
+arming/manual correction alone does not. Exact m/p/t hostnames automatically
+enable recovery with refinement on supported healthy playback, initially at 0ppm;
+production and other hosts remain opt-in. Ordinary recovery does not use the slope estimator,
+change connection recovery or persist settings. See the manual-rate guide for
+reference retention, manual override and suspension semantics.
+Pitch preservation is fixed off at app startup. Manual arming accepts stopped
+or healthy unit-rate native-MSE playback without a browser-family/version gate;
+media capability/safety checks remain. The console API is `streamRateControl`,
+without an alias for the former trial name. The separate diagnostic collector
+must be reinstalled after reload. Existing pages retain their loaded behaviour
+until a separately approved deployment and handover.
+
+Sampling continues every five seconds regardless of the selected visualisation.
+The local update adds **5d** and **7d** History ranges and retains up to
+**seven days / 126,000 observations** in memory (120,960 periodic samples over
+168 hours at the normal five-second cadence, with
+headroom for event observations). The count bound can shorten retained history
+under an event flood. There is no persistence, export, RS import or extra network
+request; keeping the page open is sufficient to accumulate the longer history.
+Back/forward buttons
+move by half the selected History span, plus **Latest** to resume following.
+Browsing holds a fixed historical window while sampling continues. Changing
+History while browsing zooms around the window's centre; in Latest mode it keeps
+the right edge at now. The readouts above the graph and the shared six-hour
+estimate remain live. Navigation stops at the oldest retained sample; expiry or a
+larger span can shift the window to fit available history. Reaching now resumes
+Latest mode.
+Station changes return to Latest. Cursor inspection shows the observation's
+local date and clock time (including seconds and timezone), alongside its age
+relative to now. Each observation retains its recorded wall-clock timestamp even
+if the system clock is subsequently corrected; history positioning and relative
+ages still use the monotonic clock. Timeline labels remain relative to now.
+
+Display compression preserves each trace's extrema. Native waits and pauses break traces; sampling
+gaps over 15 seconds, decoder changes and clock jumps are not joined. Background
+throttling can leave gaps, not reconstructed data. Station changes, leaving stream
+mode and reloads clear history; proxy changes for the same upstream retain it.
+Reserve means the buffered range containing the playhead, not a later disconnected
+range or total end-to-end latency. Missing reserve and non-MSE backends show **—**,
+not zero. A five-second observation can miss a shorter minimum or audible gap;
+this view supplements rather than replaces the endurance diagnostics.
+
+An amber dashed **Pre-append low** trace records contiguous headroom.
+The native-MSE append path records it
+immediately before each actual append, then accepts it only after successful
+completion extends that coverage. Each five-second window shows the minimum
+verified pre-append reading, not the last/fullest append in a burst. No new
+qualifying append means **—** and a trace gap, never a repeated held value.
+The information popup gives observation count, age and largest completion-callback
+interval; seeks, waits, source/rate changes and stale completions invalidate pending
+readings. This is a consistently phased observation, not the browser's exact
+internal trough. Current reserve remains independent so absent deliveries are
+still visible. Amber is the default estimator source and the fixed refinement
+source; unavailable amber has no silent purple fallback. See
+[implementation and validation](docs/STREAM-RECOVERY.md#passive-pre-append-reserve-comparison).
+
 ## Playback diagnostics
 
 Open **Settings → Playback diagnostics / Report an issue**, or **Help → Report an Issue**.
 The dialog links to the public [reporting and privacy guide](reporting.html) in a
 new tab, keeping the controls brief without navigating away from playback.
 Errors are captured before recovery, with a bounded history of playback events and
-five-second state samples. Thirty seconds without media-clock progress, or with
-apparently silent input while the clock advances, also saves a snapshot. These
-checks do not restart or otherwise change playback; genuine station silence can
+five-second state samples. Thirty seconds without media-clock progress, or sixty
+seconds of apparently silent input while the clock advances, also saves a snapshot.
+These checks do not restart or otherwise change playback; genuine station silence can
 therefore appear as a suspected silent-audio problem.
+
+Qualifying silence episodes retain the first silent
+probe time, last observation, elapsed milliseconds and either the first observed
+return of sound or an explicit ongoing/observation-ended outcome. Timing is
+sampled approximately every five seconds, not an exact audio-boundary measurement.
+Pause, mute, missing measurements, a sampling gap, decoder reset, station change
+or reload ends observation without claiming recovery or counting unobserved time.
+Reload/unload persistence is best-effort: the last unsaved observations can be lost,
+so a restored episode uses its last saved observation as a lower bound.
+Each incident retains its first qualifying episode and up to five latest ones;
+old reports without these optional fields remain readable. Automatic reports add
+only the latest episode's elapsed duration and outcome, not its timestamps or
+history. The initial email normally says ongoing; later diagnostic exports retain
+recovery timing. Recovery does not send another email or bypass the cooldown.
+Deploy the matching report.php validator with report.js so the new optional
+compact field is accepted; the validator still accepts older clients.
 
 Saved problems survive pause/resume, station changes and reloads in the same tab.
 The recorder retains the first failed playback attempt and up to five recent ones,

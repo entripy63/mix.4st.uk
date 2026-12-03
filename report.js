@@ -109,6 +109,8 @@ window.addEventListener('playbackpersistentproblem', async event => {
     failure: compactState(diagnostics.incident.playback),
     current: compactState(diagnostics.current)
   };
+  const silence = diagnostics.incident.silenceEpisodes?.at(-1);
+  if (silence) fault.silence = { durationMs: silence.durationMs, outcome: silence.outcome };
   const status = document.getElementById('diagnosticsAutoStatus');
   status.textContent = 'Sending automatic playback report…';
   try {

@@ -37,6 +37,8 @@
   - `player.js` - Playback controls, waveform rendering, audio handling
   - `tempo.js` - BPM detection via spectral flux autocorrelation (main thread)
   - `tempo-worker.js` - Web Worker for BPM autocorrelation and subharmonic summation
+  - `reserve-analysis.js` - Confirmed sections and shared six-hour normalized slope estimation
+  - `stream-reserve.js` - Passive reserve sampling, retained history, graph and read-only estimate API
   - `visualiser.js` - Audio visualisation overlay (spectrum/waveform/flux/autocorrelation)
   - `meter.js` - EBU R128 output level meter (post volume control)
   - `meter-processor.js` - AudioWorklet for K-weighted LUFS metering

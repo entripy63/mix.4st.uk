@@ -27,13 +27,14 @@
     <p>Open <strong>Settings → Playback diagnostics / Report an issue</strong> and uncheck <strong>Automatically send minimal persistent-fault reports</strong> to stop future automatic reports. This changes the setting only for this browser on this site, not other browsers, devices or player sites. If you have already made a choice, it is kept. Otherwise automatic reporting is on by default. Clearing your browser's saved site data removes that choice.</p>
 
     <h2>When automatic reports are sent</h2>
-    <p>A report may be sent if playback stops making progress for about 30 seconds, if the player appears to be playing but receives little or no sound for about 30 seconds, or if repeated attempts to restore playback fail. Brief problems that resolve themselves are not automatically reported. A station may genuinely be silent, so a report does not necessarily mean something went wrong.</p>
+    <p>A report may be sent if playback stops making progress for about 30 seconds, if the player appears to be playing but receives little or no sound for about 60 seconds, or if repeated attempts to restore playback fail. Brief problems that resolve themselves are not automatically reported. A station may genuinely be silent, so a report does not necessarily mean something went wrong.</p>
     <p>The player tries to send at most one automatic report per hour from this browser on this site, even if sending fails. The site also accepts at most three reports per hour from the same internet address, including reports you send yourself. People sharing an internet connection may share that limit. Connection problems or these limits can prevent delivery, so receiving no reports does not prove that playback was trouble-free.</p>
 
     <h2>What an automatic report contains</h2>
     <ul>
       <li>Fault type, browser family and major version, app asset versions, and observed HTTP failure status codes.</li>
       <li>Compact technical state at fault capture and sending: stream/mix mode, pause/mute, connectivity and page visibility, media/context/library state, playback method, rounded remaining buffer, and whether the input appears silent.</li>
+      <li>When available, the latest qualifying near-silence episode's observed duration and whether it is ongoing, recovered or no longer observable. The initial report cannot know its final duration; later diagnostic exports can record recovery. Recovery does not send a follow-up email.</li>
       <li>A <strong>stream fingerprint</strong> to group affected endpoints, and a <strong>temporary random page-session ID</strong> to distinguish repeated reports in one page from reports across several page sessions.</li>
       <li>The server's receipt time. The site is identified in the report email subject.</li>
     </ul>

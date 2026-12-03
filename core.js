@@ -1,5 +1,8 @@
 // core.js - Shared utilities, global state, and DOM references
 
+// Requested stream startup reserve, also used by timed fades as a latency allowance.
+const STREAM_STARTUP_BUFFER_SECONDS = 10;
+
 // Mixes base URLs - ordered list of sources to try, loaded from mixes-config.json
 let MIXES_BASE_URLS = ['/mixes/'];
 
@@ -191,6 +194,9 @@ const storage = {
 };
 
 const aud = document.getElementById("audioPlayer");
+// Clock-balancing rate corrections use resampling, not pitch-preserving stretch.
+// Fix the mode before any source starts; switching it during playback can click.
+if ('preservesPitch' in aud) aud.preservesPitch = false;
 
 // Web Audio API context and nodes — initialised lazily on first user interaction
 // (browsers require a user gesture before creating an AudioContext)
@@ -350,6 +356,7 @@ const state = {
    };
 
 function setCurrentStream(url, displayText, streamM3u = null) {
+  streamRateControl.selectStation(url, streamM3u);
   state.isStream = true;
   state.streamUrl = url;
   state.streamDisplayText = displayText;
@@ -366,6 +373,7 @@ function setCurrentStream(url, displayText, streamM3u = null) {
 }
 
 function clearCurrentStream() {
+  streamRateControl.selectStation(null);
   state.isStream = false;
   state.streamUrl = null;
   state.streamM3u = null;
@@ -418,12 +426,38 @@ function showToast(message, durationSecs = 5) {
   toast.style.cssText = `
     position: fixed; bottom: 20px; right: 20px;
     background: #4a4a4a; color: #fff; padding: 10px 20px;
-    border-radius: 4px; z-index: 10000; animation: fadeOut ${durationSecs}s forwards;
+    border-radius: 4px; z-index: 10000;
+    ${durationSecs > 0 ? `animation: fadeOut ${durationSecs}s forwards;` : ''}
   `;
+  toast.setAttribute('role', 'status');
   toast.textContent = message;
   document.body.appendChild(toast);
-  setTimeout(() => toast.remove(), durationSecs * 1000);
+  if (durationSecs > 0) setTimeout(() => toast.remove(), durationSecs * 1000);
+  return toast;
 }
+
+// Startup feedback owns its toast, so an old player's callback cannot dismiss
+// a newer connection's message. Other transient notifications stay independent.
+const streamStartupFeedback = (() => {
+  let current = null;
+  return {
+    show(message) {
+      current?.remove();
+      current = showToast(message, 0);
+      return current;
+    },
+    update(toast, message) {
+      if (current && current !== toast) return;
+      toast.textContent = message;
+      if (!toast.isConnected) document.body.appendChild(toast);
+      current = toast;
+    },
+    clear(toast = current) {
+      toast?.remove();
+      if (toast === current) current = null;
+    }
+  };
+})();
 
 function showAlertDialog(title, message) {
   return new Promise((resolve) => {

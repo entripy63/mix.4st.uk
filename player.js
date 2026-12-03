@@ -130,6 +130,7 @@ function updateMuteBtn() {
 
 // Stream pause: stop MSE player (stops downloading)
 async function pauseStream() {
+  streamStartupFeedback.clear();
   streamListeningTime.sample();
   state.userPausedStream = true;
   await declick.fadeOut();
@@ -216,8 +217,8 @@ function stopStream() {
 
 // Space bar toggles play/pause globally (except when typing in inputs)
 window.addEventListener('keydown', function(e) {
-  // Within confirmation, Space activates the dialog button, not playback.
-  if (e.target.closest('#confirmDialog')) return;
+  // Focused confirmation and reserve-zoom buttons own Space, not playback.
+  if (e.target.closest('#confirmDialog, #reserveTopHalf')) return;
   if (e.code === 'Space' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) && !e.target.isContentEditable) {
     e.preventDefault();
     e.stopPropagation();
@@ -393,6 +394,7 @@ aud.addEventListener("ended", async function () {
 });
 
 async function load(url) {
+  streamStartupFeedback.clear();
   // Declick before stopping current playback
   await declick.fadeOut();
   // Stop MSE player if active (important when exiting stream mode)
@@ -482,8 +484,8 @@ const timedFades = {
       if (dueMs <= 0) return;
     }
 
-    // For fadein with stream playback, account for ~3s buffering latency
-    const streamDelay = (type === 'fadein' && storage.getBool('tf.fadein.playStream')) ? 3000 : 0;
+    // Allow for the requested startup reserve before the stream fade-in.
+    const streamDelay = (type === 'fadein' && storage.getBool('tf.fadein.playStream')) ? STREAM_STARTUP_BUFFER_SECONDS * 1000 : 0;
     const fadeStartMs = Math.max(0, dueMs - fadeSecs * 1000 - streamDelay);
     this._dueTime[type] = Date.now() + dueMs;
 
@@ -575,9 +577,9 @@ const timedFades = {
       }
     }
 
-    // Streams have ~3s buffering latency; delay fade start to avoid
-    // volume jumps when audio actually begins
-    const delay = isStreamPlayback ? 3000 : 0;
+    // Use the same startup allowance as scheduling to avoid fading before audio.
+    // This remains an estimate: startup bursts and network delays vary.
+    const delay = isStreamPlayback ? STREAM_STARTUP_BUFFER_SECONDS * 1000 : 0;
     setTimeout(() => {
       if (!this._savedLevel.fadein) return; // cancelled during delay
       const targetLevel = this._savedLevel.fadein;
@@ -647,7 +649,7 @@ const timedFades = {
     if (isNaN(h) || isNaN(m)) return;
 
     const dueMs = this._calcAtDelay(h, m);
-    const streamDelay = (type === 'fadein' && storage.getBool('tf.fadein.playStream')) ? 3000 : 0;
+    const streamDelay = (type === 'fadein' && storage.getBool('tf.fadein.playStream')) ? STREAM_STARTUP_BUFFER_SECONDS * 1000 : 0;
     const fadeStartMs = Math.max(0, dueMs - fadeSecs * 1000 - streamDelay);
     this._dueTime[type] = Date.now() + dueMs;
 
@@ -730,7 +732,7 @@ aud.addEventListener('play', () => {
 
 // Keyboard shortcuts
 document.addEventListener('keydown', function(e) {
-  if (e.target.closest('#confirmDialog')) return;
+  if (e.target.closest('#confirmDialog, #reserveTopHalf')) return;
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || e.target.isContentEditable) return;
   if (e.code === 'Space') {
     e.preventDefault();
