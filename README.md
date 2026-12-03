@@ -154,6 +154,11 @@ slew and learning limits are unchanged. Stability is not proof of accuracy;
 one-way learning remains.
 See the [rate-control guide](tools/manual-stream-rate/README.md).
 
+The separate [minimum-reserve experiment](tools/minimum-reserve/README.md)
+observes uncompensated DVR playback in a disposable page, with automatic rate
+control disabled there. Its default command only prints a plan; live execution
+requires separate approval and does not use an endurance session.
+
 Choose a 15-minute, 1-hour, 2-hour, 3-hour, 6-hour, 12-hour, **1d, 2d, 3d, 5d or 7d** history
 and a **0–3s, 0–6s, 0–9s, 0–12s, 0–24s, 0–36s, 0–48s or Auto** reserve scale (default Auto).
 The **◓ Top half** icon button shows the upper half of the
