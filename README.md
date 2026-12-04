@@ -263,8 +263,12 @@ refuse overlapping ramps. Nudge-size controls, slower/faster, auto/rebuild and
 cancel are removed, including all five-minute rate-control scheduling.
 A reserve-recovery controller
 captures the settled baseline and a healthy startup-minute reserve
-reference. Five minutes below max(S−2s, 0.75S) targets −500ppm total; 30 seconds
-at/above S returns to that baseline. `streamRateControl.recovery()` enables it;
+reference for each measurement. Five minutes below max(5s, S−2s, 0.75S) targets
+−500ppm total; 30 seconds at/above max(10s, S) permits returning to that baseline
+through the hybrid low/fallback rules described below. Measured references are
+not clamped at acquisition. After successful recovery, valid references below
+10s are promoted to 10s, establishing an 8–10s band for later recoveries; original
+measurements remain in diagnostics. `streamRateControl.recovery()` enables it;
 arming/manual correction alone does not. Exact m/p/t hostnames automatically
 enable recovery with refinement on supported healthy playback, initially at 0ppm;
 production and other hosts remain opt-in. Ordinary recovery does not use the slope estimator,
@@ -317,8 +321,12 @@ The information popup gives observation count, age and largest completion-callba
 interval; seeks, waits, source/rate changes and stale completions invalidate pending
 readings. This is a consistently phased observation, not the browser's exact
 internal trough. Current reserve remains an independent numerical readout and
-reserve-recovery input, not a plotted trace or alternative estimate source.
-Neither graph settings nor slope estimates control reserve-level thresholds.
+hybrid recovery entry guard/completion fallback, not a plotted trace or
+alternative estimate source. Routine recovery thresholds use fresh Reserve low,
+with independently acquired references and persistence; current-only completion
+requires thirty continuous seconds while low is unusable. Returning usable low
+cancels fallback credit. Neither graph settings nor slope estimates control
+these reserve-level thresholds.
 Reserve low is the sole estimator and refinement source; missing low observations
 leave gaps. See
 [implementation and validation](docs/STREAM-RECOVERY.md#passive-pre-append-reserve-comparison).

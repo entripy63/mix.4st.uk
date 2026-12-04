@@ -1235,8 +1235,10 @@ test.describe('limited patience app recovery', () => {
       const media = aud.currentTime;
       Object.defineProperty(aud, 'currentTime', { configurable: true, get: () => media + clock.now() / 1000 });
       Object.defineProperty(aud, 'buffered', { configurable: true, get: () => ({ length: 1,
-        start: () => 0, end: () => aud.currentTime + (clock.now() < 70000 || clock.now() >= 4200000 ? 8.25 : 5) }) });
-      let amber = 8;
+        start: () => 0, end: () => aud.currentTime + (clock.now() < 70000 ? 8.25 : clock.now() >= 4200000 ? 12.25 : 5) }) });
+      // Leave enough headroom below 10s for the rising control to remain in
+      // recovery until the explicit replenishment near the end of this replay.
+      let amber = 7.5;
       reserveClock.beforeTick = () => {
         const ms = clock.now(), t = ms / 1000;
         const balance = kind === 'near-balanced' ? 0 : kind === 'rising' ? 50
@@ -1245,6 +1247,9 @@ test.describe('limited patience app recovery', () => {
         // whose independently specified nominal balance is correct at any rate.
         amber += (1 + balance / 1e6) / aud.playbackRate - 1;
         if (kind === 'boundary' && ms === 4100000 || kind === 'supported-step' && ms === 3900000) amber -= 3;
+        // Finish with a real low-reserve crossing too, not only a high current
+        // reading. The 10s completion floor applies even to the 8s startup.
+        if (ms === 4200000) amber += 5;
         if (kind === 'provisional-retry' && ms === 4100000) {
           streamRateControl.interrupt('retry'); amber += 3;
         }

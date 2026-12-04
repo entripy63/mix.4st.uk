@@ -119,8 +119,18 @@ const streamRateControl = (() => {
   let sequence = 0;
   const events = [];
 
+  function entryThreshold(reference) {
+    return reference === null ? null : Math.max(5, reference - 2, .75 * reference);
+  }
+  function completionThreshold(reference) {
+    return reference === null ? null : Math.max(10, reference);
+  }
   function writeRate(rate) {
     if (aud.playbackRate === rate) return;
+    if (recovery) {
+      recovery.appendLow = null; recovery.appendSince = performance.now();
+      recovery.low.reserve = null; recovery.low.sampleMs = null;
+    }
     aud.playbackRate = rate;
     if (typeof reserveView !== 'undefined') reserveView.rateChange?.();
   }
@@ -144,15 +154,74 @@ const streamRateControl = (() => {
         provisionalReason: recovery.provisionalReason ?? null,
         learnedPpm: (recovery.baseline - recovery.initialBaseline) * 1e6,
         reference: recovery.reference,
-        entryThreshold: recovery.reference === null ? null : Math.max(recovery.reference - 2, .75 * recovery.reference),
+        acquiredReference: recovery.acquiredReference ?? null,
+        entryThreshold: entryThreshold(recovery.reference),
+        completionThreshold: completionThreshold(recovery.reference),
         acquiredAt: recovery.acquiredAt, reason: recovery.reason,
-        pendingSeconds: recovery.pending === null ? 0 : (performance.now() - recovery.pending) / 1000 } };
+        pendingSeconds: recovery.pending === null ? 0 : (performance.now() - recovery.pending) / 1000,
+        currentReserve: recovery.reserve ?? null, lastDecisionSource: recovery.lastDecisionSource ?? null,
+        low: { reference: recovery.low.reference,
+          acquiredReference: recovery.low.acquiredReference ?? null,
+          entryThreshold: entryThreshold(recovery.low.reference),
+          completionThreshold: completionThreshold(recovery.low.reference),
+          acquiredAt: recovery.low.acquiredAt, reason: recovery.low.reason,
+          reserve: recovery.low.reserve ?? null,
+          ageSeconds: recovery.low.sampleMs == null ? null : (performance.now() - recovery.low.sampleMs) / 1000,
+          available: recovery.enabled && phase === 'active' && aud.playbackRate === target && recovery.low.referenceSource === source
+            && recovery.low.reserve !== null && performance.now() - recovery.low.sampleMs <= 15000,
+          pendingSeconds: recovery.low.pending === null ? 0 : (performance.now() - recovery.low.pending) / 1000 } } };
+  }
+  function clearRecoverySamples(why) {
+    for (const channel of [recovery, recovery.low]) {
+      channel.candidates = []; channel.pending = null; channel.reason = why;
+    }
+    recovery.appendLow = null; recovery.appendSince = performance.now();
+    recovery.low.reserve = null; recovery.low.sampleMs = null;
   }
   function resetRecoveryObservation(why, retain = false) {
     if (!recovery) return;
-    recovery.candidates = []; recovery.previous = null; recovery.pending = null;
+    clearRecoverySamples(why); recovery.previous = null;
     recovery.lastSample = null; recovery.reason = why;
     if (!retain) { recovery.estimates = []; recovery.estimate = null; clearProvisional(why); }
+  }
+  function observeReserveLow({ detail: observation }) {
+    const now = performance.now();
+    if (!recovery?.enabled || phase !== 'active' || !valid() || !healthy()
+      || aud.playbackRate !== target || observation.source !== source
+      || observation.rate !== aud.playbackRate || !Number.isFinite(observation.reserve) || observation.reserve < 0
+      || !Number.isFinite(observation.ms) || observation.ms < recovery.appendSince || observation.ms > now
+      || now - observation.ms > 15000 || observation.ms <= recovery.lastAppendMs) return;
+    recovery.lastAppendMs = observation.ms;
+    if (!recovery.appendLow || observation.reserve < recovery.appendLow.reserve) {
+      recovery.appendLow = { reserve: observation.reserve, ms: observation.ms };
+    }
+  }
+  function qualifyReserve(channel, reserve, now, previousRate, measurement, allow = true) {
+    if (reserve === null) {
+      channel.candidates = []; channel.pending = null; channel.reason = 'reserve-unavailable'; return false;
+    }
+    if (channel.reference === null || channel.referenceSource !== source) {
+      channel.reason = 'acquiring-reference';
+      if (previousRate !== target) { channel.candidates = []; return false; }
+      channel.candidates.push({ now, reserve });
+      if (now - channel.candidates[0].now < 60000) return false;
+      if (channel.candidates.length < 10) { channel.candidates = []; return false; }
+      const values = channel.candidates.map(sample => sample.reserve).sort((a, b) => a - b);
+      const mid = Math.floor(values.length / 2), previousReference = channel.reference;
+      channel.reference = values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
+      channel.acquiredReference = channel.reference;
+      channel.referenceSource = source;
+      channel.acquiredAt = now; channel.candidates = []; channel.pending = null; channel.reason = null;
+      log(measurement === 'low' ? 'reserve-low-reference' : 'reserve-reference',
+        { reference: channel.reference, previousReference, baseline: recovery.baseline });
+      return false; // Each acquisition earns no retrospective entry or exit credit.
+    }
+    channel.reason = null;
+    const qualifies = allow && (recovery.mode === 'baseline'
+      ? reserve < entryThreshold(channel.reference) : reserve >= completionThreshold(channel.reference));
+    if (!qualifies) { channel.pending = null; return false; }
+    if (channel.pending === null) channel.pending = now;
+    return now - channel.pending >= (recovery.mode === 'baseline' ? 300000 : 30000);
   }
   function observeRefinement(now) {
     if (!recovery.refine) return;
@@ -258,6 +327,8 @@ const streamRateControl = (() => {
     if (!recovery?.enabled) return;
     if (recovery.lastSample !== null && now - recovery.lastSample < 5000) return;
     recovery.lastSample = now;
+    const low = recovery.appendLow;
+    recovery.appendLow = null; recovery.appendSince = now;
     const clock = aud.currentTime;
     let reserve = null;
     for (let i = 0; i < aud.buffered.length; i++) {
@@ -265,46 +336,34 @@ const streamRateControl = (() => {
         reserve = aud.buffered.end(i) - clock; break;
       }
     }
+    recovery.reserve = reserve;
     observeRefinement(now);
     if (!Number.isFinite(reserve) || !Number.isFinite(clock)) { resetRecoveryObservation('reserve-unavailable', true); return; }
     const previous = recovery.previous;
     recovery.previous = { now, clock, rate: aud.playbackRate };
     if (!previous || now - previous.now > 15000 || now <= previous.now || clock <= previous.clock) {
-      recovery.candidates = []; recovery.pending = null;
-      recovery.reason = 'qualifying-playback'; return;
+      clearRecoverySamples('qualifying-playback'); return;
     }
     if (aud.playbackRate !== target) {
-      recovery.candidates = []; recovery.pending = null; recovery.reason = 'rate-ramping'; return;
+      clearRecoverySamples('rate-ramping'); return;
     }
     // Resume the current mode before qualifying a fresh decoder's reserve.
     const desired = recovery.mode === 'recovery' ? 1 - LIMIT : recovery.baseline;
     if (target !== desired) {
-      recovery.pending = null; recovery.reason = 'rate-ramping';
+      clearRecoverySamples('rate-ramping');
       apply({ targetRate: desired, reserveMode: recovery.mode }, true); return;
     }
-    if (recovery.reference === null || recovery.referenceSource !== source) {
-      recovery.reason = 'acquiring-reference';
-      if (previous.rate !== desired) {
-        recovery.candidates = []; return;
-      }
-      recovery.candidates.push({ now, reserve });
-      if (now - recovery.candidates[0].now < 60000) return;
-      if (recovery.candidates.length < 10) { recovery.candidates = []; return; }
-      const values = recovery.candidates.map(sample => sample.reserve).sort((a, b) => a - b);
-      const mid = Math.floor(values.length / 2);
-      const previousReference = recovery.reference;
-      recovery.reference = values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
-      recovery.referenceSource = source;
-      recovery.acquiredAt = now; recovery.candidates = []; recovery.pending = null; recovery.reason = null;
-      log('reserve-reference', { reference: recovery.reference, previousReference, baseline: recovery.baseline });
-      return; // Acquisition earns no retrospective entry or exit credit.
-    }
-    recovery.reason = null;
-    const qualifies = recovery.mode === 'baseline'
-      ? reserve < Math.max(recovery.reference - 2, .75 * recovery.reference) : reserve >= recovery.reference;
-    if (!qualifies) { recovery.pending = null; return; }
-    if (recovery.pending === null) recovery.pending = now;
-    if (now - recovery.pending < (recovery.mode === 'baseline' ? 300000 : 30000)) return;
+    recovery.low.reserve = low && now - low.ms <= 15000 ? low.reserve : null;
+    recovery.low.sampleMs = recovery.low.reserve === null ? null : low.ms;
+    const lowPass = qualifyReserve(recovery.low, recovery.low.reserve, now, previous.rate, 'low');
+    const lowUsable = recovery.low.reserve !== null && recovery.low.referenceSource === source;
+    // Current exit credit exists only throughout a continuous low-unavailable
+    // interval. Returning low cancels it even when low itself is below reference.
+    const currentPass = qualifyReserve(recovery, reserve, now, previous.rate, 'current',
+      recovery.mode === 'baseline' || !lowUsable);
+    if (!lowPass && !currentPass) return;
+    const reserveSource = lowPass ? 'low' : recovery.mode === 'baseline' ? 'current-guard' : 'current-fallback';
+    const qualifiedSeconds = (now - (lowPass ? recovery.low.pending : recovery.pending)) / 1000;
     let refined = false;
     if (recovery.mode === 'baseline') {
       recovery.refinementPending = recovery.refine;
@@ -338,9 +397,22 @@ const streamRateControl = (() => {
       recovery.refinementPending = false; recovery.estimates = []; recovery.estimate = null;
       recovery.provisional = null;
     }
-    recovery.mode = recovery.mode === 'baseline' ? 'recovery' : 'baseline'; recovery.pending = null;
+    if (recovery.mode === 'recovery') {
+      for (const [measurement, channel] of [['current', recovery], ['low', recovery.low]]) {
+        if (channel.reference === null || channel.referenceSource !== source || channel.reference >= 10) continue;
+        const previousReference = channel.reference;
+        channel.reference = 10;
+        log('reserve-reference-promoted', { reserveSource: measurement, previousReference,
+          reference: channel.reference, acquiredReference: channel.acquiredReference, reason: 'recovery-completed' });
+      }
+    }
+    recovery.mode = recovery.mode === 'baseline' ? 'recovery' : 'baseline';
+    recovery.lastDecisionSource = reserveSource;
+    recovery.pending = recovery.low.pending = null;
     apply({ targetRate: recovery.mode === 'recovery' ? 1 - LIMIT : recovery.baseline,
-      reserveMode: recovery.mode, reference: recovery.reference, reserve }, true);
+      reserveMode: recovery.mode, reference: recovery.reference, reserve, reserveSource, qualifiedSeconds,
+      lowReserve: recovery.low.reserve, lowReference: recovery.low.reference,
+      lowAgeSeconds: recovery.low.sampleMs === null ? null : (now - recovery.low.sampleMs) / 1000 }, true);
     if (refined) window.dispatchEvent(new Event('streamratecontrolrefined'));
   }
   function requireActive() {
@@ -460,6 +532,7 @@ const streamRateControl = (() => {
     }
     if (phase !== 'armed' && phase !== 'suspended') return;
     boundaries.forEach(type => aud.addEventListener(type, boundary));
+    aud.addEventListener('reserveappend', observeReserveLow);
     phase = 'starting'; log('prepare');
   }
   function watch(nextPlayer) {
@@ -514,7 +587,8 @@ const streamRateControl = (() => {
       }
       if (aud.playbackRate <= 1 - LIMIT) throw new Error('The baseline leaves no reserve-recovery authority.');
       recovery ||= { initialBaseline: aud.playbackRate, baseline: aud.playbackRate,
-        reference: null, acquiredAt: null, refinementPending: false };
+        reference: null, acquiredAt: null, refinementPending: false,
+        low: { reference: null, acquiredAt: null }, lastAppendMs: -Infinity };
       recovery.refine = refine;
       recovery.enabled = true; recovery.mode = 'baseline'; resetRecoveryObservation('acquiring-reference');
       if (recovery.reference !== null) recovery.reason = 'qualifying-playback';
@@ -572,6 +646,7 @@ const streamRateControl = (() => {
       clearInterval(timer); timer = null; player = null; source = null;
       if (phase !== 'off') { aud.defaultPlaybackRate = 1; writeRate(1); }
       boundaries.forEach(type => aud.removeEventListener(type, boundary));
+      aud.removeEventListener('reserveappend', observeReserveLow);
     }
   };
 })();

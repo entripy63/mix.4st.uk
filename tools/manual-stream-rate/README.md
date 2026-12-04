@@ -48,43 +48,74 @@ output device or start automation merely because manual rate control is armed.
 
 | Condition | Action |
 | --- | --- |
-| First continuous healthy minute after enabling, or after fresh native-MSE buffering, at the settled mode target | Capture median reserve as S; full 60s span, at least ten readings, gaps no larger than 15s and advancing native playhead. No entry/exit credit from this minute. |
-| Reserve below max(S − 2s, 0.75S) continuously for five minutes | Slew to −500ppm total. |
-| Recovery reserve at or above S continuously for 30s | Slew back to the captured baseline. |
+| First continuous healthy minute for each measurement after enabling, or after fresh native-MSE buffering, at the settled mode target | Independently capture current-reserve and Reserve-low medians as their own S; full 60s span, at least ten readings, gaps no larger than 15s and advancing native playhead. Acquisition earns no entry/exit credit. |
+| Either measurement below its own max(5s, S − 2s, 0.75S) continuously for five minutes | Slew to −500ppm total once. Reserve low is the routine input; current reserve retains an independent entry guard. |
+| Usable Reserve low at or above its own max(10s, S) continuously for 30s | Slew back to the captured baseline. High current reserve cannot override a usable low that has not qualified. |
+| Low unavailable or its reference not acquired, with current reserve at or above its own max(10s, S) continuously for 30s throughout that interval | Return to baseline through current-only fallback. A usable low returning cancels fallback credit, even below its completion threshold. |
+
+The 5s entry and 10s completion floors prevent a low startup reference becoming
+the normal recovery destination. After successful completion and its refinement
+check, each acquired current-source reference below 10s is promoted to 10s.
+Later recoveries therefore use the ordinary 8s entry/10s completion band rather
+than returning to 5s entry. Higher references remain unchanged; missing or
+obsolete-source references are not promoted. Current-only fallback completion
+can promote both valid references. The original measured value and acquisition
+time remain available, and neither qualifying timer carries credit forward.
+Acquisition and qualification times remain
+unchanged, with no immediate trigger, forced restart or extra permission to refine.
 
 Sampling is every five seconds on the existing one-second actuator timer. Both
-targets use the existing 4.9ppm/s slew and ±500ppm bound. The estimator, amber
-trace and Remaining correction are not inputs. There is no extra fetch, rebuffer,
+targets use the existing 4.9ppm/s slew and ±500ppm bound. The controller consumes
+its own bounded minimum of fresh verified pre-append observations, independently
+of graph sampling, visibility, history and scale. Missing, stale, reused or
+wrong-source/rate lows cannot earn credit; no held value or fixed offset from
+current reserve is substituted. The slope estimator and Remaining correction
+are not recovery-threshold inputs. There is no extra fetch, rebuffer,
 restart or automatic surplus shedding. Ordinary recovery does not learn a baseline;
 the separate experiment below can opt in. Rate recovery is slow:
 300ppm surplus adds only 1.08 seconds/hour under steady supply.
 
-S belongs to the native MSE buffer source (its
-blob URL), not the whole multi-day station session. A fresh source starts a new
-healthy-minute acquisition and replaces S in either direction. Same-source
-pauses, waits and seamless HTTP retries retain S and never adopt ordinary upward
+Each S belongs to the native MSE buffer source (its
+blob URL), not the whole multi-day station session. A fresh source starts new
+independent healthy-minute acquisitions and replaces each S in either direction. Same-source
+pauses, waits and seamless HTTP retries retain both references and never adopt ordinary upward
 or downward steps. All interruptions still clear observation/persistence credit;
 incomplete acquisition restarts on interruption.
 
 A fresh source during recovery retains the recovery mode and pending refinement.
 The actuator resumes that mode's target (−500ppm during recovery, otherwise the
 accepted baseline) before collecting the new reference. Until acquisition
-finishes, the old S remains visible with reason `acquiring-reference`, but earns
-no entry/exit credit. After replacement, exit needs a fresh 30 seconds at or above
-the new S; a successful exit consumes pending refinement once. A newly supplied
+finishes for a channel, its old S remains visible with reason
+`acquiring-reference`, but earns no entry/exit credit. After replacement, each
+channel needs fresh acquisition and persistence; current-only completion still
+requires low to remain unusable throughout its thirty seconds. A successful exit
+consumes pending refinement once. A newly supplied
 buffer may therefore allow recovery to complete without slowly rebuilding to an
 obsolete reserve. This is still not proof that refinement was justified.
 
 An interrupted ramp is not assumed to have completed. Changing selected station
 clears reference and ownership; reload/new tab starts fresh. Large reserve steps
 alone never rebase S. Each `reserve-reference` report event includes the previous
-reference as well as its replacement. Missing ranges, frozen/backward clocks and sample gaps over 15 seconds earn no persistence or acquisition credit. Hidden playback with timely, advancing observations qualifies normally; hide/show alone does not reset timing or invalidate refinement.
+reference as well as its replacement; `reserve-low-reference` does the same for
+low. Missing ranges, frozen/backward clocks and sample gaps over 15 seconds earn no persistence or acquisition credit. A missing low alone clears only its unfinished acquisition/persistence and does not disable the healthy current-reserve guard. The channels never combine qualifying time. Hidden playback with timely, advancing observations qualifies normally; hide/show alone does not reset timing or invalidate refinement.
 Unsupported playback remains outside control. An unattainable reference stays
 visible; no timeout silently replaces it or increases the rate authority.
 
 `streamRateControl.status().recovery` exposes enabled/mode, baseline ppm, S,
-entry threshold, acquisition time, pending elapsed seconds and suspension reason.
-`report()` includes that status and bounded reference/target-transition events.
+effective `entryThreshold` and `completionThreshold`, acquisition time, pending elapsed seconds and suspension reason
+for current reserve. `currentReserve` supplies its latest observation; `low`
+contains low reference, both effective thresholds, acquisition time, observation, age, availability,
+reason and independent pending seconds. Each channel's `acquiredReference`
+retains its original measured median separately from the potentially promoted
+control `reference`; `acquiredAt` is not renewed by promotion. Low availability requires an acquired
+reference for the current source as well as a fresh observation.
+`lastDecisionSource` names `low`, `current-guard` or `current-fallback`.
+`report()` includes that status and bounded reference/target-transition events;
+transitions record `reserveSource`, `qualifiedSeconds`, both measurements and
+references, and `lowAgeSeconds`. Existing raw-reference fields remain compatible.
+`reserve-reference-promoted` events record `reserveSource` (`current` or `low`),
+old/new control references, the acquired measurement and reason `recovery-completed`.
+They are emitted only when a reference changes, not on every later completion.
 While recovery is enabled and its mode
 is recovery, the **Remaining correction** headline stays visible with its normal
 fresh/previous indication. While automatic recovery is enabled, it now expresses
@@ -506,7 +537,9 @@ are allowed after the ten-minute minimum. Reloads start with no history.
 The amber **Reserve low** trace is the sole source for display, manual estimates
 and refinement. The original purple current-reserve trace and console source
 selector are removed. Current forward reserve remains a numerical readout and
-reserve-recovery input; it is not an alternative slope source.
+the hybrid recovery entry guard/completion fallback; it is not an alternative
+slope source. Reserve low is also the routine reserve-level input, separately
+from its slope-estimation role.
 
 Amber uses each retained low's actual observation timestamp and media clock,
 not the later five-second sample clock. Missing fresh append observations make

@@ -325,9 +325,10 @@ quantisation, missing appends and delivery patterns still matter. The amber
 **Reserve low** trace is the sole estimate/refinement source. Missing low readings
 leave gaps; the original purple trace and its optional estimate source have been
 removed. The independent current-reserve readout and threshold controller remain
-separate from slope-based refinement. Reserve-level control continues using
-current reserve, as described in the
-[rate-control guide](../tools/manual-stream-rate/README.md#reserve-only-recovery).
+separate from slope-based refinement. Reserve-level control now uses its own
+pre-append-low summary for routine recovery decisions, with the independent
+current-reserve entry guard and bounded missing-low completion fallback described
+in the [rate-control guide](../tools/manual-stream-rate/README.md#reserve-only-recovery).
 
 Local tests use the actual shipped vendor bundle, synthetic MP3 and disposable
 loopback Chromium/Firefox sessions with private null-sink audio. They compare the
@@ -461,10 +462,20 @@ it; normal/disable releases it. No cross-station or persistent presets are added
 ## Reserve-only rate recovery
 
 A separately enabled `streamRateControl.recovery()` now captures the user's
-settled manual baseline and the median of the first healthy minute's native
-reserve. It uses no slope estimate: five continuous minutes below
-max(S−2s, 0.75S) requests −500ppm total; 30 continuous seconds at or above S
-requests the captured baseline again. The existing slow slew and authority bound
+settled manual baseline and independent first-healthy-minute medians for current
+reserve and Reserve low. It uses no slope estimate: either measurement below
+its own max(5s, S−2s, 0.75S) for five continuous minutes requests −500ppm total.
+Thirty continuous seconds of usable low at or above its own max(10s, S) requests baseline
+again. Current reserve can finish recovery only while low is unusable throughout
+its own thirty-second qualification at or above max(10s, S); returning usable low cancels fallback.
+Acquisition retains the measured reference. After successful completion and
+refinement evaluation, each acquired current-source reference below 10s is
+promoted to 10s, establishing the ordinary 8–10s band for later recoveries.
+Higher, missing and obsolete-source references are unchanged. Diagnostics retain
+the acquired median and acquisition time separately from the control reference.
+Neither floor nor promotion adds an immediate trigger, forced restart or
+additional refinement permission.
+References and qualifying time are never shared. The existing slow slew and authority bound
 apply. Explicit manual overrides suspend automatic startup for that loaded page.
 See [test-site defaults](../tools/manual-stream-rate/README.md#current-local-test-site-defaults).
 Collector 6 defaults to 12-hour MR reports with arrivals enabled, includes
@@ -545,8 +556,9 @@ retained for the same native MSE buffer source, including seamless retries and
 ordinary reserve steps. A new MSE blob source reacquires S from a fresh healthy
 minute at the settled mode target, replacing it upward or downward. The old S
 remains visible during acquisition but earns no timing credit. During active
-recovery, pending refinement survives and the new S becomes the exit target;
-completion still requires a fresh 30 seconds at/above it and refines at most once.
+recovery, pending refinement survives and max(10s, new S) becomes that channel's
+completion target; completion still requires a fresh 30 seconds at/above it,
+obeys the hybrid fallback rules and refines at most once.
 See the [rate-control reference contract](../tools/manual-stream-rate/README.md#reserve-only-recovery).
 Pending observations and timing credit are cleared. Station changes and reloads clear ownership/reference,
 and manual commands suspend automatic ownership as described above. Any future

@@ -62,14 +62,21 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
   }
   const status = () => JSON.parse(run('JSON.stringify(streamRateControl.status())'));
   async function start() { run('streamRateControl.arm()'); await run('streamPlay("http://localhost/stream", "synthetic")'); advance(1000); }
-  return { run, advance, status, start, aud, writes, document, timers,
-    playFor(ms, reserve) {
+  function append(reserve, overrides = {}) {
+    const event = new Event('reserveappend');
+    event.detail = { source: aud.currentSrc, ms: now, media: aud.currentTime,
+      rate: aud.playbackRate, reserve, completionMs: 1, ...overrides };
+    aud.dispatchEvent(event);
+  }
+  return { run, advance, status, start, aud, writes, document, timers, append,
+    playFor(ms, reserve, low = null) {
       for (let elapsed = 0; elapsed < ms; elapsed += 1000) {
         aud.currentTime += aud.playbackRate;
         const end = aud.currentTime + reserve;
         aud.buffered = reserve === null ? { length: 0 } : {
           length: 2, start: i => i ? end + 100 : 0, end: i => i ? end + 200 : end
         };
+        if (low !== null) append(low);
         advance(1000);
       }
     },
@@ -438,6 +445,115 @@ async function recoveryHarness(baseline = -200, options = {}) {
   h.run(`streamRateControl.correct(${baseline})`); h.advance(100000);
   h.run('streamRateControl.recovery()'); return h;
 }
+
+test('hybrid recovery owns independent references and either channel can earn one entry', async () => {
+  for (const entry of ['low', 'current-guard', 'both']) {
+    const h = await recoveryHarness(0);
+    h.playFor(70000, 12, 10);
+    assert.equal(h.status().recovery.reference, 12);
+    assert.equal(h.status().recovery.low.reference, 10);
+    h.document.hidden = true;
+    h.playFor(310000, 10, 8); // Both exact thresholds are strict.
+    assert.equal(h.status().target, 1);
+    const current = entry === 'low' ? 12 : 9;
+    const low = entry === 'current-guard' ? 10 : 7;
+    h.playFor(300000, current, low);
+    assert.equal(h.status().target, 1);
+    h.playFor(5000, current, low);
+    assert.equal(h.status().target, .9995);
+    const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
+    const entries = report.events.filter(e => e.type === 'correct' && e.reserveMode === 'recovery');
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].reserveSource, entry === 'current-guard' ? entry : 'low');
+    assert.equal(h.status().recovery.lastDecisionSource, entries[0].reserveSource);
+  }
+  const h = await recoveryHarness(0); h.playFor(70000, 12, 10);
+  h.playFor(200000, 12, 7); h.playFor(200000, 9, 10);
+  assert.equal(h.status().recovery.mode, 'baseline', 'Two short intervals on different channels cannot be combined');
+  h.playFor(105000, 9, 10);
+  assert.equal(h.status().recovery.lastDecisionSource, 'current-guard');
+});
+
+test('late low acquisition earns no earlier credit and each burst contributes its minimum, not its last append', async () => {
+  const h = await recoveryHarness(0); h.playFor(70000, 12);
+  assert.equal(h.status().recovery.low.reference, null);
+  h.playFor(60000, 12, 10);
+  assert.equal(h.status().recovery.low.reference, null);
+  h.playFor(10000, 12, 10);
+  assert.equal(h.status().recovery.low.reference, 10);
+  for (let i = 0; i < 62; i++) {
+    h.append(7); h.playFor(1000, 12);
+    h.append(11); h.playFor(4000, 12);
+    if (i === 59) assert.equal(h.status().recovery.mode, 'baseline');
+  }
+  assert.equal(h.status().recovery.mode, 'recovery');
+  assert.equal(h.status().recovery.lastDecisionSource, 'low');
+});
+
+test('hybrid completion cannot borrow current credit through a transient missing low', async () => {
+  const h = await recoveryHarness(0, { balancePpm: -200 });
+  h.run('streamRateControl.recovery(true, { refine: true })');
+  h.playFor(70000, 12, 10);
+  h.playFor(305000, 12.25, 7); h.playFor(2000000, 12.25, 7);
+  assert.equal(h.status().recovery.mode, 'recovery'); // High current cannot override low.
+  h.playFor(30000, 12.25); // First missing sample starts, rather than completes, fallback.
+  assert.equal(h.status().recovery.mode, 'recovery');
+  h.playFor(5000, 12.25, 9); // Returning usable low cancels fallback, even below its reference.
+  h.playFor(30000, 12.25);
+  assert.equal(h.status().recovery.mode, 'recovery');
+  h.playFor(6000, 12.25);
+  assert.equal(h.status().recovery.mode, 'baseline', JSON.stringify(h.status().recovery));
+  assert.equal(h.status().recovery.lastDecisionSource, 'current-fallback');
+  assert.ok(Math.abs(h.status().recovery.baselinePpm + 100) < 1e-6);
+  h.playFor(120000, 12, 10);
+  const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
+  assert.equal(report.events.filter(e => e.type === 'reserve-baseline-refined').length, 1);
+  assert.equal(report.events.filter(e => e.type === 'correct' && e.reserveMode === 'baseline').length, 1);
+});
+
+test('low completion uses its own reference and reacquires full credit after interruption or replacement', async () => {
+  for (const interruption of ['retry', 'replacement']) {
+    const h = await recoveryHarness(0);
+    h.playFor(70000, 12, 10); h.playFor(305000, 12, 7); h.playFor(110000, 12, 7);
+    h.playFor(25000, 11, 10);
+    assert.equal(h.status().recovery.mode, 'recovery');
+    if (interruption === 'retry') h.run('streamRateControl.interrupt("retry")');
+    else { h.aud.src = h.aud.currentSrc = 'blob:hybrid-replacement'; h.event('emptied'); }
+    h.playFor(interruption === 'retry' ? 35000 : 90000, 11, 9);
+    assert.equal(h.status().recovery.mode, 'recovery');
+    assert.equal(h.status().recovery.low.reference, interruption === 'retry' ? 10 : 9);
+    h.playFor(30000, 11, 10);
+    assert.equal(h.status().recovery.mode, 'recovery');
+    // A straddling minimum still contains the preceding 9s observation;
+    // allow a clean sampling interval before the full 30s qualification.
+    h.playFor(11000, 11, 10);
+    assert.equal(h.status().recovery.mode, 'baseline', `${interruption}: ${JSON.stringify(h.status().recovery)}`);
+    assert.equal(h.status().recovery.lastDecisionSource, 'low');
+  }
+});
+
+test('missing, stale, repeated and wrong-source/rate lows cannot preserve entry credit or block the current guard', async () => {
+  for (const invalid of ['missing', 'stale', 'repeated', 'source', 'rate', 'future']) {
+    const h = await recoveryHarness(0); h.playFor(70000, 12, 10);
+    h.playFor(200000, 12, 7);
+    const old = h.run('performance.now()') - 1000;
+    for (let i = 0; i < 65; i++) {
+      const now = h.run('performance.now()');
+      const overrides = invalid === 'stale' ? { ms: now - 20000 }
+        : invalid === 'repeated' ? { ms: old }
+          : invalid === 'source' ? { source: 'blob:obsolete' }
+            : invalid === 'rate' ? { rate: .9998 } : { ms: now + 1000 };
+      if (invalid !== 'missing') h.append(7, overrides);
+      h.playFor(5000, 12);
+    }
+    assert.equal(h.status().recovery.mode, 'baseline', invalid);
+    assert.equal(h.status().recovery.low.reference, 10, invalid);
+    assert.equal(h.status().recovery.low.available, false, invalid);
+    h.playFor(305000, 9);
+    assert.equal(h.status().recovery.mode, 'recovery', invalid);
+    assert.equal(h.status().recovery.lastDecisionSource, 'current-guard', invalid);
+  }
+});
 
 async function provisionalHarness(baseline = 0, balancePpm = baseline - 200) {
   const h = await recoveryHarness(baseline, { balancePpm });
@@ -936,12 +1052,115 @@ for (const deficit of [100, 200]) test(`refinement feedback progressively spaces
   assert(minimum > 15.9, minimum);
 });
 
-test('low reserves use the 75 percent floor and release to the captured nonstandard baseline', async () => {
+test('low reserves use absolute threshold floors and release to the captured nonstandard baseline', async () => {
   const h = await recoveryHarness(-125); h.playFor(66000, 6);
-  assert.equal(h.status().recovery.reference, 6); assert.equal(h.status().recovery.entryThreshold, 4.5);
-  h.playFor(900000, 4.7); assert.equal(h.status().target, .999875);
-  h.playFor(305000, 4.4); h.playFor(80000, 4.4); assert.equal(h.aud.playbackRate, .9995);
-  h.playFor(35000, 6); h.playFor(80000, 6); assert.equal(h.aud.playbackRate, .999875);
+  assert.equal(h.status().recovery.reference, 6); assert.equal(h.status().recovery.entryThreshold, 5);
+  assert.equal(h.status().recovery.completionThreshold, 10);
+  h.playFor(900000, 5.25); assert.equal(h.status().target, .999875);
+  h.playFor(305000, 4.7); h.playFor(80000, 4.7); assert.equal(h.aud.playbackRate, .9995);
+  h.playFor(120000, 6); assert.equal(h.aud.playbackRate, .9995);
+  h.playFor(35000, 10.25); h.playFor(80000, 10.25); assert.equal(h.aud.playbackRate, .999875);
+});
+
+test('tiny references retain measured values while both channels enforce threshold floors and persistence', async () => {
+  for (const channel of ['low', 'current']) {
+    const h = await recoveryHarness(0, { balancePpm: null });
+    h.run('streamRateControl.recovery(true, { refine: true })');
+    h.playFor(70000, .7259, channel === 'low' ? .5 : null);
+    const r = h.status().recovery;
+    assert.ok(Math.abs(r.reference - .7259) < 1e-9);
+    assert.equal(r.entryThreshold, 5); assert.equal(r.completionThreshold, 10);
+    if (channel === 'low') {
+      assert.equal(r.low.reference, .5);
+      assert.equal(r.low.entryThreshold, 5); assert.equal(r.low.completionThreshold, 10);
+    }
+    // Exact entry boundary cancels the credit accumulated after acquisition.
+    h.playFor(310000, 5, channel === 'low' ? 5 : null);
+    assert.equal(h.status().recovery.mode, 'baseline');
+    h.playFor(200000, 4, channel === 'low' ? 4 : null);
+    h.playFor(10000, 5, channel === 'low' ? 5 : null); // Includes a clean minimum interval.
+    h.playFor(300000, 4, channel === 'low' ? 4 : null);
+    assert.equal(h.status().recovery.mode, 'baseline');
+    h.playFor(5000, 4, channel === 'low' ? 4 : null);
+    assert.equal(h.status().recovery.mode, 'recovery');
+    h.playFor(110000, 4, channel === 'low' ? 4 : null);
+    h.playFor(120000, 9.75, channel === 'low' ? 9.75 : null);
+    assert.equal(h.status().recovery.mode, 'recovery', 'Exceeding the tiny reference cannot release recovery');
+    // Low tests the exact completion boundary; current has native floating-point subtraction.
+    const end = channel === 'low' ? 10 : 10.25;
+    h.playFor(25000, 10.25, channel === 'low' ? end : null);
+    h.playFor(5000, 9.75, channel === 'low' ? 9.75 : null);
+    h.playFor(30000, 10.25, channel === 'low' ? end : null);
+    assert.equal(h.status().recovery.mode, 'recovery');
+    h.playFor(10000, 10.25, channel === 'low' ? end : null); // Thirty seconds after the first clean low interval.
+    assert.equal(h.status().recovery.mode, 'baseline');
+    assert.equal(h.status().recovery.lastDecisionSource, channel === 'low' ? 'low' : 'current-fallback');
+    assert.equal(h.status().recovery.baselinePpm, 0, 'Threshold floors do not grant refinement without evidence');
+    assert.equal(h.status().recovery.refinementQualification.applied, false);
+    const promoted = h.status().recovery;
+    assert.equal(promoted.reference, 10);
+    assert.ok(Math.abs(promoted.acquiredReference - .7259) < 1e-9);
+    assert.equal(promoted.acquiredAt, r.acquiredAt);
+    assert.equal(promoted.entryThreshold, 8);
+    assert.equal(promoted.pendingSeconds, 0);
+    if (channel === 'low') {
+      assert.equal(promoted.low.reference, 10); assert.equal(promoted.low.acquiredReference, .5);
+      assert.equal(promoted.low.entryThreshold, 8); assert.equal(promoted.low.pendingSeconds, 0);
+    } else assert.equal(promoted.low.reference, null, 'Completion cannot manufacture an unacquired reference');
+    h.playFor(110000, 10.25, channel === 'low' ? 10 : null);
+    h.run('streamRateControl.interrupt("retry")');
+    h.playFor(20000, 10.25, channel === 'low' ? 10 : null);
+    assert.equal(h.status().recovery.reference, 10, 'Same-source interruption retains the promoted reference');
+    h.playFor(310000, 8, channel === 'low' ? 8 : null);
+    assert.equal(h.status().recovery.mode, 'baseline', 'Exactly 8s cannot start another recovery');
+    h.playFor(300000, 7, channel === 'low' ? 7 : null);
+    assert.equal(h.status().recovery.mode, 'baseline');
+    h.playFor(5000, 7, channel === 'low' ? 7 : null);
+    assert.equal(h.status().recovery.mode, 'recovery', 'The next cycle uses 8s rather than 5s');
+    h.playFor(110000, 7, channel === 'low' ? 7 : null);
+    h.playFor(45000, 10.25, channel === 'low' ? 10 : null);
+    assert.equal(h.status().recovery.mode, 'baseline');
+    const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
+    const promotions = report.events.filter(e => e.type === 'reserve-reference-promoted');
+    assert.equal(promotions.length, channel === 'low' ? 2 : 1, 'Only changed references emit promotions');
+    assert.ok(promotions.every(e => e.reference === 10 && e.reason === 'recovery-completed'));
+  }
+});
+
+test('completion rebases valid references independently and preserves missing or obsolete low references', async () => {
+  for (const [current, low, replace, fallback] of [
+    [6, 4, false], [12, 4, false], [6, 12, false], [6, null, false], [6, 4, true], [6, 4, false, true]
+  ]) {
+    const h = await recoveryHarness(0);
+    h.playFor(70000, current, low);
+    h.playFor(305000, 4, low === null ? null : 3);
+    h.playFor(110000, 4, low === null ? null : 3);
+    assert.equal(h.status().recovery.reference, current);
+    assert.equal(h.status().recovery.low.reference, low);
+    if (replace) {
+      h.aud.src = h.aud.currentSrc = 'blob:rebase-replacement'; h.event('emptied');
+      h.playFor(90000, current);
+      assert.equal(h.status().recovery.low.reference, low);
+    }
+    const r = h.status().recovery;
+    h.playFor(45000, Math.max(10.25, current), replace || fallback || low === null ? null : Math.max(10, low));
+    assert.equal(h.status().recovery.mode, 'baseline');
+    if (fallback) assert.equal(h.status().recovery.lastDecisionSource, 'current-fallback');
+    assert.equal(h.status().recovery.reference, Math.max(10, current));
+    assert.equal(h.status().recovery.acquiredReference, current);
+    assert.equal(h.status().recovery.low.reference, low === null || replace ? low : Math.max(10, low));
+    assert.equal(h.status().recovery.low.acquiredReference, low);
+    assert.equal(h.status().recovery.acquiredAt, r.acquiredAt);
+    const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
+    const promotions = report.events.filter(e => e.type === 'reserve-reference-promoted');
+    assert.equal(promotions.length, Number(current < 10) + Number(low !== null && low < 10 && !replace));
+    if (replace) {
+      h.playFor(110000, 10.25);
+      h.playFor(70000, 10.25, 6);
+      assert.equal(h.status().recovery.low.reference, 6, 'A new source acquires its own low reference afresh');
+      assert.equal(h.status().recovery.low.acquiredReference, 6);
+    }
+  }
 });
 
 test('unknown readings, a frozen clock, late samples and retry cannot earn entry credit even while hidden', async () => {
@@ -998,7 +1217,8 @@ test('fresh decoder startups replace reference in either direction; same-buffer 
       h.playFor(50000, reserve);
     } else h.playFor(20000, reserve);
     assert.equal(h.status().recovery.reference, reserve);
-    assert.equal(h.status().recovery.entryThreshold, Math.max(reserve - 2, .75 * reserve));
+    assert.equal(h.status().recovery.entryThreshold, Math.max(5, reserve - 2, .75 * reserve));
+    assert.equal(h.status().recovery.completionThreshold, Math.max(10, reserve));
     assert.equal(h.status().recovery.mode, 'baseline');
     assert.equal(h.status().recovery.pendingSeconds, 0);
     h.run('streamRateControl.interrupt("retry")'); h.event('waiting');
@@ -1022,10 +1242,15 @@ test('fresh startup during recovery replaces its exit reference, retains refinem
     assert.equal(h.status().recovery.reference, reserve);
     assert.equal(h.status().recovery.mode, 'recovery');
     assert.equal(h.status().recovery.baselinePpm, 0);
-    h.playFor(20000, reserve);
+    const completionReserve = Math.max(10.25, reserve);
+    if (reserve < 10) {
+      h.playFor(40000, reserve);
+      assert.equal(h.status().recovery.mode, 'recovery');
+    }
+    h.playFor(35000, completionReserve);
     assert.equal(h.status().recovery.mode, 'baseline');
     assert.equal(h.status().recovery.baselinePpm, 0); // Fresh source has not settled.
-    h.playFor(150000, reserve);
+    h.playFor(150000, completionReserve);
     assert.equal(h.status().recovery.refinementPending, false);
     const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
     assert.equal(report.events.filter(e => e.type === 'reserve-baseline-refined').length, 0);
@@ -1042,7 +1267,8 @@ test('same-station stops retain recovery ownership but reacquire reference; stat
   h.aud.readyState = 4; h.playFor(80000, 7);
   assert.equal(h.aud.playbackRate, .9995); assert.equal(h.status().recovery.reference, 10);
   h.playFor(55000, 7); assert.equal(h.status().recovery.reference, 7);
-  h.playFor(100000, 7); assert.equal(h.aud.playbackRate, .9998);
+  h.playFor(100000, 7); assert.equal(h.aud.playbackRate, .9995);
+  h.playFor(150000, 10.25); assert.equal(h.aud.playbackRate, .9998);
   h.run('streamRateControl.selectStation("http://localhost/different")');
   assert.equal(h.status().recovery, null); assert.equal(h.status().phase, 'off');
   assert.equal(harness().status().recovery, null);
