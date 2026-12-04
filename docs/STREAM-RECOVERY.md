@@ -474,7 +474,7 @@ The console API is `streamRateControl`, documented in the
 [manual-rate guide](../tools/manual-stream-rate/README.md). Pitch preservation is
 fixed off at startup; MediaSource, pitch capability and healthy native-MSE gates
 remain, without browser-family/version restrictions. `arm()` accepts stopped or
-healthy unit-rate playback and does not itself enable recovery. Exact m/p/t
+healthy unit-rate playback and does not itself enable recovery. Exact m/p/t/f
 hostnames automatically arm and enable reserve recovery with refinement on
 supported healthy playback, initially at 0ppm; other hosts remain opt-in.
 
@@ -525,7 +525,7 @@ sessions. Local preparation is not deployment or live endurance acceptance.
 
 Connection recovery and reserve recovery address different problems on different
 timescales. Baseline refinement is a third, slower path, enabled by automatic
-m/p/t startup and opt-in elsewhere. It uses the shared six-hour amber estimate,
+m/p/t/f startup and opt-in elsewhere. It uses the shared six-hour amber estimate,
 normalized to the normal learned baseline even during recovery, not the
 superseded pre-entry ten-minute amber direction veto.
 

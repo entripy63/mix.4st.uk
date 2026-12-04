@@ -1,7 +1,7 @@
 #!/bin/bash
 # Deployment script for mix.4st.uk
 # Usage: ./tools/deploy.sh [target]
-# Targets: prod, home-test, home-test-t, home-test-p, namecrane, all-prod
+# Targets: prod, home-test, home-test-t, home-test-p, home-test-f, namecrane, all-prod, all-test
 
 set -e
 
@@ -17,7 +17,7 @@ if [ ! -f "$CONFIG" ]; then
 fi
 
 # Valid targets
-VALID_TARGETS=("prod" "home-test" "home-test-t" "home-test-p" "namecrane" "all-prod")
+VALID_TARGETS=("prod" "home-test" "home-test-t" "home-test-p" "home-test-f" "namecrane" "all-prod" "all-test")
 TARGET="${1:-home-test}"
 
 # Safety gates (set SKIP_DEPLOY_CHECKS=1 to bypass in emergencies)
@@ -61,6 +61,8 @@ node "$SCRIPT_DIR/cache-bust.js" --write player.html
 # Determine which targets to deploy to
 if [[ "$TARGET" == "all-prod" ]]; then
   TARGETS=("prod")
+elif [[ "$TARGET" == "all-test" ]]; then
+  TARGETS=("home-test" "home-test-t" "home-test-p" "home-test-f")
 else
   TARGETS=("$TARGET")
 fi

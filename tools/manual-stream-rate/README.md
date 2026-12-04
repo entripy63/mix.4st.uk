@@ -7,7 +7,7 @@ for current sessions.
 
 ## Current local test-site defaults
 
-On exact hostnames **m.4st.uk, p.4st.uk and t.4st.uk**, new supported native-MSE playback automatically arms rate control and enables **reserve recovery with refinement**. It starts at 0ppm; it does not assume −200ppm or restore a learned baseline across reload. Capability, pitch-off, unit-rate, health and observation-continuity guards remain. Visibility is diagnostic context, not a control interlock; healthy background playback can acquire its reference, recover and refine. Production, backup, localhost and other hosts stay opt-in. Already loaded pages retain their own implementation.
+On exact hostnames **m.4st.uk, p.4st.uk, t.4st.uk and f.4st.uk**, new supported native-MSE playback automatically arms rate control and enables **reserve recovery with refinement**. It starts at 0ppm; it does not assume −200ppm or restore a learned baseline across reload. Capability, pitch-off, unit-rate, health and observation-continuity guards remain. Visibility is diagnostic context, not a control interlock; healthy background playback can acquire its reference, recover and refine. Production, backup, localhost and other hosts stay opt-in. Already loaded pages retain their own implementation.
 
 Manual `arm()`, successful `correct()`/`compensate()`, `normal()`, `disable()` or `recovery(false)` disable automatic startup for the loaded page. An explicit override is not silently undone on the next station or restart. See [ROLLOUT.md](../../docs/ROLLOUT.md) for the simplified default handover; the console instructions below describe deliberate manual operation.
 
@@ -159,7 +159,7 @@ behaviour remain separate. The current design and model evidence are in
 
 ## Experimental recovery-baseline refinement
 
-Automatic m/p/t startup enables this experiment by default. For manual operation, enable reserve recovery with
+Automatic m/p/t/f startup enables this experiment by default. For manual operation, enable reserve recovery with
 `streamRateControl.recovery(true, { refine: true })` after the manual baseline
 has settled. Plain `recovery()` starts without refinement on a new session;
 repeated calls preserve the existing refinement choice. This does not update
@@ -295,7 +295,7 @@ occupancy and genuine changes without a detected boundary can bias or delay the
 long-history estimate. The 25ppm deadband deliberately permits slow residual
 depletion. One-way learning and reversal remain unresolved and unchanged.
 A synthetic steady-deficit model tests feedback, not a real station's balance.
-Test-site defaults remain limited to m/p/t; other hosts stay explicitly opt-in.
+Test-site defaults remain limited to m/p/t/f; other hosts stay explicitly opt-in.
 
 `status().recovery` and `report()` expose `initialBaselinePpm`, `baselinePpm`,
 `learnedPpm`, `refinementEnabled`, `refinementPending` and
@@ -644,7 +644,7 @@ when there is no playlist. Labels, proxies and blob/decoder identities do not
 identify stations. Selecting a different station clears correction and disarms
 control, even before playback starts. Only the current station
 is remembered in memory; switching away and back does not recall a preset,
-and reload discards correction. Supported m/p/t playback can then automatically
+and reload discards correction. Supported m/p/t/f playback can then automatically
 enable control anew at 0ppm; other hosts remain opt-in.
 
 Pause, seek, native waiting, ending/error, decoder/source replacement and stop

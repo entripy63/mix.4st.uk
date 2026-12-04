@@ -17,6 +17,7 @@
 - Targets: `prod` (AXC production), `home-test` (m.4st.uk, remote `html/`; default target), `home-test-p` (p.4st.uk, remote `test-p/`), `home-test-t` (isolated t.4st.uk on the same home server, remote `test-t/`), `namecrane` (player.4st.uk backup candidate, SFTP/53667, remote `domains/toot.org.uk/public_html`).
 - `all-prod` is also accepted, but currently deploys only to `prod`; it is not a separate destination.
 - Deployment destinations and paths are defined in `tools/deploy-config.sh`; accepted target names are defined in `tools/deploy.sh`.
+- `home-test-f` (f.4st.uk, remote `test-f/`) is provisioned and app-deployed with LAN HTTPS verified; browser handover remains separate. Its exclusions match p/t. See the README's fourth-test-site section.
 - All targets deploy the canonical `streams/proxy-config.json` (normal v2 → US v2 → home). Temporary site-specific lists are replaced by the next normal deployment.
 - `home-test-t` preserves its ACME directory, media, logs and secrets. It never selects `home-test` implicitly. See README.md for the one-time server setup and initial deployment boundary; do not use a whole dirty-checkout mirror for initial setup.
 - NameCrane uses the existing SSH key and preserves `.well-known/` for ACME alongside the shared media/log/secret exclusions. Preparation is not deployment approval; see README.md and tools/cloudflare-v2/README.md for routing and deployment prerequisites.

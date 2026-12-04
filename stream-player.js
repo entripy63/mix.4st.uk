@@ -112,7 +112,7 @@ const streamRateControl = (() => {
   let player = null, source = null, timer = null;
   let target = 1, lastTick = null;
   let station = null, rememberedRate = 1;
-  let automatic = ['m.4st.uk', 'p.4st.uk', 't.4st.uk'].includes(new URL(location.href).hostname);
+  let automatic = ['m.4st.uk', 'p.4st.uk', 't.4st.uk', 'f.4st.uk'].includes(new URL(location.href).hostname);
   // Recovery thresholds remain reserve-only. Refinement separately qualifies
   // the settled, baseline-relative estimate at successful completion.
   let recovery = null;

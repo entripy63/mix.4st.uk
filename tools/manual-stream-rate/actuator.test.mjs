@@ -102,12 +102,12 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
     event(type) { aud.dispatchEvent(new Event(type)); } };
 }
 
-test('only m/p/t automatically enable recovery and refinement; unsupported playback stays untouched', async () => {
-  for (const host of ['m.4st.uk', 'p.4st.uk', 't.4st.uk', 'mixes.4st.uk', 'player.4st.uk', 'localhost', 'm.4st.uk.invalid']) {
+test('only m/p/t/f automatically enable recovery and refinement; unsupported playback stays untouched', async () => {
+  for (const host of ['m.4st.uk', 'p.4st.uk', 't.4st.uk', 'f.4st.uk', 'mixes.4st.uk', 'player.4st.uk', 'localhost', 'm.4st.uk.invalid', 'f.4st.uk.invalid']) {
     const h = harness({ host });
     h.document.hidden = true; // Timely background playback must qualify too.
     await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.playFor(70000, 10);
-    const automatic = ['m.4st.uk', 'p.4st.uk', 't.4st.uk'].includes(host);
+    const automatic = ['m.4st.uk', 'p.4st.uk', 't.4st.uk', 'f.4st.uk'].includes(host);
     assert.equal(h.status().automatic, automatic, host);
     assert.equal(h.status().phase, automatic ? 'active' : 'off', host);
     assert.equal(h.aud.playbackRate, 1);

@@ -9,6 +9,9 @@ Deploy ordinary app updates from the current working set with `~/git/mix.4st.uk/
 | https://m.4st.uk | `home-test` | `html/` |
 | https://p.4st.uk | `home-test-p` | `test-p/` |
 | https://t.4st.uk | `home-test-t` | `test-t/` |
+| https://f.4st.uk | `home-test-f` | `test-f/` |
+
+The f site is provisioned and app-deployed with LAN DNS/HTTPS verified. Browser handover remains a separate step. See the README's fourth-test-site section.
 
 Review the working set for the requested update, then run the script with the explicit target. It deploys eligible working files, including uncommitted, untracked and ignored runtime/data assets. Ordinary test deployment needs no selective package, per-file upload list, deployed-file backup or checksum/readback manifest. An explicit request to deploy to named test sites is sufficient approval for that scope; this guide itself grants none. Production, NameCrane and infrastructure changes remain separately authorised.
 
@@ -18,7 +21,14 @@ For example, when deployment to p is requested:
 ~/git/mix.4st.uk/tools/deploy.sh home-test-p
 ```
 
-The existing script runs lint for test targets, regenerates `streams/manifest.json` and `streams/search-index.json` (not the mixes index), temporarily cache-busts `player.html`, and mirrors with `--delete`. HTML is restored on exit; generated stream JSON remains updated locally. All targets upload the canonical `streams/proxy-config.json`, replacing temporary site-specific lists. Audio formats, named logs/rate files, `secret-config.php` and development directories are excluded; p/t also exclude `.well-known/`, m does not. Other remote-only files may be deleted. See `tools/deploy-config.sh` for the exact exclusions.
+To deploy to all four home test sites, use `./tools/deploy.sh all-test`.
+It deploys sequentially to **m → t → p → f**, with checks and file preparation
+once for the whole run. Each site gets a success message; a failed transfer
+stops the run before later sites. Earlier successful transfers are not rolled
+back. Production and NameCrane are not included. This target deploys the app to
+f too, including its first deployment; it does not reload any browser sessions.
+
+The existing script runs lint for test targets, regenerates `streams/manifest.json` and `streams/search-index.json` (not the mixes index), temporarily cache-busts `player.html`, and mirrors with `--delete`. HTML is restored on exit; generated stream JSON remains updated locally. All targets upload the canonical `streams/proxy-config.json`, replacing temporary site-specific lists. Audio formats, named logs/rate files, `secret-config.php` and development directories are excluded; p/t/f also exclude `.well-known/`, m does not. Other remote-only files may be deleted. See `tools/deploy-config.sh` for the exact exclusions.
 
 A successful script exit reports transfer success, not application or endurance acceptance. If it fails, report possible partial publication and investigate before retrying. Normal app deployment does not provision sites, upload Node proxy code, restart services or control browser tabs. Use normal repository verification for app changes; real-stream/report-mail checks retain their own scope and approval boundaries.
 
@@ -28,7 +38,7 @@ The recovery/rate behaviour is documented in [STREAM-RECOVERY.md](STREAM-RECOVER
 
 Confirm the intended site/tab/station and agreed collector options and rate before changing the browser. Preserve other listeners, including other p tabs; shared origin storage can restore a different station. Deployment alone is not permission to reload, pause playback, replace collectors or start real streams.
 
-The following short sequence uses collector **6** and the automatic test-site candidate. Deploying does not update an already loaded page or collector. Only exact hostnames m/p/t enable automatic rate control; production and other sites remain opt-in. New test pages start at 0ppm, not a historical −200ppm setting. A different initial correction needs a separately agreed manual setup, not extra commands in the default handover.
+The following short sequence uses collector **6** and the automatic test-site candidate. Deploying does not update an already loaded page or collector. Only exact hostnames m/p/t/f enable automatic rate control; production and other sites remain opt-in. New test pages start at 0ppm, not a historical −200ppm setting. A different initial correction needs a separately agreed manual setup, not extra commands in the default handover.
 
 1. Pause only the agreed listener while its collector is still running, then execute `await diagnosticCollector.stop()`. Version 6 waits for pending writes and saves both MR and the final RS tail before stopping. Confirm `running: false`, successful saves and loss counters; preserve all run parts, reports and console, keeping originals. If a final save fails, collection stays running: resolve the failure before reloading. **One-time upgrade from collector 5 or earlier:** its stop does not save; first await `saveNow()` and `saveStudy()` with no write pending, then stop. If no collector is running, preserve available evidence without claiming a final save.
 2. Reload only that tab. Confirm the newly deployed code and intended station before playback. Preserve other listeners; shared origin storage may restore a different station.
@@ -39,7 +49,7 @@ The following short sequence uses collector **6** and the automatic test-site ca
    ```
 
    Choose the dedicated diagnostics folder on that machine, not all Documents. Defaults are **12-hour reports and arrivals enabled**; the script prints its options and commands. Confirm initial MR/RS files, `running: true`, both arrival producers at 1 and no errors/losses. Reloading discards the collector; Firefox lacks this folder picker.
-4. Play the intended station and check normal audio, advancing programme clock, native MSE and reserve. **No arm, correction, recovery, refinement or report command is needed.** On healthy supported m/p/t playback the app automatically arms and enables reserve recovery with refinement. Pitch preservation must already be off, as set by app startup; do not change it during playback or bypass a failed guard. The reserve reference takes a healthy minute to establish.
+4. Play the intended station and check normal audio, advancing programme clock, native MSE and reserve. **No arm, correction, recovery, refinement or report command is needed.** On healthy supported m/p/t/f playback the app automatically arms and enables reserve recovery with refinement. Pitch preservation must already be off, as set by app startup; do not change it during playback or bypass a failed guard. The reserve reference takes a healthy minute to establish.
 5. After playback is established, save one combined checkpoint:
 
    ```js copy Copy New Run Checkpoint

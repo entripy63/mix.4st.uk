@@ -1,7 +1,7 @@
 # mix.4st.uk
 website
 
-For ordinary current-working-set test deployment to m, p or t, follow the [rollout guide](docs/ROLLOUT.md), which owns the procedure and the separate browser/collector handover.
+For ordinary current-working-set test deployment to m, p, t or f, follow the [rollout guide](docs/ROLLOUT.md), which owns the procedure and the separate browser/collector handover.
 
 ## Stream recovery
 
@@ -269,7 +269,7 @@ through the hybrid low/fallback rules described below. Measured references are
 not clamped at acquisition. After successful recovery, valid references below
 10s are promoted to 10s, establishing an 8–10s band for later recoveries; original
 measurements remain in diagnostics. `streamRateControl.recovery()` enables it;
-arming/manual correction alone does not. Exact m/p/t hostnames automatically
+arming/manual correction alone does not. Exact m/p/t/f hostnames automatically
 enable recovery with refinement on supported healthy playback, initially at 0ppm;
 production and other hosts remain opt-in. Ordinary recovery does not use the slope estimator,
 change connection recovery or persist settings. See the manual-rate guide for
@@ -521,6 +521,7 @@ Notes:
 4. For the full compatibility matrix, open GitHub **Actions → Verify → Run workflow** and select the branch. A manual run executes the full main and sensitivity suites on all four existing browser projects, including desktop WebKit and iPhone-emulated WebKit. All existing tests remain available; comprehensive secondary-browser checks are less frequent, not removed.
 5. Newer runs cancel superseded runs for the same branch or pull request. Manual compatibility runs have a separate concurrency group, so an ordinary push does not cancel one. Let CI finish unattended and use its result rather than repeatedly polling or rerunning it.
 6. `./tools/deploy.sh` now enforces checks before deploy: test targets run quick checks, production runs full checks.
+   Use `./tools/deploy.sh all-test` for m → t → p → f in one run; it stops at the first failed transfer. Production and NameCrane are excluded. See [ROLLOUT.md](docs/ROLLOUT.md).
 7. Emergency bypass for deploy checks is available with `SKIP_DEPLOY_CHECKS=1 ./tools/deploy.sh <target>`.
 
 ## Shared proxy routing
@@ -604,6 +605,40 @@ It checks generated vhost/hook paths, renewal scoping, input and collision
 refusals, failed-configuration handling and PID verification. Ownership changes
 are mocked; real certificate issuance and server integration still require the
 later approved provisioning run.
+
+## Fourth test site: f.4st.uk
+
+`home-test-f` is locally configured for `https://f.4st.uk`, using the existing
+`home-test` connection and remote `test-f/`, with the same media/log/secret and
+ACME exclusions as p/t. Its document root is `/var/www/test-f` on
+player.opt9. The existing default target remains m, and `all-prod` remains prod
+only. Exact f-hostname playback opts into the same automatic rate control,
+reserve recovery and refinement as m/p/t; this does not update loaded pages.
+
+Provisioned on 4 December 2026 with `tools/setup-home-test.sh f`: separate
+Let's Encrypt certificate, vhost and scoped renewal hook, with a graceful Apache
+reload. Apache/stream-proxy main PIDs and all 13 pre-existing enabled/available
+vhost-file checksums remained unchanged. Provisioning initially created only empty beacon
+and report logs; no app, mail secrets or session changes accompanied setup.
+Direct HTTPS to `192.168.9.73` with the f hostname passed certificate validation
+and returned the expected 403 for an empty, non-indexed document root.
+
+Public DNS points to `95.172.226.14`, as confirmed by the supplied zone export.
+Steve added f as an alias of m's Unbound host override to `192.168.9.73`, checked
+in the 4 December 2026 11:55:23 pfSense export. Tantour's normal resolution now
+returns that LAN address. Following the first app deployment, ordinary HTTPS
+validates and serves the app with HTTP 200. No TLS bypass was used. External
+HTTPS access has not been verified.
+
+The first app deployment completed on 4 December 2026 at 12:07 through
+`all-test` (m → t → p → f), with lint passing and HTTPS delivery of app HTML,
+player code and canonical proxy configuration verified on all four sites.
+No playback sessions or collectors were changed. Browser handover remains
+separate and requires approval. Do not copy another site's mail secrets; report-mail
+configuration remains separate. The new HTTPS origin provides independent
+browser-local station/settings/history storage, not an automatic migration from
+existing tabs. Provisioning evidence is under
+`.amp/in/artifacts/f-provision-20261204/`.
 
 ## Breadth-test site: p.4st.uk
 
