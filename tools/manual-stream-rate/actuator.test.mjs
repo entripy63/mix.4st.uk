@@ -43,7 +43,9 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
       milestone(phase, details) { milestones.push({ phase, ...details }); }, problem() {},
       watchStream(url, attempt) { watchedRequests.set(url, attempt); }, watchPlayer() {},
       requestAttempt: input => watchedRequests.get(input instanceof Request ? input.url : input) },
-    unwrapProxiedUrl: url => new URL(url).searchParams.get('url'), updatePlayPauseBtn() {}, updateTimeDisplay() {},
+    unwrapProxiedUrl(url) {
+      try { return new URL(url).searchParams.get('url'); } catch { return null; }
+    }, updatePlayPauseBtn() {}, updateTimeDisplay() {},
     getProxyUrls: upstream => proxies.map(proxy => `${proxy}?url=${encodeURIComponent(upstream)}`),
     storage: { set: (key, value) => stored.set(key, value), remove: key => stored.delete(key) },
     streamStartupFeedback: { show() { return {}; }, clear() {} },
@@ -1423,7 +1425,7 @@ test('startup proxy fallback is cancelled by pause, station selection or page te
 });
 
 test('startup fallback leaves direct streams, unconfigured proxies and non-HTTP failures alone', async () => {
-  for (const url of ['http://station/live', 'http://other/?url=http%3A%2F%2Fstation%2Flive',
+  for (const url of ['/relative-live', 'http://station/live', 'http://other/?url=http%3A%2F%2Fstation%2Flive',
     'http://home/?url=http%3A%2F%2Fstation%2Flive']) {
     const h = harness({ proxies: ['http://c2/', 'http://us/', 'http://home/'] });
     await h.run(`streamPlay(${JSON.stringify(url)}, "Station")`);

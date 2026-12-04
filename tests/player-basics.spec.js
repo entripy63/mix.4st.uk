@@ -454,14 +454,14 @@ test('reserve zoom icon supports keyboard activation without toggling playback',
   await expect(zoom).toHaveAttribute('aria-pressed', 'true');
   await expect(zoom).toHaveClass(/active/);
   await expect(zoom).toHaveAttribute('title', 'Show full reserve scale');
-  await expect(axis).toHaveText(['Reserve (s)', '18', '21', '24', '27', '30', '33', '36']);
+  await expect(axis).toHaveText(['Reserve low (s)', '18', '21', '24', '27', '30', '33', '36']);
   await expect(page.locator('#playPauseBtn')).toHaveClass(/playing/);
   await page.evaluate(() => { setVisualiserMode('waveform'); setVisualiserMode('reserve'); });
   await expect(zoom).toHaveClass(/active/);
   await zoom.press('Enter');
   await expect(zoom).toHaveAttribute('aria-pressed', 'false');
   await expect(zoom).not.toHaveClass(/active/);
-  await expect(axis).toHaveText(['Reserve (s)', '0', '6', '12', '18', '24', '30', '36']);
+  await expect(axis).toHaveText(['Reserve low (s)', '0', '6', '12', '18', '24', '30', '36']);
   await expect(page.locator('#playPauseBtn')).toHaveClass(/playing/);
 });
 

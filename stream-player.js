@@ -871,7 +871,8 @@ async function streamPlay(url, displayText) {
       if (!(httpStatus >= 400 && httpStatus <= 599)) { stopHttpRecovery('not-started', httpStatus); return; }
       if (!startupFallback) {
         const upstream = unwrapProxiedUrl(url);
-        const candidates = upstream ? [...new Set(getProxyUrls(upstream))] : [];
+        if (!upstream) { stopHttpRecovery('not-started', httpStatus); return; }
+        const candidates = [...new Set(getProxyUrls(upstream))];
         const current = new URL(url);
         const index = candidates.findIndex(candidate => {
           const proxy = new URL(candidate);
