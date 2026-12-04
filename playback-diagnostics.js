@@ -3,6 +3,7 @@
 const playbackDiagnostics = (() => {
   const KEY = 'playbackDiagnostic';
   const MAX_BYTES = 131072;
+  const RATE_EVENT_TAIL = 32;
   const MAX_AGE = 24 * 60 * 60 * 1000;
   const events = [];
   const actions = [];
@@ -304,11 +305,25 @@ const playbackDiagnostics = (() => {
         })),
       recent: events.filter(event => Date.now() - Date.parse(event.at) < MAX_AGE)
     };
+    if (result.rateControl) {
+      result.rateControl.controllerDiscardedEvents = result.rateControl.discardedEvents;
+      result.rateControl.exportDiscardedEvents = 0;
+      result.rateControl.protectedTailDiscardedEvents = 0;
+    }
+    function trimRateEvent() {
+      const rate = result.rateControl;
+      if (rate.events.length <= RATE_EVENT_TAIL) rate.protectedTailDiscardedEvents++;
+      // Only routine slew writes are disposable; unknown types remain decisions.
+      const ramp = rate.events.findIndex(event => event.type === 'rate');
+      rate.events.splice(ramp < 0 ? 0 : ramp, 1);
+      rate.discardedEvents++; rate.exportDiscardedEvents++;
+    }
     // Count UTF-8 bytes, not characters. Trim frozen event histories before the
-    // recent timeline so an older fault cannot crowd out recovery evidence.
+    // recent timeline, protecting 32 rate-control events until last resort.
+    // Prefer decisions over ramp writes, and newest events within each category.
     while (new TextEncoder().encode(JSON.stringify(result)).length > MAX_BYTES) {
-      if (result.rateControl?.events.length) {
-        result.rateControl.events.shift(); result.rateControl.discardedEvents++;
+      if (result.rateControl?.events.length > RATE_EVENT_TAIL) {
+        trimRateEvent();
         continue;
       }
       const longest = saved.reduce((a, b) => a.events.length > b.events.length ? a : b, saved[0]);
@@ -322,6 +337,7 @@ const playbackDiagnostics = (() => {
         else if (saved.some((item, index) => index > 0 && item !== result.incident)) {
           saved.splice(saved.findIndex((item, index) => index > 0 && item !== result.incident), 1);
         }
+        else if (result.rateControl?.events.length) trimRateEvent();
         else break;
       }
     }

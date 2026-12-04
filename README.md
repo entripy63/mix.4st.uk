@@ -368,7 +368,16 @@ stream library's looping silent startup clip does not count as playback progress
 Browser-saved evidence expires after 24 hours, or can be removed with **Clear saved
 data**. Storage is optional: if session storage is unavailable, capture still works
 in memory. Exports are capped at 128 KiB and include up to 60 recent events. Under
-size pressure, frozen fault-event histories are trimmed before the recent timeline;
+size pressure, rate-control events older than the newest 32 are trimmed first,
+then frozen fault-event histories before the recent timeline. The protected
+rate-control tail shrinks only as a last resort through the existing size budget.
+Trimming removes routine rate-ramp updates before decision events, retaining
+chronological order among the remaining events.
+Within `rateControl`, `controllerDiscardedEvents` counts prior controller-history
+loss, `exportDiscardedEvents` counts export-only omissions, and
+`protectedTailDiscardedEvents` identifies loss from the protected tail.
+`discardedEvents` remains their controller-plus-export total for compatibility;
+event order, timestamps, current status and `timeOrigin` are retained, and
 the first and primary failure snapshots are preserved. A sustained problem
 takes precedence over routine retry errors within its own playback attempt, not
 over failures on another station. Capturing HTTP status adds no network requests.

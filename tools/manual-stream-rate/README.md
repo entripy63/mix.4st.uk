@@ -674,6 +674,17 @@ numbers, monotonic/media times, command/reset records, targets and actual
 rate changes. `discardedEvents` counts overwritten entries. Save it deliberately
 before closing/reloading or before old entries rotate out. Ordinary diagnostic reports now include it under `rateControl`, subject to their existing size limit; trimmed controller events increase `discardedEvents`. The actuator itself does not upload, write files or persist across reload. Collector 6 handles local automatic refinement exports. No URL, metadata, audio or arbitrary library message is included in controller events.
 
+Within the existing 128 KiB export budget, trimming protects up to 32 controller
+events before exhausting other trimmable detail. Routine `rate` ramp writes are
+removed oldest-first before any decision or unknown event type; decisions are
+then removed oldest-first if necessary. Remaining events retain chronological
+order. Even protected events can be removed as a last resort to fit the budget.
+`controllerDiscardedEvents`, `exportDiscardedEvents` and
+`protectedTailDiscardedEvents` distinguish recorder loss, export loss and the
+last-resort subset; `discardedEvents` remains the recorder-plus-export total.
+This does not change the controller's 512-event history or recover overwritten
+events. Reports already within budget retain every available event unchanged.
+
 Existing RS sampling observes actual rates and native rate-change boundaries,
 but not targets or command intentions. During
 ramps its same-rate segment eligibility deliberately fragments; don't fit a
