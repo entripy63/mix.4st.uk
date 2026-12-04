@@ -312,18 +312,14 @@ html, body {
 .reserve-nav-buttons button { padding: 2px 6px; font: inherit; }
 .reserve-nav-buttons button:disabled { opacity: 0.45; cursor: default; }
 #reserveGraph { width: 100%; height: 184px; display: block; touch-action: pan-y; }
-#reserveGraph .reserve-axis { fill: #aab4f1; }
+#reserveGraph .reserve-axis { fill: #e7bd75; }
 #reserveGraph .reserve-rate-axis { fill: #8acbb8; }
 #reserveGraph text { fill: var(--text-secondary); font: 11px sans-serif; }
 #reserveGraph path { fill: none; }
 .reserve-grid { stroke: var(--border-color); stroke-width: 0.5; }
 .reserve-wait { fill: #e7bd7547; }
 .reserve-reset { stroke: #e7bd75; stroke-width: 1.5; }
-.reserve-trace { stroke: #aab4f1; stroke-width: 1.5; }
 .reserve-append { stroke: #e7bd75; stroke-width: 1; }
-.reserve-filtered { stroke: #f4f1df; stroke-width: 2; }
-.reserve-legend .reserve-filtered-label { color: #f4f1df; }
-.reserve-legend .reserve-current-label { color: #aab4f1; }
 .reserve-legend .reserve-append-label { color: #e7bd75; }
 .reserve-legend .reserve-rate-label { color: #8acbb8; }
 .reserve-legend .reserve-correction-label { color: #ed9eb4; }

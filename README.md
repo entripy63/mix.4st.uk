@@ -98,27 +98,26 @@ correction. For example, −200ppm imbalance with a −100ppm learned baseline
 leaves −100ppm Remaining correction. It remains valid during recovery and
 shares correction history's gaps, provenance and retention; cursor inspection
 shows its value. Neither trace changes analysis or control.
-Six colour-matched checkboxes independently show/hide current reserve,
-pre-append low, white filtered sections, element rate, remaining correction and
+Four colour-matched checkboxes independently show/hide Reserve low,
+element rate, remaining correction and
 rate imbalance.
 All default visible; choices last until reload and change drawing and the ppm
 axis range, not collection, estimation or playback. Waiting/reset markers stay visible.
 
 Displayed/manual estimates fit one normalized slope
-with a separate level for each accepted section, defaulting to amber pre-append
-low (no automatic source switch or missing-amber fallback). Confirmed level-only
+with a separate level for each accepted section, using only amber Reserve low
+(no current-reserve or missing-input fallback). Confirmed level-only
 steps and known controller rate changes preserve mature history rather than
 restarting averaging. Actual rate writes, including ramps, are normalized using
 the media clock; free section levels avoid accumulated step-height error.
 
-The white **Filtered sections** trace still shows section-local one-minute means
-at their mean observation timestamps. A **180-second receipt hold** and dependency
+A **180-second receipt hold** and dependency
 barrier allow bounded returning-dip confirmation before the existing two-sided
 median/MAD detector quarantines ±30s around real/ambiguous edges. Confirmed
 negative excursions returning within thirty seconds, with matching one-minute
-flanks, are omitted without inventing samples. Filters never average across an
-edge or known rate boundary. Supported same-station retries and owned buffer
-resets now retain confirmed history with independent levels and clock origins.
+flanks, are omitted without inventing samples. The estimator fits accepted
+observations directly, without display averaging. Supported same-station retries
+and owned buffer resets now retain confirmed history with independent levels and clock origins.
 Missing-input gaps retain evidence provisionally for at most 120s, without
 renewing that deadline on repeated samples. Validated resumption, a 60s named-event
 quarantine, normal lookahead and one newly confirmed minute are required before
@@ -127,8 +126,8 @@ pause/stop, unowned source changes and unexplained clock/rate faults still clear
 History ages during outages and expires after six real hours. Small/noisy
 discontinuities can be missed; patient averaging can lag a genuine slope change.
 At least ten minutes of within-section support are required from a fresh start.
-The shared estimate caps retained history at six hours. Both sources collect
-while hidden; console source selection switches filtered sections and estimates.
+The shared estimate caps retained history at six hours. Reserve low collection
+continues while hidden; graph controls do not change the estimate.
 
 Refinement decides once at successful recovery
 completion from settled, baseline-normalized Remaining correction. It requests
@@ -308,7 +307,7 @@ range or total end-to-end latency. Missing reserve and non-MSE backends show **�
 not zero. A five-second observation can miss a shorter minimum or audible gap;
 this view supplements rather than replaces the endurance diagnostics.
 
-An amber dashed **Pre-append low** trace records contiguous headroom.
+An amber dashed **Reserve low** trace records contiguous headroom.
 The native-MSE append path records it
 immediately before each actual append, then accepts it only after successful
 completion extends that coverage. Each five-second window shows the minimum
@@ -317,9 +316,11 @@ qualifying append means **—** and a trace gap, never a repeated held value.
 The information popup gives observation count, age and largest completion-callback
 interval; seeks, waits, source/rate changes and stale completions invalidate pending
 readings. This is a consistently phased observation, not the browser's exact
-internal trough. Current reserve remains independent so absent deliveries are
-still visible. Amber is the default estimator source and the fixed refinement
-source; unavailable amber has no silent purple fallback. See
+internal trough. Current reserve remains an independent numerical readout and
+reserve-recovery input, not a plotted trace or alternative estimate source.
+Neither graph settings nor slope estimates control reserve-level thresholds.
+Reserve low is the sole estimator and refinement source; missing low observations
+leave gaps. See
 [implementation and validation](docs/STREAM-RECOVERY.md#passive-pre-append-reserve-comparison).
 
 ## Playback diagnostics

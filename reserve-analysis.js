@@ -6,7 +6,6 @@ class ReserveAnalysis {
   reset(retain = false, reason = 'reset') {
     this.pending = [];
     if (!retain) { this.clean = []; this.invalidation = reason; }
-    this.filtered = [];
     this.rateChanges = [];
     this.last = null;
     if (!retain) this.continuity = (this.continuity ?? 0) + 1;
@@ -147,9 +146,9 @@ class ReserveAnalysis {
     while (this.publishAt < pending.length && pending[this.publishAt].receiptMs + 180000 <= point.receiptMs) {
       if (pending[this.detectAt]?.ms <= pending[this.publishAt].ms + 30000) break;
       const p = pending[this.publishAt++];
-      if (p.omitted) { output.push({ omitted: true, ms: p.ms, row: p.row }); continue; }
+      if (p.omitted) continue;
       if (p.masked || p.ms < this.firstMs + 60000) {
-        if (!this.gap) { this.filtered = []; this.section++; }
+        if (!this.gap) this.section++;
         this.gap = true;
         if (p.unsupported && this.clean.length) { this.clean = []; this.continuity++; }
         continue;
@@ -157,17 +156,7 @@ class ReserveAnalysis {
       this.gap = false;
       p.section = this.section;
       this.clean.push(p);
-      // Keep display averaging section-local, including known rate boundaries.
-      if (this.filtered.at(-1)?.rateSection !== p.rateSection) this.filtered = [];
-      this.filtered.push(p);
-      while (this.filtered[0].ms < p.ms - 60000) this.filtered.shift();
-      // A trailing one-minute box average is placed at its mean observation
-      // time, not 'now': affine slopes retain their gain without EMA warm-up.
-      const block = this.filtered;
-      if (block.length >= 8 && p.ms - block[0].ms >= 45000) {
-        const mean = key => block.reduce((sum, v) => sum + v[key], 0) / block.length;
-        output.push({ ms: mean('ms'), reserve: mean('reserve'), section: this.section, row: p.row });
-      }
+      output.push(p);
     }
     // Keep the detection neighbourhood and unpublished tail, not a second
     // multi-day history. Clean evidence is bounded by the largest trend window.

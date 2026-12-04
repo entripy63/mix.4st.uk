@@ -28,9 +28,8 @@ const reserveView = (() => {
   let station = null, source = null, segment = 0, cursor = null, estimateEpoch = 0;
   let appendLow = null, appendSince = performance.now();
   let lastEstimate = null; // Display only; never supplied to estimate() or rate control.
-  let selectedEstimateSource = 'amber';
-  const analyses = { amber: new ReserveAnalysis(), purple: new ReserveAnalysis() };
-  const gaps = { amber: null, purple: null };
+  const analyses = { amber: new ReserveAnalysis() };
+  const gaps = { amber: null };
   let analysisPlayer = null, recordedRate = aud.playbackRate;
   function beginGap(name, reason, named = false, replacement = false) {
     const now = performance.now(), analysis = analyses[name];
@@ -175,8 +174,7 @@ const reserveView = (() => {
         eligible: running && !interrupted && aud.readyState >= 3 && streamPlayer.state === 'playing' });
       const row = rows.at(-1);
       for (const [name, analysis] of Object.entries(analyses)) {
-        const amber = name === 'amber';
-        const valid = row.eligible && row.reserve > 0 && media > 0 && (!amber || appended);
+        const valid = row.eligible && row.reserve > 0 && media > 0 && appended;
         if (gaps[name] && !gaps[name].named && now - gaps[name].since > 120000) {
           analysis.reset(false, 'unclassified-gap-expired'); gaps[name] = null;
         }
@@ -189,9 +187,9 @@ const reserveView = (() => {
           continue;
         }
         const point = {
-          ms: amber ? appended.ms : now, receiptMs: now,
-          reserve: amber ? appended.reserve : reserve, media: amber ? appended.media : media,
-          rate: amber ? ppm(appended.rate) : row.rate, context: estimateEpoch, row
+          ms: appended.ms, receiptMs: now,
+          reserve: appended.reserve, media: appended.media,
+          rate: ppm(appended.rate), context: estimateEpoch
         };
         const gap = gaps[name];
         if (gap) {
@@ -210,17 +208,13 @@ const reserveView = (() => {
           }
           gaps[name] = null;
         }
-        const committed = analysis.push(point);
-        for (const point of committed) point.row[name + 'Filtered'] = {
-          ms: point.ms, reserve: point.reserve, section: point.section, omitted: point.omitted
-        };
+        analysis.push(point);
       }
       // Fresh estimates remain baseline-relative during recovery. Unavailable
       // evidence still leaves a gap; remembered readouts never fill history.
       const trend = estimate();
       rows.at(-1).correction = trend.available ? trend.remainingCorrectionPpm : null;
       rows.at(-1).imbalance = trend.available ? ppm(trend.nominalRate) : null;
-      rows.at(-1).correctionSource = selectedEstimateSource;
       // Explicit memory and age bounds, even under repeated media events.
       while (rows.length && (rows[0].ms < now - 7 * DAY || rows.length > 126000)) rows.shift();
       if (rows.at(-1).eligible && reserve !== null) hasPlayed = true;
@@ -245,17 +239,7 @@ const reserveView = (() => {
     render();
   }
 
-  function estimateSource(value = selectedEstimateSource) {
-    if (!['purple', 'amber'].includes(value)) throw new Error('Choose purple or amber.');
-    if (value !== selectedEstimateSource) {
-      selectedEstimateSource = value;
-      lastEstimate = null;
-      render();
-    }
-    return selectedEstimateSource;
-  }
-
-  function observationReason(amber) {
+  function observationReason() {
     const last = rows.at(-1), now = performance.now();
     if (!last || !last.eligible || last.reserve === null || last.rate === null
       || now - last.ms > 15000 || last.estimateEpoch !== estimateEpoch
@@ -265,17 +249,17 @@ const reserveView = (() => {
       || streamPlayer !== analysisPlayer || aud.playbackRate !== recordedRate) {
       return 'Waiting for fresh, uninterrupted MSE playback at a steady rate.';
     }
-    if (amber && (last.appendReserve === null || last.appendAgeMs === null
-      || now - last.ms + last.appendAgeMs > 15000 || !Number.isFinite(last.appendMedia))) {
+    if (last.appendReserve === null || last.appendAgeMs === null
+      || now - last.ms + last.appendAgeMs > 15000 || !Number.isFinite(last.appendMedia)) {
       return 'Waiting for fresh pre-append observations.';
     }
     return null;
   }
 
-  function estimate(estimateSource = selectedEstimateSource) {
+  function estimate(estimateSource = 'amber') {
     const minutes = 360;
-    if (!['purple', 'amber'].includes(estimateSource)) throw new Error('Choose purple or amber.');
-    const reason = observationReason(estimateSource === 'amber');
+    if (estimateSource !== 'amber') throw new Error('Reserve low is the only estimate source.');
+    const reason = observationReason();
     if (reason && !gaps[estimateSource] && currentStation() === station && hasPlayed
       && streamPlayer === analysisPlayer && aud.playbackRate === recordedRate && !aud.paused
       && !aud.ended && !aud.seeking && !state.userPausedStream && !aud.srcObject
@@ -315,11 +299,11 @@ const reserveView = (() => {
     backButton.disabled = to <= earliestEnd;
     forwardButton.disabled = latestButton.disabled = viewEnd === null;
     const last = rows.at(-1);
-    const maxReserve = data.reduce((max, row) => Math.max(max, row.reserve ?? 0, row.appendReserve ?? 0), 0);
+    const maxReserve = data.reduce((max, row) => Math.max(max, row.appendReserve ?? 0), 0);
     const scale = scaleSelect.value === 'auto' ? Math.max(6, Math.ceil(maxReserve / 6) * 6) : Number(scaleSelect.value);
     const minimum = topHalf.getAttribute('aria-pressed') === 'true' ? scale / 2 : 0;
     const minReserve = data.reduce((min, row) => row.running
-      ? Math.min(min, row.reserve ?? Infinity, row.appendReserve ?? Infinity) : min, Infinity);
+      ? Math.min(min, row.appendReserve ?? Infinity) : min, Infinity);
     const recovery = typeof streamRateControl === 'undefined' ? null : streamRateControl.status().recovery;
     document.getElementById('reserveRecoveryStatus').textContent =
       `Recovery (${recovery?.enabled ? 'enabled' : 'disabled'}) · reference: `
@@ -343,7 +327,7 @@ const reserveView = (() => {
       && now - last.ms + last.appendAgeMs <= 15000;
     document.getElementById('reserveAppendNow').textContent = appendFresh ? last.appendReserve.toFixed(3) + ' s' : '—';
     document.getElementById('reserveAppendStatus').textContent = appendFresh
-      ? `Pre-append low: minimum of ${last.appendCount} verified append observations since the preceding sample; `
+      ? `Reserve low: minimum of ${last.appendCount} verified append observations since the preceding sample; `
         + `low observed ${((now - last.ms + last.appendAgeMs) / 1000).toFixed(1)}s ago. `
         + `Largest completion-callback interval ${(last.appendCompletionMs).toFixed(1)}ms.`
       : 'No fresh verified pre-append observation in the latest sampling window. Current reserve remains independent.';
@@ -381,7 +365,7 @@ const reserveView = (() => {
         + (Math.abs(ppm(trend.nominalRate)) > 500 ? ' Outside trial limits; applying will clamp.' : '')
       : trend.reason + (stale ? ' ' + staleDetail : '');
     document.getElementById('reserveEstimateStatus').textContent =
-      `Estimate source: ${selectedEstimateSource === 'amber' ? 'Amber pre-append low' : 'Purple current reserve'}. `
+      'Estimate source: Reserve low. '
       + document.getElementById('reserveEstimateStatus').textContent;
     if (recovering && displayed) {
       document.getElementById('reserveEstimateStatus').textContent +=
@@ -396,7 +380,7 @@ const reserveView = (() => {
     const yp = value => 89 - value / rateScale * 65;
     const text = (xx, yy, label, anchor = 'start', className = '') =>
       `<text class="${className}" x="${xx}" y="${yy}" text-anchor="${anchor}">${label}</text>`;
-    let svg = text(plotLeft, 14, 'Reserve (s)', 'start', 'reserve-axis')
+    let svg = text(plotLeft, 14, 'Reserve low (s)', 'start', 'reserve-axis')
       + text(right, 14, 'Rate (ppm)', 'end', 'reserve-rate-axis');
     const visibleEvents = events.filter(event => event.ms <= to && (event.endMs ?? (event.type === 'waiting' ? now : event.ms)) >= from);
     const describeEvent = event => {
@@ -455,20 +439,12 @@ const reserveView = (() => {
         bucket = [];
       };
       let previous = null;
-      for (const original of data) {
-        const filtered = original[selectedEstimateSource + 'Filtered'];
-        // A confirmed omission is not missing input or a new filter section.
-        // Other absent/unsupported filtered points still leave a display gap.
-        if (key === 'filteredReserve' && filtered?.omitted) continue;
-        const row = key === 'filteredReserve' ? { ...original,
-          ms: filtered?.ms ?? original.ms, filteredReserve: filtered?.reserve ?? null,
-          segment: filtered?.section } : original;
+      for (const row of data) {
         // Keep out-of-scale points so clipping retains boundary crossings.
         if (row[key] == null || !row.running) { flush(); points.push(null); previous = null; continue; }
         if (previous && (row.segment !== previous.segment
-          || key !== 'filteredReserve' && row.ms - previous.ms > 15000
-          || ['correction', 'imbalance'].includes(key) && (row.estimateEpoch !== previous.estimateEpoch
-            || row.correctionSource !== previous.correctionSource))) {
+          || row.ms - previous.ms > 15000
+          || ['correction', 'imbalance'].includes(key) && row.estimateEpoch !== previous.estimateEpoch)) {
           flush(); points.push(null);
         }
         if (bucket.length && Math.floor(x(row.ms)) !== Math.floor(x(bucket[0].ms))) flush();
@@ -485,8 +461,7 @@ const reserveView = (() => {
     svg += `<defs><clipPath id="reserveTraceClip"><rect x="${plotLeft}" y="24" width="${plotWidth}" height="130"/></clipPath></defs>`
       + `<g clip-path="url(#reserveTraceClip)">`;
     for (const [key, className, y] of [
-      ['reserve', 'reserve-trace', yr], ['appendReserve', 'reserve-append', yr],
-      ['filteredReserve', 'reserve-filtered', yr],
+      ['appendReserve', 'reserve-append', yr],
       ['rate', 'reserve-rate', yp],
       ['correction', 'reserve-correction', yp], ['imbalance', 'reserve-imbalance', yp]
     ]) {
@@ -510,7 +485,7 @@ const reserveView = (() => {
         + (row.appendReserve == null ? '' : ` · low ${row.appendReserve.toFixed(3)}s`)
         + (row.rate == null ? '' : ` · rate ${signed(row.rate)}ppm`)
         + (row.correction == null ? ' · correction unavailable'
-          : ` · remaining ${signed(row.correction)}ppm (6h trend) · ${row.correctionSource}`)
+          : ` · remaining ${signed(row.correction)}ppm (6h trend)`)
         + (row.imbalance == null ? ' · imbalance unavailable' : ` · imbalance ${signed(row.imbalance)}ppm`)
         + (!row.running ? ' · interrupted' : '');
       const nearby = visibleEvents.filter(event => {
@@ -644,5 +619,5 @@ const reserveView = (() => {
       if (type === 'ratechange' || wasWaiting && !waiting) render();
     }));
   setInterval(sample, 5000);
-  return { show, estimate, estimateSource, rateChange, interrupt: interruptAnalysis };
+  return { show, estimate, rateChange, interrupt: interruptAnalysis };
 })();

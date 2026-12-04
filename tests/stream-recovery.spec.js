@@ -412,8 +412,8 @@ test('station compensation survives native starvation and a forced MSE restart, 
     aud.addEventListener('waiting', () => waitRates.push(aud.playbackRate));
   });
   expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(.9998, 9);
-  await expect.poll(() => page.evaluate(() => reserveView.estimate('purple').segment)).not.toBeUndefined();
-  const analysisContinuity = await page.evaluate(() => reserveView.estimate('purple').continuity);
+  await expect.poll(() => page.evaluate(() => reserveView.estimate().segment)).not.toBeUndefined();
+  const analysisContinuity = await page.evaluate(() => reserveView.estimate().continuity);
   await expect.poll(() => page.evaluate(() => waitRates.length), { timeout: 15000 }).toBeGreaterThan(0);
   expect(await page.evaluate(() => waitRates[0])).toBeCloseTo(.9998, 9);
   await page.evaluate(() => rateClock.advance(600000));
@@ -429,7 +429,7 @@ test('station compensation survives native starvation and a forced MSE restart, 
   await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.2);
   await page.evaluate(() => rateClock.advance(1000));
   expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(.9998, 9);
-  const resumedAnalysis = await page.evaluate(() => reserveView.estimate('purple'));
+  const resumedAnalysis = await page.evaluate(() => reserveView.estimate());
   expect(resumedAnalysis.continuity, JSON.stringify(resumedAnalysis)).toBe(analysisContinuity);
   await page.evaluate(url => setCurrentStream(url, 'Other station', 'https://station.invalid/other.pls'), url);
   expect(await page.evaluate(() => aud.playbackRate)).toBe(1);
@@ -456,13 +456,13 @@ test('buffered frame-matched reconnect preserves sampler continuity through actu
   }, `${origin}/stream?id=${id}&kind=crc`);
   await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 10000 }).toBeGreaterThan(5.1);
   const before = await page.evaluate(() => ({ source: aud.currentSrc,
-    continuity: reserveView.estimate('purple').continuity, media: aud.currentTime }));
+    continuity: reserveView.estimate().continuity, media: aud.currentTime }));
   await page.request.get(`${origin}/break?id=${id}`);
   await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions.some(e => e.sync === 'frames')),
     { timeout: 10000 }).toBe(true);
   await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(before.media + 1);
   expect(await page.evaluate(() => aud.currentSrc)).toBe(before.source);
-  expect(await page.evaluate(() => reserveView.estimate('purple').continuity)).toBe(before.continuity);
+  expect(await page.evaluate(() => reserveView.estimate().continuity)).toBe(before.continuity);
   expect(await page.evaluate(() => streamRateControl.status().phase)).toBe('off');
   await page.evaluate(() => streamStop());
 });
@@ -1255,8 +1255,6 @@ test.describe('limited patience app recovery', () => {
           reserve: amber - (kind === 'returning-dip' && t >= 3900 && t < 3925 ? 2 : 0) } }));
       };
       // History and visibility cannot alter the shared six-hour estimate.
-      // A diagnostic source override must still leave learning on amber.
-      if (kind === 'near-balanced') reserveView.estimateSource('purple');
       reserveView.show(false);
       document.getElementById('reserveHistory').value = '0.25';
       document.querySelector('[data-reserve-trace="correction"]').checked = false;

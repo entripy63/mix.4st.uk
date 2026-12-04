@@ -100,14 +100,14 @@ test('rate integration respects several writes between samples and older pre-app
   assert.ok(available > 300, 'Ramps must not restart mature history');
 });
 
-test('uneven observations preserve affine gain, mean-time filtering and signed correction at a non-unit rate', () => {
+test('uneven observations preserve affine gain, confirmation delay and signed correction at a non-unit rate', () => {
   for (const ppm of [-180, -25, 0, 75, 1200]) {
     const a = new Analysis(); let last;
     for (let t = 0, i = 0; t <= 2400; t += [4, 7, 5][i++ % 3]) {
       const outputs = a.push(point(t, 31.7 + t * ppm / 1e6));
       for (const out of outputs) {
         close(out.reserve, 31.7 + out.ms / 1000 * ppm / 1e6);
-        assert.ok(out.ms < (t - 180) * 1000); last = out;
+        assert.ok((t + 4) * 1000 - out.receiptMs >= 180000); last = out;
       }
     }
     const fit = a.estimate(15);
@@ -137,8 +137,8 @@ test('lasting steps in either direction still split sections, never a step-deriv
     assert.equal(fit.available, true);
     assert.notEqual(fit.section, beforeSection);
     close(fit.secondsPerHour, -.36);
-    // No filtered point around the edge and no fractional level averaged across it.
-    assert.ok(outputs.every(p => p.ms < 1140000 || p.ms > 1230000));
+    // No accepted point around the edge and no fractional level invented across it.
+    assert.ok(outputs.every(p => p.ms < 1170000 || p.ms > 1230000));
     for (const p of outputs) {
       const level = p.ms < 1200000 ? 0 : change(2400);
       close(p.reserve, 30 - p.ms / 1000 * .0001 + level);
@@ -174,13 +174,13 @@ test('sparse legal-cadence observations cannot bypass an unsupported discontinui
   close(a.estimate().secondsPerHour, -.36);
 });
 
-test('confirmed returning dips preserve a growing section and affine means without inventing samples', () => {
+test('confirmed returning dips preserve a growing section and affine observations without inventing samples', () => {
   for (const duration of [5, 15, 30]) for (const ppm of [-180, 0, 60]) {
     const a = new Analysis(), out = [];
     let section, supportedGap = false;
     for (let t = 0; t <= 3000; t += 5) {
       const dip = [1000, 1260, 1940].some(start => t >= start && t < start + duration);
-      const points = a.push(point(t, 32 + t * ppm / 1e6 - (dip ? 2.1 : 0))).filter(p => !p.omitted);
+      const points = a.push(point(t, 32 + t * ppm / 1e6 - (dip ? 2.1 : 0)));
       out.push(...points);
       if (t === 900) section = a.estimate().section;
       if (t > 900 && !a.estimate().available) {
@@ -201,8 +201,8 @@ test('confirmed returning dips preserve a growing section and affine means witho
   // impulse. It may survive as noisy data if flank medians establish no step.
   const a = new Analysis(), out = [];
   for (let t = 0; t <= 1600; t += 5) out.push(...a.push(point(t, 32 - t * .00018 - (t >= 1000 && t < 1035 ? 2 : 0))));
-  assert.ok(!out.some(p => p.omitted && p.ms === 1000000));
-  assert.ok(out.some(p => !p.omitted && p.reserve < 32 - p.ms / 1000 * .00018 - .1));
+  assert.ok(out.some(p => p.ms === 1000000), 'A longer dip must retain its initial observation');
+  assert.ok(out.some(p => p.reserve < 32 - p.ms / 1000 * .00018 - .1));
 });
 
 test('unequal flank noise does not restart an established estimate for a small excursion in either direction', () => {
@@ -216,7 +216,7 @@ test('unequal flank noise does not restart an established estimate for a small e
       const noise = t >= noiseStart && t < noiseStart + 60
         ? [0, .1, -.1, 0, .1, -.1][(t - noiseStart) / 5 % 6] : 0;
       const out = a.push(point(t, 32 + t * ppm / 1e6 + noise + (t === 1200 ? sign * .4 : 0)));
-      for (const p of out) if (!p.omitted) sections.add(p.section);
+      for (const p of out) sections.add(p.section);
       if (t === 900) originalSection = a.estimate().section;
       if (t === 1500) {
         assert.equal(a.estimate(360).available, true, 'An established estimate must not restart');
@@ -261,7 +261,7 @@ test('bounded phase noise preserves a patient estimate, which can lag a recent d
       const amplitude = .2 + .3 * Math.min(t / 3600, 1);
       const noise = [0, 0, 1, 0, 0, -1, -1, 0, 0, 0, 0, 0][t / 5 % 12] * amplitude;
       const reserve = 32 - Math.min(t, 7200) * .00018 + Math.max(0, t - 7200) * recentPpm / 1e6;
-      for (const p of a.push(point(t, reserve + noise))) if (!p.omitted) sections.add(p.section);
+      for (const p of a.push(point(t, reserve + noise))) sections.add(p.section);
       if (t === 900) established = a.estimate(360).section;
       if (t >= 3600 && t <= 7200 && t % 60 === 0) {
         const fit = a.estimate(360);
@@ -285,7 +285,7 @@ test('publication is causal under changing append ages and cannot be rewritten b
     const base = point(t, 31 - t * .0002, { receiptMs: receipt * 1000 });
     for (const [a, ends] of [[short, true], [lasting, false]]) {
       const dip = t >= 1000 && (!ends || t < 1025);
-      const out = a.push({ ...base, reserve: base.reserve - (dip ? 3 : 0) }).filter(p => !p.omitted);
+      const out = a.push({ ...base, reserve: base.reserve - (dip ? 3 : 0) });
       for (const p of out) {
         assert.ok(p.ms < (receipt - 180) * 1000);
         if (ends) { close(p.reserve, 31 - p.ms / 1000 * .0002); allShort.push(p); }

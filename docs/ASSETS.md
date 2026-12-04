@@ -59,7 +59,7 @@
 - **Features**: Stream play/stop, ICY metadata events, bounded connection recovery, station-scoped rate actuation and reserve-recovery/refinement ownership
 
 #### reserve-analysis.js
-- **Purpose**: Confirm section-local filtered observations and fit one normalized slope with independent section levels
+- **Purpose**: Confirm accepted observations and fit one normalized slope with independent section levels
 - **Dependencies**: None (also exercised directly in offline Node tests)
 - **Used by**: stream-reserve.js
 - **Contract**: Growing history capped at six hours; supported level/rate boundaries retain history, while unsupported continuity faults invalidate it
@@ -68,7 +68,7 @@
 - **Purpose**: Passive reserve/append sampling, retained-history validation, graph controls and read-only `reserveView.estimate(source)`
 - **Dependencies**: core.js, stream-player.js, reserve-analysis.js
 - **Used by**: visualiser.js, manual compensation and automatic refinement
-- **Contract**: Display and refinement share the six-hour estimator; History, scales and trace visibility affect drawing only. See [the rate-control guide](../tools/manual-stream-rate/README.md).
+- **Contract**: Display and refinement share the six-hour Reserve low estimator; current reserve remains a numerical readout/recovery input, not an alternative trace or estimate source. History, scales and trace visibility affect drawing only. See [the rate-control guide](../tools/manual-stream-rate/README.md).
 
 #### visualiser.js
 - **Purpose**: Audio visualisation overlay (spectrum, waveform, spectral flux, autocorrelation)

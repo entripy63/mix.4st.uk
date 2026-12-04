@@ -25,15 +25,21 @@ test.beforeEach(async ({ page }) => {
       start: i => fixture.ranges[i][0], end: i => fixture.ranges[i][1] }) });
     window.streamPlayer = { state: 'playing', get playbackMethod() { return fixture.backend; } };
     window.streamRateControl = { status: () => ({ phase: fixture.phase, target: fixture.target, recovery: fixture.recovery }) };
+    // Legacy geometry/clock models supply the same value at a verified append.
+    // Tests with independent append measurements disable this producer.
+    fixture.autoAppends = true;
+    setInterval(() => {
+      if (!fixture.autoAppends) return;
+      const range = fixture.ranges.find(([start, end]) => start <= fixture.time && fixture.time <= end);
+      if (range) aud.dispatchEvent(new CustomEvent('reserveappend', { detail: {
+        source: fixture.source, ms: performance.now(), media: fixture.time,
+        rate: fixture.rate, reserve: range[1] - fixture.time, completionMs: 1
+      } }));
+    }, 5000);
   });
   await page.addScriptTag({ path: 'reserve-analysis.js' });
   await page.addScriptTag({ path: 'stream-reserve.js' });
-  // Most fixtures model only the periodic/native reserve. Exercise its explicit
-  // source selection; the amber-default diagnostic cases below supply appends.
-  await page.evaluate(() => {
-    window.defaultEstimateSource = reserveView.estimateSource();
-    reserveView.estimateSource('purple'); reserveView.show(true);
-  });
+  await page.evaluate(() => reserveView.show(true));
   // Geometry fixtures use a fixed 12s range; the app itself now defaults to Auto.
   await page.selectOption('#reserveScale', '12');
 });
@@ -190,6 +196,7 @@ test('event history clips, navigates, groups crowded resets and bounds retention
 });
 
 test('pre-append window lows remain passive, fresh and separate from current reserve', async ({ page }) => {
+  await page.evaluate(() => { fixture.autoAppends = false; });
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.clock.runFor(5000);
   await expect(page.locator('#reserveAppendNow')).toHaveText('—');
@@ -249,6 +256,7 @@ test('reserve traces retain crossings when fixed scales clip excursions', async 
   await page.evaluate(() => { fixture.ranges = [[90, 131]]; });
   await page.clock.runFor(5000); // Establish this station/source before observing an append.
   await page.evaluate(() => {
+    fixture.autoAppends = false;
     aud.dispatchEvent(new CustomEvent('reserveappend', { detail: {
       reserve: 30.2, ms: performance.now(), source: fixture.source,
       rate: fixture.rate, completionMs: 1
@@ -258,33 +266,32 @@ test('reserve traces retain crossings when fixed scales clip excursions', async 
   await expect(page.locator('#reserveNow')).toHaveText('31.000 s');
   await expect(page.locator('#reserveAppendNow')).toHaveText('30.200 s');
   // Off-screen vertices remain available for clipping, never flattened to the edge.
-  await expect(page.locator('.reserve-trace')).toHaveAttribute('d', / -[\d.]+/);
   await expect(page.locator('.reserve-append')).toHaveAttribute('d', / -[\d.]+/);
   await expect(page.locator('.reserve-rate')).not.toHaveAttribute('d', /^\s*$/);
-  await expect(page.locator('#reserveStatus')).toContainText('window maximum 31.000 s');
+  await expect(page.locator('#reserveStatus')).toContainText('window maximum 30.200 s');
   await page.selectOption('#reserveScale', '36');
-  await expect(page.locator('.reserve-trace')).not.toHaveAttribute('d', /^\s*$/);
   await expect(page.locator('.reserve-append')).not.toHaveAttribute('d', /^\s*$/);
   await page.selectOption('#reserveScale', '12');
+  await page.evaluate(() => { fixture.autoAppends = true; });
   for (const reserve of [11, 12, 31, 11, 10]) {
     await page.evaluate(value => { fixture.ranges = [[90, 100 + value]]; }, reserve);
     await page.clock.runFor(5000);
   }
-  const trace = await page.locator('.reserve-trace').getAttribute('d');
+  const trace = await page.locator('.reserve-append').getAttribute('d');
   expect(trace.match(/M/g)).toHaveLength(1);
-  expect(trace.match(/L/g)).toHaveLength(6); // Includes 12s and retains both crossings of the upper edge.
+  expect(trace.match(/L/g)).toHaveLength(5); // Includes 12s and retains both crossings of the upper edge.
   await page.selectOption('#reserveScale', '36');
-  expect((await page.locator('.reserve-trace').getAttribute('d')).match(/M/g)).toHaveLength(1);
+  expect((await page.locator('.reserve-append').getAttribute('d')).match(/M/g)).toHaveLength(1);
 });
 
-test('Top half magnifies both reserve traces without changing rates, data, or event visibility', async ({ page }) => {
+test('Top half magnifies Reserve low without changing rates, data, or event visibility', async ({ page }) => {
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.selectOption('#reserveHistory', '0.25'); // Keep exact-edge samples in separate display columns.
   await page.evaluate(() => { fixture.ranges = [[90, 131]]; });
   await page.clock.runFor(5000);
-  await page.evaluate(() => aud.dispatchEvent(new CustomEvent('reserveappend', { detail: {
+  await page.evaluate(() => { fixture.autoAppends = false; aud.dispatchEvent(new CustomEvent('reserveappend', { detail: {
     reserve: 30.2, ms: performance.now(), source: fixture.source, rate: fixture.rate, completionMs: 1
-  } })));
+  } })); });
   await page.clock.runFor(5000);
   await page.selectOption('#reserveScale', '36');
   const rate = await page.locator('.reserve-rate').getAttribute('d');
@@ -296,23 +303,23 @@ test('Top half magnifies both reserve traces without changing rates, data, or ev
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
   await expect(toggle).toHaveClass(/active/);
   await expect(toggle).toHaveAttribute('title', 'Show full reserve scale');
-  await expect(page.locator('#reserveGraph text.reserve-axis')).toHaveText(['Reserve (s)', '18', '21', '24', '27', '30', '33', '36']);
-  // Independently map 31s and 30.2s onto the 130px-high 18–36s plot.
-  await expect(page.locator('.reserve-trace')).toHaveAttribute('d', / 60\.11(?: |$)/);
+  await expect(page.locator('#reserveGraph text.reserve-axis')).toHaveText(['Reserve low (s)', '18', '21', '24', '27', '30', '33', '36']);
+  // Independently map 30.2s onto the 130px-high 18–36s plot.
   await expect(page.locator('.reserve-append')).toHaveAttribute('d', / 65\.89(?: |$)/);
   await expect(page.locator('.reserve-rate')).toHaveAttribute('d', rate);
+  await page.evaluate(() => { fixture.autoAppends = true; });
   for (const reserve of [18, 17, 19, 36, 37, 20]) {
     await page.evaluate(value => { fixture.ranges = [[90, 100 + value]]; }, reserve);
     await page.clock.runFor(5000);
   }
-  await page.evaluate(() => aud.dispatchEvent(new CustomEvent('reserveappend', { detail: {
+  await page.evaluate(() => { fixture.autoAppends = false; aud.dispatchEvent(new CustomEvent('reserveappend', { detail: {
     reserve: 17.5, ms: performance.now(), source: fixture.source, rate: fixture.rate, completionMs: 1
-  } })));
+  } })); });
   await page.clock.runFor(5000);
   await expect(page.locator('#reserveAppendNow')).toHaveText('17.500 s');
   const amber = await page.locator('.reserve-append').getAttribute('d');
-  expect([...amber.matchAll(/[ML][\d.]+ ([\d.]+)/g)].map(match => Number(match[1]))).toEqual([65.89, 157.61]);
-  const trace = await page.locator('.reserve-trace').getAttribute('d');
+  expect(amber).toContain(' 157.61');
+  const trace = amber;
   expect(trace.match(/M/g)).toHaveLength(1); // Scale crossings clip, rather than breaking real continuity.
   expect(trace).toContain(' 154.00'); // Exactly 18s remains visible.
   expect(trace).toContain(' 24.00'); // Exactly 36s remains visible.
@@ -326,11 +333,11 @@ test('Top half magnifies both reserve traces without changing rates, data, or ev
   await expect(toggle).toHaveAttribute('aria-pressed', 'false');
   await expect(toggle).not.toHaveClass(/active/);
   await expect(toggle).toHaveAttribute('title', 'Show top half of reserve scale');
-  expect((await page.locator('.reserve-trace').getAttribute('d')).match(/M/g)).toHaveLength(1);
+  expect((await page.locator('.reserve-append').getAttribute('d')).match(/M/g)).toHaveLength(1);
   await expect(page.locator('#reserveStatus')).not.toContainText('clipped below');
   await page.selectOption('#reserveScale', 'auto');
   await toggle.click();
-  await expect(page.locator('#reserveGraph text.reserve-axis')).toHaveText(['Reserve (s)', '21', '24.5', '28', '31.5', '35', '38.5', '42']);
+  await expect(page.locator('#reserveGraph text.reserve-axis')).toHaveText(['Reserve low (s)', '21', '24.5', '28', '31.5', '35', '38.5', '42']);
   await page.evaluate(() => { aud.dispatchEvent(new Event('waiting')); aud.dispatchEvent(new Event('emptied')); });
   await expect(page.locator('.reserve-wait')).toHaveCount(1);
   await expect(page.locator('.reserve-reset')).toHaveCount(1);
@@ -339,6 +346,7 @@ test('Top half magnifies both reserve traces without changing rates, data, or ev
 });
 
 test('rendered reserve crossings reach both crop edges without drawing outside the plot', async ({ page }) => {
+  await page.evaluate(() => { fixture.autoAppends = false; });
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.selectOption('#reserveScale', '36');
   await page.getByRole('button', { name: 'Top half of reserve scale', exact: true }).click();
@@ -365,7 +373,7 @@ test('rendered reserve crossings reach both crop edges without drawing outside t
       }
     });
     for (const node of svg.querySelectorAll('text, path')) {
-      if (!node.matches('.reserve-trace, .reserve-append')) node.remove();
+      if (!node.matches('.reserve-append')) node.remove();
     }
     svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
     svg.setAttribute('width', graph.viewBox.baseVal.width);
@@ -398,7 +406,7 @@ test('contiguous reserve and low/high scales remain truthful without a trial tar
   // or expand the scale: only actual rate, correction and imbalance are plotted.
   await page.evaluate(() => { fixture.target = .9995; });
   await page.clock.runFor(5000);
-  await expect(page.getByRole('checkbox')).toHaveCount(6);
+  await expect(page.getByRole('checkbox')).toHaveCount(4);
   await expect(page.getByRole('checkbox', { name: 'Rate imbalance', exact: true })).toBeChecked();
   await expect(page.getByRole('checkbox', { name: /Trial target/ })).toHaveCount(0);
   await expect(page.locator('.reserve-target')).toHaveCount(0);
@@ -416,11 +424,11 @@ test('contiguous reserve and low/high scales remain truthful without a trial tar
     ['36', ['0', '6', '12', '18', '24', '30', '36']]
   ]) {
     await page.selectOption('#reserveScale', scale);
-    await expect(page.locator('#reserveGraph text.reserve-axis')).toHaveText(['Reserve (s)', ...labels]);
+    await expect(page.locator('#reserveGraph text.reserve-axis')).toHaveText(['Reserve low (s)', ...labels]);
   }
   await page.selectOption('#reserveScale', '24');
   await page.getByRole('button', { name: 'Top half of reserve scale', exact: true }).click();
-  await expect(page.locator('#reserveGraph text.reserve-axis')).toHaveText(['Reserve (s)', '12', '14', '16', '18', '20', '22', '24']);
+  await expect(page.locator('#reserveGraph text.reserve-axis')).toHaveText(['Reserve low (s)', '12', '14', '16', '18', '20', '22', '24']);
   await page.getByRole('button', { name: 'Top half of reserve scale', exact: true }).click();
   await expect(page.locator('#reserveGraph text.reserve-rate-axis')).toHaveText(['Rate (ppm)', '-300', '-200', '-100', '0', '+100', '+200', '+300']);
   await page.locator('#reserveGraph').focus();
@@ -431,7 +439,7 @@ test('contiguous reserve and low/high scales remain truthful without a trial tar
   await expect(page.locator('#reserveStatus')).toContainText('Trace clipped; window maximum 37.000 s');
   await page.selectOption('#reserveScale', 'auto');
   await expect(page.locator('#reserveStatus')).not.toContainText('clipped');
-  await expect(page.locator('#reserveGraph text.reserve-axis')).toHaveText(['Reserve (s)', '0', '7', '14', '21', '28', '35', '42']);
+  await expect(page.locator('#reserveGraph text.reserve-axis')).toHaveText(['Reserve low (s)', '0', '7', '14', '21', '28', '35', '42']);
   await page.evaluate(() => { fixture.ranges = [[110, 140]]; });
   await page.clock.runFor(5000);
   await expect(page.locator('#reserveNow')).toHaveText('—');
@@ -714,10 +722,10 @@ test('history navigation holds the selected interval while collection and live e
   await expect(page.locator('#reserveInspect')).toContainText('7.5m ago');
   const inspected = Number((await page.locator('#reserveInspect').textContent()).match(/· ([\d.]+)s/)[1]);
   expect(Math.abs(inspected - (2 + (seconds - 450) * .001))).toBeLessThan(.006);
-  const held = await page.locator('.reserve-trace').getAttribute('d');
+  const held = await page.locator('.reserve-append').getAttribute('d');
   const live = Number.parseFloat(await page.locator('#reserveNow').textContent());
   await page.clock.runFor(120000);
-  expect(await page.locator('.reserve-trace').getAttribute('d')).toBe(held);
+  expect(await page.locator('.reserve-append').getAttribute('d')).toBe(held);
   expect(Number.parseFloat(await page.locator('#reserveNow').textContent())).toBeCloseTo(live + .12, 3);
   await expect(page.locator('#reserveInspect')).toContainText('9.5m ago');
   await forward.click();
@@ -868,18 +876,19 @@ test('collects offscreen, breaks late observations and resets on station change'
   await page.evaluate(() => reserveView.show(false));
   await page.clock.runFor(15000);
   await page.evaluate(() => reserveView.show(true));
-  const before = await page.locator('.reserve-trace').getAttribute('d');
+  const before = await page.locator('.reserve-append').getAttribute('d');
   expect(before).toContain('L');
   await page.evaluate(() => { state.streamUrl = 'https://proxy.invalid/?url=https%3A%2F%2Fexample.invalid%2Fradio'; });
   await page.clock.runFor(5000);
-  expect(await page.locator('.reserve-trace').getAttribute('d')).toContain('L');
+  expect(await page.locator('.reserve-append').getAttribute('d')).toContain('L');
   await page.clock.fastForward(60000);
-  const after = await page.locator('.reserve-trace').getAttribute('d');
+  await page.clock.runFor(5000); // The gap drops the old append; require a genuinely new one.
+  const after = await page.locator('.reserve-append').getAttribute('d');
   expect(after.match(/M/g)).toHaveLength(2);
   await page.evaluate(() => { state.streamUrl = 'https://example.invalid/other'; fixture.ranges = [[90, 101]]; });
   await page.clock.runFor(5000);
   await expect(page.locator('#reserveNow')).toHaveText('1.000 s');
-  expect(await page.locator('.reserve-trace').getAttribute('d')).not.toContain('L');
+  expect(await page.locator('.reserve-append').getAttribute('d')).not.toContain('L');
 });
 
 test('seven-day history retains old observations without changing the six-hour estimate', async ({ page }) => {
@@ -888,8 +897,9 @@ test('seven-day history retains old observations without changing the six-hour e
     reserveView.show(false); fixture.ranges = [[90, 137]];
     aud.dispatchEvent(new Event('playing'));
   });
+  await page.clock.runFor(5000); // Capture a verified 37s low before changing the model.
   await page.evaluate(() => { fixture.ranges = [[90, 106]]; });
-  await page.clock.fastForward(48 * 3600000);
+  await page.clock.fastForward(48 * 3600000 - 5000);
   await page.evaluate(() => reserveView.show(true));
   await page.selectOption('#reserveScale', '12');
   await page.selectOption('#reserveHistory', '24');
@@ -906,7 +916,7 @@ test('seven-day history retains old observations without changing the six-hour e
   }
   await page.clock.fastForward(48 * 3600000);
   await expect(page.locator('#reserveStatus')).toContainText('window maximum 37.000 s');
-  // Exactly 168h old remains available; the next sample expires it.
+  // The last interval before 168h remains available; the next sample expires it.
   await page.clock.runFor(5000);
   await expect(page.locator('#reserveStatus')).not.toContainText('clipped');
   await expect(page.locator('#reserveNow')).toHaveText('6.000 s');
@@ -923,7 +933,7 @@ test('pause, replacement and unsupported backend cannot appear as continuous MSE
   await page.clock.runFor(5000);
   await page.evaluate(() => { fixture.paused = false; fixture.source = 'blob:replacement'; });
   await page.clock.runFor(10000);
-  expect((await page.locator('.reserve-trace').getAttribute('d')).match(/M/g)).toHaveLength(2);
+  expect((await page.locator('.reserve-append').getAttribute('d')).match(/M/g)).toHaveLength(2);
   await page.evaluate(() => { fixture.backend = 'webaudio'; });
   await page.clock.runFor(5000);
   await expect(page.locator('#reserveNow')).toHaveText('—');
@@ -938,11 +948,6 @@ test('steady deficit/gain estimates use the current non-unit rate, not a unit-ra
     // balancing rate is .99973, not .99988 or 1.00012.
     Object.defineProperty(fixture, 'time', { get: () => 100 + performance.now() / 1000 * .99985 });
     Object.defineProperty(fixture, 'ranges', { get: () => [[0, 110 + performance.now() / 1000 * .99973]] });
-    // A deliberately contrary passive series must not influence the existing fit.
-    setInterval(() => aud.dispatchEvent(new CustomEvent('reserveappend', { detail: {
-      source: fixture.source, ms: performance.now(), media: fixture.time, rate: fixture.rate,
-      reserve: 2 + performance.now() / 100000, completionMs: 1
-    } })), 1000);
   });
   await page.clock.runFor(600000);
   await expect(page.locator('#reserveSlope')).toHaveText('—');
@@ -979,11 +984,16 @@ test('steady deficit/gain estimates use the current non-unit rate, not a unit-ra
   }
 });
 
-test('console estimate source reuses matching observations without changing playback or rewriting correction history', async ({ page }, testInfo) => {
+test('Reserve low is the only plotted and estimated reserve, with no current-reserve fallback', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1100, height: 1000 });
+  await page.evaluate(() => {
+    const frame = document.createElement('div'); frame.id = 'reserveLowFrame'; frame.style.padding = '12px';
+    const panel = document.getElementById('reserveView'); panel.before(frame); frame.append(panel);
+  });
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.selectOption('#reserveHistory', '1');
   await page.evaluate(() => {
+    fixture.autoAppends = false;
     fixture.appends = true;
     fixture.recovery = { enabled: true, mode: 'baseline', baselinePpm: -150, reference: 10 };
     Object.defineProperty(fixture, 'time', { get: () => 100 + performance.now() / 1000 * .99985 });
@@ -999,54 +1009,40 @@ test('console estimate source reuses matching observations without changing play
     }, 1000);
   });
   await page.clock.runFor(1205000);
-  expect(await page.evaluate(() => reserveView.estimateSource())).toBe('purple');
-  await expect(page.locator('#reserveBalance')).toHaveText('−120.0 ppm');
-  const purple = await page.evaluate(() => reserveView.estimate());
-  expect(purple.source).toBe('purple');
-  expect(purple.nominalRate).toBeCloseTo(.99973, 9);
   const recovery = await page.evaluate(() => fixture.recovery);
-  if (testInfo.project.name === 'chromium') {
-    await page.screenshot({ path: '.amp/in/artifacts/estimate-source-purple.png' });
-  }
-  const rawValues = await page.locator('.reserve-trace, .reserve-append').evaluateAll(paths =>
-    paths.map(p => [...p.getAttribute('d').matchAll(/[ML][\d.]+ ([\d.]+)/g)].map(match => match[1])));
-  expect(await page.evaluate(() => reserveView.estimateSource('amber'))).toBe('amber');
   const amber = await page.evaluate(() => reserveView.estimate());
   expect(amber.available).toBe(true);
   expect(amber.source).toBe('amber');
   expect(amber.nominalRate).toBeCloseTo(.99954, 9);
-  expect(amber.sampleMs).toBeLessThan(purple.sampleMs - 3000);
   await expect(page.locator('#reserveBalance')).toHaveText('−310.0 ppm');
-  await expect(page.locator('#reserveEstimateStatus')).toContainText('Estimate source: Amber pre-append low');
-  // Source changes leave reserve values intact; a redraw can move their time-axis positions.
-  expect(await page.locator('.reserve-trace, .reserve-append').evaluateAll(paths =>
-    paths.map(p => [...p.getAttribute('d').matchAll(/[ML][\d.]+ ([\d.]+)/g)].map(match => match[1])))).toEqual(rawValues);
+  await expect(page.locator('#reserveEstimateStatus')).toContainText('Estimate source: Reserve low');
+  await expect(page.locator('.reserve-trace')).toHaveCount(0);
+  await expect(page.getByRole('checkbox', { name: 'Current reserve', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('checkbox', { name: 'Reserve low:', exact: false })).toBeChecked();
+  expect(await page.evaluate(() => typeof reserveView.estimateSource)).toBe('undefined');
   await page.clock.runFor(5000);
-  expect((await page.locator('.reserve-correction').getAttribute('d')).match(/M/g)).toHaveLength(2);
+  expect((await page.locator('.reserve-correction').getAttribute('d')).match(/M/g)).toHaveLength(1);
   await page.locator('#reserveGraph').focus();
   await page.keyboard.press('ArrowRight');
-  await expect(page.locator('#reserveInspect')).toContainText('remaining −310.0ppm (6h trend) · amber');
-  await page.keyboard.press('ArrowLeft');
-  await expect(page.locator('#reserveInspect')).toContainText('remaining −120.0ppm (6h trend) · purple');
-  expect(await page.evaluate(() => reserveView.estimateSource('amber'))).toBe('amber');
-  expect((await page.locator('.reserve-correction').getAttribute('d')).match(/M/g)).toHaveLength(2);
+  await expect(page.locator('#reserveInspect')).toContainText('remaining −310.0ppm (6h trend)');
   expect(await page.evaluate(() => {
-    try { reserveView.estimateSource('average'); return 'accepted'; } catch (error) { return error.message; }
-  })).toBe('Choose purple or amber.');
-  expect(await page.evaluate(() => reserveView.estimateSource())).toBe('amber');
+    try { reserveView.estimate('purple'); return 'accepted'; } catch (error) { return error.message; }
+  })).toBe('Reserve low is the only estimate source.');
   if (testInfo.project.name === 'chromium') {
-    await page.screenshot({ path: '.amp/in/artifacts/estimate-source-amber.png' });
+    await page.locator('#reserveLowFrame').screenshot({ path: '.amp/in/artifacts/reserve-low-only.png' });
+    await page.setViewportSize({ width: 390, height: 650 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.locator('#reserveLowFrame').screenshot({ path: '.amp/in/artifacts/reserve-low-narrow.png' });
+    await page.setViewportSize({ width: 1100, height: 1000 });
   }
   await page.evaluate(() => { fixture.appends = false; });
   await page.clock.runFor(10000);
   expect(await page.evaluate(() => reserveView.estimate().available)).toBe(false);
   expect(await page.evaluate(() => reserveView.estimate().reason)).toContain('fresh pre-append');
-  await page.evaluate(() => reserveView.estimateSource('purple'));
-  await expect(page.locator('#reserveBalance')).toHaveText('−120.0 ppm');
-  await page.evaluate(() => reserveView.estimateSource('amber'));
-  await expect(page.locator('#reserveBalance')).toHaveText('—'); // No purple or stale amber fallback.
+  await expect(page.locator('#reserveBalance')).toHaveText('−310.0 ppm (previous)');
+  expect(Number.parseFloat(await page.locator('#reserveNow').textContent())).toBeGreaterThan(9);
   if (testInfo.project.name === 'chromium') {
-    await page.screenshot({ path: '.amp/in/artifacts/estimate-source-amber-missing.png' });
+    await page.locator('#reserveLowFrame').screenshot({ path: '.amp/in/artifacts/reserve-low-missing.png' });
   }
   await page.evaluate(() => { fixture.appends = true; });
   await page.clock.runFor(60000);
@@ -1079,11 +1075,11 @@ test('correction history records shared six-hour estimates while hidden and pres
   const trend = await page.evaluate(() => reserveView.estimate());
   const axes = await page.locator('.reserve-rate-axis').allTextContents();
   for (const [name, className] of [
-    ['Current reserve', 'reserve-trace'], ['Pre-append low:', 'reserve-append'],
+    ['Reserve low:', 'reserve-append'],
     ['Element rate', 'reserve-rate'],
     ['Remaining correction', 'reserve-correction'], ['Rate imbalance', 'reserve-imbalance']
   ]) {
-    const checkbox = page.getByRole('checkbox', { name, exact: name !== 'Pre-append low:' });
+    const checkbox = page.getByRole('checkbox', { name, exact: name !== 'Reserve low:' });
     await checkbox.uncheck();
     await expect(page.locator('.' + className)).toHaveCount(0);
     expect(await page.locator('.reserve-rate-axis').allTextContents()).toEqual(axes);
@@ -1525,7 +1521,7 @@ for (const nominal of [-200, 0]) for (const kind of ['buffered', 'reset']) {
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
     await page.selectOption('#reserveHistory', '3');
     await page.evaluate(nominal => {
-      reserveView.estimateSource('amber');
+      fixture.autoAppends = false;
       fixture.rate = .9999; fixture.nominal = 1 + nominal / 1e6;
       fixture.recovery = { enabled: true, mode: 'baseline', baselinePpm: 0 };
       fixture.modelAt = performance.now(); fixture.modelMedia = 100; fixture.modelReserve = 30;
@@ -1618,7 +1614,7 @@ for (const fault of ['missing', 'frozen', 'retry', 'replacement']) {
         : [[0, fixture.time + 30 - performance.now() / 5000000]] });
     });
     await page.clock.runFor(1800000);
-    const before = await page.evaluate(() => reserveView.estimate('purple'));
+    const before = await page.evaluate(() => reserveView.estimate());
     expect(before.available).toBe(true);
     await page.evaluate(() => reserveView.interrupt('buffer-reset'));
     await page.clock.runFor(35000); // Candidate input exists, but ownership is not released.
@@ -1633,16 +1629,16 @@ for (const fault of ['missing', 'frozen', 'retry', 'replacement']) {
       }
     }, fault);
     await page.clock.runFor(15000);
-    const interrupted = await page.evaluate(() => reserveView.estimate('purple'));
+    const interrupted = await page.evaluate(() => reserveView.estimate());
     expect(interrupted.available).toBe(false);
     expect(interrupted.supportedGap).toBe(true);
     expect(interrupted.continuity).toBe(before.continuity);
     await page.evaluate(() => { fixture.missing = false; delete fixture.frozen; });
     await page.clock.runFor(240000);
     // Failed priming cannot turn into confirmed fresh support four minutes later.
-    expect((await page.evaluate(() => reserveView.estimate('purple'))).available).toBe(false);
+    expect((await page.evaluate(() => reserveView.estimate())).available).toBe(false);
     await page.clock.runFor(90000);
-    const resumed = await page.evaluate(() => reserveView.estimate('purple'));
+    const resumed = await page.evaluate(() => reserveView.estimate());
     expect(resumed.available).toBe(true);
     expect(resumed.continuity).toBe(before.continuity);
     expect(resumed.remainingCorrectionPpm).toBeCloseTo(-200, 3);
@@ -1657,25 +1653,25 @@ test('unclassified missing-input retention expires after two minutes without a s
     Object.defineProperty(fixture, 'ranges', { get: () => fixture.missing ? [] : [[0, fixture.time + 20 - performance.now() / 1e6]] });
   });
   await page.clock.runFor(1800000);
-  const before = await page.evaluate(() => reserveView.estimate('purple'));
+  const before = await page.evaluate(() => reserveView.estimate());
   expect(before.available).toBe(true);
   await page.evaluate(() => { fixture.missing = true; });
   await page.clock.runFor(80000);
-  expect((await page.evaluate(() => reserveView.estimate('purple'))).supportedGap).toBe(true);
+  expect((await page.evaluate(() => reserveView.estimate())).supportedGap).toBe(true);
   await page.evaluate(() => { fixture.missing = false; });
   await page.clock.runFor(330000);
-  const returned = await page.evaluate(() => reserveView.estimate('purple'));
+  const returned = await page.evaluate(() => reserveView.estimate());
   expect(returned.available).toBe(true); expect(returned.continuity).toBe(before.continuity);
   expect(returned.nominalRate).toBeCloseTo(.999, 8);
   await page.evaluate(() => { fixture.missing = true; });
   await page.clock.runFor(5000);
-  const first = await page.evaluate(() => reserveView.estimate('purple'));
+  const first = await page.evaluate(() => reserveView.estimate());
   await page.clock.runFor(120000 - first.interruption.ageSeconds * 1000);
-  const boundary = await page.evaluate(() => reserveView.estimate('purple'));
+  const boundary = await page.evaluate(() => reserveView.estimate());
   expect(boundary.available).toBe(false); expect(boundary.supportedGap).toBe(true);
   expect(boundary.continuity).toBe(before.continuity);
   await page.clock.runFor(5000);
-  const expired = await page.evaluate(() => reserveView.estimate('purple'));
+  const expired = await page.evaluate(() => reserveView.estimate());
   expect(expired.available).toBe(false); expect(expired.supportedGap).toBe(false);
   expect(expired.continuity).not.toBe(before.continuity);
 });
@@ -1734,10 +1730,9 @@ test('joint history preserves a mature estimate through a level step and a known
   await expect(page.locator('#reserveInfo')).toBeHidden();
 });
 
-test('amber diagnostic sections display slope without smearing steps, keep lookahead gaps and stay passive', async ({ page }, testInfo) => {
+test('amber estimates retain step and impulse safeguards without a filtered display trace and stay passive', async ({ page }, testInfo) => {
   test.setTimeout(60000);
   await page.setViewportSize({ width: 1000, height: 560 });
-  expect(await page.evaluate(() => defaultEstimateSource)).toBe('amber');
   await page.evaluate(() => {
     const frame = document.createElement('div'); frame.id = 'analysisFrame'; frame.style.padding = '12px';
     const panel = document.getElementById('reserveView'); panel.before(frame); frame.append(panel);
@@ -1746,7 +1741,7 @@ test('amber diagnostic sections display slope without smearing steps, keep looka
   await page.selectOption('#reserveHistory', '1');
   await page.selectOption('#reserveScale', '24');
   await page.evaluate(() => {
-    reserveView.estimateSource('amber');
+    fixture.autoAppends = false;
     fixture.rate = 1; fixture.appends = true;
     Object.defineProperty(fixture, 'time', { get: () => 100 + performance.now() / 1000 });
     Object.defineProperty(fixture, 'ranges', { get: () => {
@@ -1766,13 +1761,11 @@ test('amber diagnostic sections display slope without smearing steps, keep looka
   await page.clock.runFor(1200000);
   await expect(page.locator('#reserveSlope')).toHaveText('−0.648 s/h');
   await expect(page.locator('#reserveBalance')).toHaveText('−180.0 ppm');
-  const first = await page.locator('.reserve-filtered').getAttribute('d');
-  expect(first).toContain('L');
+  await expect(page.locator('.reserve-legend input[type="checkbox"]')).toHaveCount(4);
+  await expect(page.getByRole('checkbox', { name: 'Filtered sections' })).toHaveCount(0);
+  await expect(page.locator('.reserve-filtered')).toHaveCount(0);
   // The returning dip did not reset ten-minute qualification or the surviving section.
   expect((await page.evaluate(() => reserveView.estimate())).observedMinutes).toBeGreaterThan(15);
-  // The latest white point is >180s behind 'now', not a prediction or a held tail.
-  const width = await page.locator('#reserveGraph').evaluate(g => g.clientWidth);
-  expect(Number([...first.matchAll(/[ML]([\d.]+) /g)].at(-1)[1])).toBeLessThan(width - 44 - 180 / 3600 * (width - 76));
   if (testInfo.project.name === 'chromium') {
     await page.selectOption('#reserveHistory', '0.25');
     await page.locator('#analysisFrame').screenshot({ path: '.amp/in/artifacts/reserve-impulse-clean.png' });
@@ -1786,22 +1779,6 @@ test('amber diagnostic sections display slope without smearing steps, keep looka
   // positive excursion in the middle. It can perturb the value, not split it.
   expect(Math.abs((await page.evaluate(() => reserveView.estimate())).remainingCorrectionPpm + 180)).toBeLessThan(25);
   await expect(page.locator('#reserveBalance')).not.toContainText('(previous)');
-  const filtered = await page.locator('.reserve-filtered').getAttribute('d');
-  // The lasting drop splits evidence, but the isolated positive excursion does
-  // not. Omitted dip samples still leave one brief unsupported display gap.
-  expect(filtered.match(/M/g)).toHaveLength(3);
-  const original = await page.evaluate(() => reserveView.estimate());
-  await page.getByRole('checkbox', { name: 'Filtered sections' }).uncheck();
-  await expect(page.locator('.reserve-filtered')).toHaveCount(0);
-  expect(await page.evaluate(() => reserveView.estimate())).toEqual(original);
-  await page.getByRole('checkbox', { name: 'Filtered sections' }).check();
-  const restored = await page.locator('.reserve-filtered').getAttribute('d');
-  expect(restored.match(/M/g)).toHaveLength(3);
-  // Latest scrolls and screen-column decimation can change on redraw; compare
-  // the retained endpoint levels, not incidental pixel positions/point counts.
-  const endpoints = path => [...path.matchAll(/[ML][\d.]+ ([\d.]+)/g)].map(m => m[1]);
-  expect(endpoints(restored).at(0)).toBe(endpoints(filtered).at(0));
-  expect(endpoints(restored).at(-1)).toBe(endpoints(filtered).at(-1));
   if (testInfo.project.name === 'chromium') {
     await page.locator('#analysisFrame').screenshot({ path: '.amp/in/artifacts/reserve-impulse-sections.png' });
     await page.setViewportSize({ width: 390, height: 650 });

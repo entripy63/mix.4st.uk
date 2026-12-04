@@ -309,8 +309,8 @@ Headers/no-op appends, aborts and errors are not reported as replenishment.
 The original queue, append, wait and error handling remain in place.
 
 `stream-reserve.js` retains only a bounded minimum/count/maximum completion interval
-between sampling boundaries. Every five seconds it adds an amber dashed
-**Pre-append low** comparison beside the independent current-reserve trace.
+between sampling boundaries. Every five seconds it adds the amber dashed
+**Reserve low** trace; current reserve remains an independent numerical readout.
 A burst's later, fuller appends cannot overwrite its minimum. Missing new appends
 produce a gap, not a carried value. Observations older than 15s, arriving from
 before a sampling/interruption boundary, or belonging to another source/rate are
@@ -321,10 +321,13 @@ no audio, metadata or source URL is added to it. There is no extra network I/O.
 
 This observes a consistent **pre-submission phase**, not the browser's exact
 internal refill instant or true minimum. Processing/callback delay, browser clock
-quantisation, missing appends and delivery patterns still matter. Amber is now
-the default estimate source and the fixed source for refinement. Missing amber
-leaves gaps rather than silently falling back to purple; the current-reserve
-threshold controller remains separate from slope-based refinement.
+quantisation, missing appends and delivery patterns still matter. The amber
+**Reserve low** trace is the sole estimate/refinement source. Missing low readings
+leave gaps; the original purple trace and its optional estimate source have been
+removed. The independent current-reserve readout and threshold controller remain
+separate from slope-based refinement. Reserve-level control continues using
+current reserve, as described in the
+[rate-control guide](../tools/manual-stream-rate/README.md#reserve-only-recovery).
 
 Local tests use the actual shipped vendor bundle, synthetic MP3 and disposable
 loopback Chromium/Firefox sessions with private null-sink audio. They compare the

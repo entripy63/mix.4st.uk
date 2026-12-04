@@ -147,7 +147,6 @@ normalized slope with a free level for each accepted section. Confirmed level-on
 steps and known controller rate changes retain mature history, capped at six hours.
 Actual rate writes are recorded synchronously in the media clock, including ramps;
 normalization integrates d(media)/actualRate rather than substituting wall time.
-The white filtered trace stays section-local; no filter averages across edges.
 Confirmed history also survives
 supported same-station retries, owned decoder replacements and missing-data gaps.
 Unclassified missing input has a non-renewable 120s validation deadline. Known
@@ -502,24 +501,17 @@ are available. Supported interruptions can reuse older support after the fresh
 resumption gates above. The fit grows up to six hours; shorter observed tails
 are allowed after the ten-minute minimum. Reloads start with no history.
 
-### Console estimate-source selection
+### One Reserve low estimate source
 
-`reserveView.estimateSource('amber')` selects pre-append low (the default);
-`reserveView.estimateSource('purple')` selects periodic current reserve.
-`reserveView.estimateSource()` reports the selection. Invalid choices throw
-without changing it. The choice lasts until reload, including across station
-changes; it is not persisted. No new visible control is added.
-
-Switching reuses the already-collected measurement history, clears the previous
-readout, and starts a distinct source-labelled correction-history segment at the
-next sample. Earlier correction points are not recalculated. Trace visibility
-remains independent. The information panel names the source, and inspecting a
-correction point shows its original source and the shared six-hour cap.
+The amber **Reserve low** trace is the sole source for display, manual estimates
+and refinement. The original purple current-reserve trace and console source
+selector are removed. Current forward reserve remains a numerical readout and
+reserve-recovery input; it is not an alternative slope source.
 
 Amber uses each retained low's actual observation timestamp and media clock,
 not the later five-second sample clock. Missing fresh append observations make
 the amber estimate unavailable and break its continuous fitting tail; there is
-no fallback to purple or held amber measurement. Both sources now use the same
+no fallback to current reserve or held amber measurement. The estimate uses the
 experimental joint slope/free-section-level fit, ten-minute supported minimum,
 fixed six-hour cap and playback-continuity guards. A one-minute two-sided
 median/MAD level/impulse gate (factor four, 0.25s floor) quarantines ±30s, with a
@@ -529,10 +521,8 @@ gaps retain older confirmed evidence under the admission rules above. Frozen or
 unexplained clocks, unowned source/player changes and unknown rate writes remain
 hard faults. Known actuator rate writes retain history through media-clock
 normalization, including suspend/reset/resume writes. A tab visibility change alone
-does not invalidate it. The white Filtered sections
-trace uses one-minute trailing means placed at their mean observation times;
-filtering never crosses a detected boundary. Changing source also selects that
-source's already collected filtered sections, without rewriting correction history.
+does not invalidate it. The estimator fits accepted observations directly,
+without display averaging.
 Before edge detection, a negative excursion returning within at most thirty
 seconds may be omitted after a one-minute confirmation flank. Flank medians must
 agree within max(0.1s, three robust noise scales), with 80% returning-flank support;
@@ -548,21 +538,14 @@ permission to refine; completion-time settling and deficit qualification still a
 This preserves longer evidence through bounded noise, not a guaranteed ±25ppm
 error bound: large retained outliers, small missed steps and changing noise
 occupancy can still bias an estimate, especially over short durations.
-Unsupported one-minute filter outputs still leave gaps. Publishing never revises
+Unsupported observations still leave estimate gaps. Publishing never revises
 previously released points. A three-minute nominal hold can lengthen if a dependent
 decision is not ready; stale estimates are withheld rather than force-published.
-Detection can miss small/noisy edges. The **display** normally uses the same
-amber/growing estimate as completion-time refinement. Explicit diagnostic source
-selection still cannot change refinement's amber input.
+Detection can miss small/noisy edges. Display and completion-time refinement
+use the same amber/growing estimate. Trace visibility changes drawing only,
+never collection, estimation or playback.
 
-The selection affects `reserveView.estimate()`, `streamRateControl.estimate()`
-and a later explicitly invoked `streamRateControl.compensate()`; changing the
-selection itself never changes playback. Automatic reserve thresholds continue
-using their existing native reserve measurement. Refinement explicitly requests
-amber/growing history from the shared estimate calculation, never the display selection.
-Existing running pages gain no command until separately deployed and reloaded.
-
-Available results contain `source` (`purple` or `amber`), `secondsPerHour`, `baseRate`, `nominalRate`,
+Available results contain `source` (`amber`), `secondsPerHour`, `baseRate`, `nominalRate`,
 `mediaSecondsPerSecond`, `observedMinutes`, `sampleCount`, `sectionCount`,
 `delaySeconds` and `windowMinutes`, plus monotonic `sampleMs` and opaque
 `section`/`segment`/`epoch` basis IDs. `continuity` identifies the retained history;
@@ -575,7 +558,7 @@ and minute-median count/scatter fields are removed. Delay is explicit: an availa
 estimate describes confirmed evidence, not the still-unconfirmed last three minutes.
 The single six-hour cap offers patient growing history across accepted sections.
 The window is no longer configurable in the UI or the reserve-view estimate API;
-`reserveView.estimate(source)` accepts only an optional diagnostic source.
+`reserveView.estimate(source)` accepts only the optional explicit source `'amber'`.
 A growing fit can lag a recent direction change even while numerically stable;
 the settling test does not remove this limitation.
 The panel's **Remaining correction** is `(nominalRate - correctionBaseRate) * 1e6` ppm,
@@ -585,8 +568,8 @@ not another −217.8ppm nudge. `estimate()` retains the absolute nominal rate
 alongside this normalized value; `compensate()` still uses the unchanged absolute
 rate contract. Automatic refinement uses the normalized value as described above.
 The reserve estimator is a public read-only primitive at `reserveView.estimate()`;
-it accepts only an optional source (`'amber'` or `'purple'`) without changing
-the selected display source. There is no configurable estimate window.
+it accepts only the optional source `'amber'`. There is no source selector or
+configurable estimate window.
 It fits a common normalized slope using within-section covariance and variance,
 with independent levels for accepted level/rate sections. Between-section level
 differences contribute no slope leverage; known ramps need not restart history.
