@@ -118,8 +118,8 @@ absolute deadline from the first HTTP failure includes teardown, backoff,
 headers and buffering; the watchdog checks it before permitting another start.
 A slow or background-suspended event loop cannot promise exact wall-clock
 execution, but cannot grant a new start after observing an expired deadline.
-Initial HTTP denial without prior qualified programme playback stops immediately.
-No credentials, proxy list or upstream selection is changed.
+This established-playback recovery does not change credentials, proxy list or
+upstream selection. Initial HTTP failures use the separate startup fallback below.
 
 The existing fetch wrapper observes real response statuses, capturing the decoder
 owner at request start. This is essential because the library can suppress its
@@ -142,6 +142,33 @@ The minimal automatic-report schema admits `http-recovery-failed` without adding
 raw URLs or messages. Local synthetic tests cover request spacing/caps, genuine
 MSE recovery, correction retention, absent headers/body, initial denial,
 cancellation and healthy rearming. These tests do not establish deployment state.
+
+### HTTP failure before programme playback
+
+For a selected, currently configured proxy URL, an HTTP 4xx/5xx response before
+qualified programme-clock progress tries each **later configured proxy once**,
+in order, for the **same upstream endpoint**. It uses the actual playback
+request, not another probe, and awaits the existing decoder teardown before
+starting the next route. Earlier proxies are not revisited; duplicate configured
+URLs are removed. Direct streams, removed/unconfigured proxies and selections
+already on the last proxy retain the immediate initial-denial stop.
+
+Fallback shares one 60-second budget measured from the original playback start
+(after previous-player teardown), not from each HTTP failure. Once fallback is
+activated, the watchdog and fetch guards enforce that budget through subsequent
+headers, body delivery, buffering and teardown. A late first HTTP error cannot
+grant a fresh budget. This does not add a timeout or fallback for an original
+request that has not returned an HTTP error, nor change ordinary network/decoder
+recovery. Exhaustion ends genuinely paused using the existing HTTP-failure report.
+
+Pause, station selection and page teardown invalidate pending fallback. The
+silent startup placeholder and library Playing callback cannot finish it;
+observed advancing programme audio does. Subsequent HTTP errors then use the
+unchanged established-playback recovery above, on the successful proxy.
+Station name, playlist identity and volume settings are retained; the selected
+route is updated for pause/resume and restoration. Diagnostic transitions record
+`startup-proxy-fallback`, `startup-proxy-start` and `startup-proxy-resumed`, with
+route snapshots and bounded numeric status/count/timing fields.
 
 ## Limited-patience recovery
 

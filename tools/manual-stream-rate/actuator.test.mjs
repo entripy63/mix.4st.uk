@@ -5,9 +5,11 @@ import vm from 'node:vm';
 
 const source = fs.readFileSync(new URL('../../stream-player.js', import.meta.url), 'utf8');
 const analysisSource = fs.readFileSync(new URL('../../reserve-analysis.js', import.meta.url), 'utf8');
-function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'localhost', balancePpm = -100 } = {}) {
+const coreSource = fs.readFileSync(new URL('../../core.js', import.meta.url), 'utf8');
+function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'localhost', balancePpm = -100, proxies = [] } = {}) {
   let now = 0, serial = 0;
-  const timers = new Map(), writes = [];
+  const timers = new Map(), writes = [], players = [], milestones = [];
+  const stored = new Map(), watchedRequests = new Map();
   const aud = Object.assign(new EventTarget(), { paused: true, ended: false, seeking: false,
     currentTime: 0, readyState: 4, src: '', currentSrc: '', srcObject: null, preservesPitch: false,
     defaultPlaybackRate: 1, buffered: { length: 0 } });
@@ -15,25 +17,39 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
   Object.defineProperty(aud, 'playbackRate', { get: () => rate,
     set(value) { rate = value; writes.push({ now, rate }); } });
   class Player {
-    constructor() { this.playbackMethod = backend; this.state = 'stopped'; }
+    constructor(url, options) {
+      this.url = url; this.options = options; players.push(this);
+      this.playbackMethod = backend; this.state = 'stopped';
+    }
     play() {
       this.state = 'playing'; aud.src = aud.currentSrc = `blob:${++serial}`; aud.paused = false;
       if (backend === 'webaudio') aud.srcObject = {};
     }
-    stop() { aud.paused = true; this.state = 'stopped'; aud.dispatchEvent(new Event('pause')); }
+    stop() {
+      aud.paused = true; this.state = 'stopped'; aud.dispatchEvent(new Event('pause')); this.options.onStop();
+    }
     detachAudioElement() { aud.src = aud.currentSrc = ''; aud.srcObject = null; }
   }
-  const window = Object.assign(new EventTarget(), { fetch: () => {}, MediaSource: {} });
+  const window = Object.assign(new EventTarget(), {
+    fetch: async () => new Response('Gateway failure', { status: 502, headers: { 'Content-Type': 'text/plain' } }),
+    MediaSource: {}
+  });
   const document = Object.assign(new EventTarget(), { hidden: false });
   const context = vm.createContext({ window, document, aud, navigator: { userAgent: browser },
-    performance: { now: () => now, timeOrigin: 1000 }, URL, AbortController, Event, location: { href: `http://${host}/` },
+    performance: { now: () => now, timeOrigin: 1000 }, URL, AbortController, Event,
+    Request, Response, Headers, TransformStream, DOMException, location: { href: `http://${host}/` },
     state: { streamM3u: null, isStream: true, userPausedStream: false }, STREAM_STARTUP_BUFFER_SECONDS: 10,
-    IcecastMetadataPlayer: Player, console, playbackDiagnostics: { milestone() {}, watchStream() {}, watchPlayer() {} },
+    IcecastMetadataPlayer: Player, console, playbackDiagnostics: { attempt: 1,
+      milestone(phase, details) { milestones.push({ phase, ...details }); }, problem() {},
+      watchStream(url, attempt) { watchedRequests.set(url, attempt); }, watchPlayer() {},
+      requestAttempt: input => watchedRequests.get(input instanceof Request ? input.url : input) },
     unwrapProxiedUrl: url => new URL(url).searchParams.get('url'), updatePlayPauseBtn() {}, updateTimeDisplay() {},
+    getProxyUrls: upstream => proxies.map(proxy => `${proxy}?url=${encodeURIComponent(upstream)}`),
+    storage: { set: (key, value) => stored.set(key, value), remove: key => stored.delete(key) },
     streamStartupFeedback: { show() { return {}; }, clear() {} },
     // Explicit known-balance provider isolates controller policy. Browser tests
     // exercise the real sampler, confirmation, normalization and section boundaries.
-    reserveView: { estimate(source) {
+    reserveView: { interrupt() {}, estimate(source) {
       if (source === undefined) return { available: false, reason: 'No display estimator in actuator fixture.' };
       assert.equal(source, 'amber');
       if (balancePpm === null) return { available: false, reason: 'No saved observations.' };
@@ -48,6 +64,7 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
     clearInterval(id) { timers.delete(id); } });
   vm.runInContext(analysisSource, context);
   vm.runInContext(source, context);
+  vm.runInContext(coreSource.slice(coreSource.indexOf('function setCurrentStream('), coreSource.indexOf('\nfunction clearCurrentStream(')), context);
   const run = code => vm.runInContext(code, context);
   function advance(ms, late = false) {
     const until = now + ms;
@@ -68,7 +85,7 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
       rate: aud.playbackRate, reserve, completionMs: 1, ...overrides };
     aud.dispatchEvent(event);
   }
-  return { run, advance, status, start, aud, writes, document, timers, append,
+  return { run, advance, status, start, aud, writes, document, timers, append, players, milestones, stored,
     playFor(ms, reserve, low = null) {
       for (let elapsed = 0; elapsed < ms; elapsed += 1000) {
         aud.currentTime += aud.playbackRate;
@@ -80,6 +97,7 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
         advance(1000);
       }
     },
+    async flush() { await new Promise(resolve => setImmediate(resolve)); },
     async stop() { await run('streamStop()'); },
     event(type) { aud.dispatchEvent(new Event(type)); } };
 }
@@ -1302,4 +1320,124 @@ test('manual ownership suspends recovery without recalibrating its reference', a
   h.run('streamRateControl.correct(-200)'); h.playFor(41000, 10);
   h.run('streamRateControl.recovery(); streamRateControl.disable()');
   assert.equal(h.status().recovery.enabled, false);
+});
+
+test('startup HTTP failure selects the next proxy for the same upstream and retains station settings', async () => {
+  const h = harness({ proxies: ['http://c2/', 'http://us/', 'http://home/'] });
+  await h.run('setCurrentStream("http://c2/?url=http%3A%2F%2Fstation%2Flive", "Station", "http://station/list.pls"); streamPlay(state.streamUrl, state.streamDisplayText)');
+  const oldFailure = h.run('streamHttpFailure');
+  const response = await h.run('window.fetch')(h.players[0].url);
+  assert.equal(response.status, 502, 'The real fetch wrapper must observe the failed playback response');
+  // A duplicate library notification must not skip the next proxy.
+  h.players[0].options.onError('HTTP error', { name: 'HTTP Response Error', message: '502 received from C2' });
+  await h.flush();
+  assert.deepEqual(h.players.map(p => p.url), [
+    'http://c2/?url=http%3A%2F%2Fstation%2Flive&icy=1',
+    'http://us/?url=http%3A%2F%2Fstation%2Flive&icy=1'
+  ]);
+  assert.equal(h.players[0].state, 'stopped');
+  assert.equal(h.stored.get('streamUrl'), 'http://us/?url=http%3A%2F%2Fstation%2Flive');
+  assert.equal(h.stored.get('streamDisplayText'), 'Station');
+  assert.equal(h.stored.get('streamM3u'), 'http://station/list.pls');
+  oldFailure(503, 1); await h.flush();
+  assert.equal(h.players.length, 2, 'Late responses from the abandoned request must be ignored');
+  // The recovery watchdog observes the native clock every 250ms, unlike the
+  // actuator's one-second observation fixture above.
+  for (let tick = 0; tick < 8; tick++) { h.aud.currentTime += .25; h.advance(250); }
+  assert.equal(h.run('state.userPausedStream'), false);
+  assert.equal(h.milestones.filter(e => e.phase === 'startup-proxy-resumed').length, 1);
+  // Once programme audio has advanced, HTTP failures retain the same endpoint
+  // and the established 2s first retry rather than falling through to home.
+  h.run('streamHttpFailure(401, 1)'); await h.flush();
+  h.advance(1999); assert.equal(h.players.length, 2);
+  h.advance(1); assert.equal(h.players.length, 3);
+  assert.equal(h.players[2].url, h.players[1].url);
+  assert.equal(h.milestones.find(e => e.phase === 'http-retry-scheduled').retryDelayMs, 2000);
+});
+
+test('startup HTTP fallback never loops, skips earlier proxies and does not mistake a placeholder for programme audio', async () => {
+  const h = harness({ proxies: ['http://c2/', 'http://us/', 'http://us/', 'http://home/'] });
+  await h.run('streamPlay("http://us/?url=http%3A%2F%2Fstation%2Flive", "Station")');
+  h.aud.src = h.aud.currentSrc = 'data:audio/wav';
+  h.players[0].options.onPlay(); h.playFor(2000, 1);
+  h.run('streamHttpFailure(401, 1)'); await h.flush();
+  assert.deepEqual(h.players.map(p => new URL(p.url).hostname), ['us', 'home']);
+  h.run('streamHttpFailure(502, 1)'); await h.flush();
+  assert.equal(h.players.length, 2);
+  assert.equal(h.run('state.userPausedStream'), true);
+  assert.equal(h.run('streamIsActive()'), false);
+  assert.equal(h.milestones.findLast(e => e.phase === 'http-recovery-stopped').outcome, 'request-limit');
+});
+
+test('startup fallback shares the original 60s budget across HTTP requests, missing progress and teardown', async () => {
+  for (const delay of ['response', 'buffering', 'teardown']) {
+    const h = harness({ proxies: ['http://c2/', 'http://us/', 'http://home/'] });
+    await h.run('streamPlay("http://c2/?url=http%3A%2F%2Fstation%2Flive", "Station")');
+    h.advance(59000);
+    let finish;
+    if (delay === 'teardown') {
+      const player = h.players[0], stop = player.stop.bind(player);
+      player.stop = () => { stop(); return new Promise(resolve => {
+        finish = () => { player.stop = stop; resolve(); };
+      }); };
+    }
+    h.run('streamHttpFailure(502, 1)'); await h.flush();
+    assert.equal(h.players.length, delay === 'teardown' ? 1 : 2);
+    if (delay === 'buffering') h.players.at(-1).options.onPlay();
+    h.advance(999); assert.equal(h.run('state.userPausedStream'), false);
+    h.advance(1);
+    assert.equal(h.run('state.userPausedStream'), true, delay);
+    finish?.(); await h.flush();
+    assert.equal(h.run('streamIsActive()'), false);
+    assert.equal(h.players.length, delay === 'teardown' ? 1 : 2);
+    assert.equal(h.milestones.findLast(e => e.phase === 'http-recovery-stopped').outcome, 'deadline');
+  }
+  const h = harness({ proxies: ['http://c2/', 'http://us/'] });
+  await h.run('streamPlay("http://c2/?url=http%3A%2F%2Fstation%2Flive", "Station")');
+  h.advance(60000); h.run('streamHttpFailure(502, 1)'); await h.flush();
+  assert.equal(h.players.length, 1, 'A late first failure must not grant a fresh budget');
+  assert.equal(h.run('state.userPausedStream'), true);
+});
+
+test('startup proxy fallback is cancelled by pause, station selection or page teardown during cleanup', async () => {
+  for (const action of ['pause', 'station', 'unload']) {
+    const h = harness({ proxies: ['http://c2/', 'http://us/'] });
+    await h.run('streamPlay("http://c2/?url=http%3A%2F%2Fstation%2Flive", "Station")');
+    let finish;
+    const player = h.players[0], stop = player.stop.bind(player);
+    player.stop = () => { stop(); return new Promise(resolve => { finish = resolve; }); };
+    const lateFailure = h.run('streamHttpFailure');
+    lateFailure(502, 1); await h.flush();
+    let next;
+    if (action === 'pause') h.run('state.userPausedStream = true; streamStop()');
+    else if (action === 'station') next = h.run('streamPlay("http://other/live", "Next station")');
+    else h.run('streamPageUnloading = true');
+    // The extra streamStop is queued behind the already outstanding teardown.
+    player.stop = stop;
+    finish(); await h.flush(); await next;
+    lateFailure(502, 1); await h.flush();
+    assert.deepEqual(h.players.map(p => new URL(p.url).hostname), action === 'station' ? ['c2', 'other'] : ['c2']);
+    assert.equal(h.milestones.some(e => e.phase === 'startup-proxy-start'), false);
+    if (action === 'station') assert.equal(h.run('state.userPausedStream'), false);
+  }
+});
+
+test('startup fallback leaves direct streams, unconfigured proxies and non-HTTP failures alone', async () => {
+  for (const url of ['http://station/live', 'http://other/?url=http%3A%2F%2Fstation%2Flive',
+    'http://home/?url=http%3A%2F%2Fstation%2Flive']) {
+    const h = harness({ proxies: ['http://c2/', 'http://us/', 'http://home/'] });
+    await h.run(`streamPlay(${JSON.stringify(url)}, "Station")`);
+    h.run('streamHttpFailure(502, 1)'); await h.flush();
+    assert.equal(h.players.length, 1);
+    assert.equal(h.run('state.userPausedStream'), true);
+    assert.equal(h.milestones.findLast(e => e.phase === 'http-recovery-stopped').outcome, 'not-started');
+  }
+  const h = harness({ proxies: ['http://c2/', 'http://us/'] });
+  await h.run('streamPlay("http://c2/?url=http%3A%2F%2Fstation%2Flive", "Station")');
+  h.players[0].options.onError('Network fetch failed', new TypeError('fetch failed')); await h.flush();
+  assert.equal(h.players.length, 1);
+  assert.equal(h.run('state.userPausedStream'), false);
+  h.players[0].options.onError('Autoplay refused', { name: 'NotAllowedError' }); await h.flush();
+  assert.equal(h.players.length, 1);
+  assert.equal(h.run('state.userPausedStream'), true);
 });

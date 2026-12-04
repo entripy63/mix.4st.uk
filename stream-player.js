@@ -669,6 +669,10 @@ async function streamPlay(url, displayText) {
   if (!ownsPlayback()) return;
   playbackDiagnostics.milestone('stop-previous-end', { attempt });
   let started = false, played = false, usedRestart = false, replacing = false;
+  // Only an initial HTTP failure activates fallback; all later proxy attempts
+  // share the original startup's budget, including teardown and buffering.
+  const startupAt = performance.now();
+  let startupFallback = null;
   let httpRecovery = null;
   const httpRetryDelays = [2000, 5000, 10000, 20000, 20000];
   let starvationAt = null, healthyAt = null, replacementDeadline = null, interruptionAt = null;
@@ -684,6 +688,9 @@ async function streamPlay(url, displayText) {
   const recoveryPending = () => replacing || libraryRecovery || replacementDeadline !== null || httpRecovery && !httpRecovery.resumed;
   const allowRecovery = (required = recoveryPending()) => {
     if (!ownsPlayback()) return false;
+    if (startupFallback && !played && performance.now() >= startupAt + 60000) {
+      stopHttpRecovery('deadline', startupFallback.status); return false;
+    }
     if (!required) return true;
     const now = performance.now();
     if (episodeAt !== null && now >= episodeAt + 120000) {
@@ -714,7 +721,7 @@ async function streamPlay(url, displayText) {
   };
 
   // Enable ICY metadata support on the proxy
-  const icyUrl = url.includes('?') ? url + '&icy=1' : url + '?icy=1';
+  let icyUrl = url.includes('?') ? url + '&icy=1' : url + '?icy=1';
   playbackDiagnostics.watchStream(icyUrl, attempt);
 
   const stopPlayback = () => {
@@ -735,6 +742,7 @@ async function streamPlay(url, displayText) {
     streamRateControl.prepare();
     playbackToast = streamStartupFeedback.show(reconnecting ? 'Reconnecting…' : 'Connecting to stream…');
     let playerStopped = false;
+    const playerUrl = url;
     const player = streamPlayer = new IcecastMetadataPlayer(icyUrl, {
       audioElement: aud,
       metadataTypes: ['icy'],
@@ -776,7 +784,7 @@ async function streamPlay(url, displayText) {
       onStop: () => {
         playerStopped = true;
         if (streamPlayer !== player || !ownsPlayback()) return;
-        if (!replacing && (!httpRecovery || httpRecovery.resumed)) {
+        if (!replacing && !startupFallback && (!httpRecovery || httpRecovery.resumed)) {
           clearInterval(streamRecoveryTimer); streamRecoveryTimer = null;
           streamRecoveryEvents?.abort(); streamRecoveryEvents = null;
         }
@@ -794,7 +802,7 @@ async function streamPlay(url, displayText) {
             category: isHttpError ? 'http' : isNetworkError ? 'network' : error?.name === 'NotAllowedError' ? 'autoplay' : 'decoder',
             priority: isNetworkError ? 0 : 1,
             attempt, errorName: error?.name || null, httpStatus,
-            source: url
+            source: playerUrl
           });
           // Preserve old diagnostic evidence without changing the current owner.
           if (playerStopped || streamPlayer !== player || !ownsPlayback()) return;
@@ -845,10 +853,11 @@ async function streamPlay(url, displayText) {
     playbackDiagnostics.problem(reason, { attempt, priority: 2, persistent: true, source: url });
     stopPlayback();
   };
-  const stopHttpRecovery = (outcome, httpStatus = httpRecovery?.status) => {
+  const stopHttpRecovery = (outcome, httpStatus = httpRecovery?.status ?? startupFallback?.status) => {
     playbackDiagnostics.milestone('http-recovery-stopped', {
-      attempt, httpStatus, retryCount: httpRecovery?.count ?? 0,
-      recoveryMs: httpRecovery ? performance.now() - httpRecovery.start : 0, ...episodeDetails(), outcome
+      attempt, httpStatus, retryCount: httpRecovery?.count ?? startupFallback?.count ?? 0,
+      recoveryMs: httpRecovery ? performance.now() - httpRecovery.start
+        : startupFallback ? performance.now() - startupAt : 0, ...episodeDetails(), outcome
     });
     playbackDiagnostics.problem('http-recovery-failed', {
       attempt, category: 'http', httpStatus, priority: 2, persistent: true, source: url
@@ -858,7 +867,31 @@ async function streamPlay(url, displayText) {
   const recoverHttp = (player, httpStatus) => {
     if (replacing) return;
     const now = performance.now();
-    if (!played) { stopHttpRecovery('not-started', httpStatus); return; }
+    if (!played) {
+      if (!(httpStatus >= 400 && httpStatus <= 599)) { stopHttpRecovery('not-started', httpStatus); return; }
+      if (!startupFallback) {
+        const upstream = unwrapProxiedUrl(url);
+        const candidates = upstream ? [...new Set(getProxyUrls(upstream))] : [];
+        const current = new URL(url);
+        const index = candidates.findIndex(candidate => {
+          const proxy = new URL(candidate);
+          return proxy.origin === current.origin && proxy.pathname === current.pathname;
+        });
+        if (index < 0 || index === candidates.length - 1) { stopHttpRecovery('not-started', httpStatus); return; }
+        startupFallback = { urls: candidates.slice(index + 1), count: 0, status: httpStatus };
+      }
+      startupFallback.status = httpStatus;
+      if (!allowRecovery(true)) return;
+      const nextUrl = startupFallback.urls.shift();
+      if (!nextUrl) { stopHttpRecovery('request-limit', httpStatus); return; }
+      startupFallback.count++;
+      streamHttpRecovering = true;
+      playbackDiagnostics.milestone('startup-proxy-fallback', {
+        attempt, httpStatus, retryCount: startupFallback.count, remainingMs: startupAt + 60000 - now
+      });
+      replacePlayer(player, false, false, nextUrl);
+      return;
+    }
     beginEpisode(now);
     if (!allowRecovery(true)) return;
     if (!httpRecovery) {
@@ -883,7 +916,7 @@ async function streamPlay(url, displayText) {
     // The existing watchdog owns the delay, cancellation and absolute deadline.
     replacePlayer(player, true, true);
   };
-  const replacePlayer = async (player, reconnecting = false, waitForHttp = false) => {
+  const replacePlayer = async (player, reconnecting = false, waitForHttp = false, startupUrl = null) => {
     if (replacing || !ownsPlayback() || streamPlayer !== player) return;
     if (!allowRecovery(true)) return;
     replacing = true;
@@ -893,10 +926,19 @@ async function streamPlay(url, displayText) {
     streamRateControl.stop(true);
     try {
       await detachStreamPlayer(player);
-      if (streamPlayer === player && allowRecovery(true) && !waitForHttp) startPlayer(reconnecting);
+      if (streamPlayer === player && allowRecovery(true) && !waitForHttp) {
+        if (startupUrl) {
+          url = startupUrl;
+          icyUrl = url.includes('?') ? url + '&icy=1' : url + '?icy=1';
+          setCurrentStream(url, displayText, state.streamM3u);
+          playbackDiagnostics.watchStream(icyUrl, attempt);
+          playbackDiagnostics.milestone('startup-proxy-start', { attempt, retryCount: startupFallback.count });
+        }
+        startPlayer(reconnecting);
+      }
     } catch (error) {
       if (ownsPlayback()) {
-        if (httpRecovery) stopHttpRecovery('restart-failed');
+        if (httpRecovery || startupFallback) stopHttpRecovery('restart-failed');
         else stopRecovery('restart-failed');
       }
     } finally { replacing = false; }
@@ -1010,6 +1052,13 @@ async function streamPlay(url, displayText) {
       }
       if (aud.readyState >= 3) {
         started = played = true;
+        if (startupFallback) {
+          playbackDiagnostics.milestone('startup-proxy-resumed', {
+            attempt, retryCount: startupFallback.count, recoveryMs: now - startupAt, bufferSeconds: reserve
+          });
+          startupFallback = null;
+          streamHttpRecovering = false;
+        }
         if (httpRecovery && !httpRecovery.resumed) {
           httpRecovery.resumed = true;
           streamHttpRecovering = false;

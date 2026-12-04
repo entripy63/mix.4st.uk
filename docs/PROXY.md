@@ -20,6 +20,12 @@ configured proxy for raw-IP streams, after reload. It does not change named-URL
 routing or provide a general override. No broader browser override is implemented.
 The `backupUrl` fields are manual recovery references, not automatic failover.
 
+Station resolution probes proxies in order. Restoring a still-configured saved
+URL initially reuses its route. If an actual playback request returns HTTP
+4xx/5xx before programme audio advances, startup fallback can try later configured
+proxies for the same upstream within one bounded budget; it does not change
+established-playback recovery. See [startup HTTP fallback](STREAM-RECOVERY.md#http-failure-before-programme-playback).
+
 ### Original production architecture and trial history
 
 The descriptions below record the original fetch-only Cloudflare/Deno pipeline

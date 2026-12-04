@@ -35,7 +35,14 @@ test('diagnostic export preserves rate events unchanged when within budget and d
     { sequence: 10, ms: 90, type: 'reserve-refinement-qualified', applied: false }
   ];
   const { api } = capture({ rateEvents, discardedEvents: 7 });
+  for (const phase of ['startup-proxy-fallback', 'startup-proxy-start', 'startup-proxy-resumed']) {
+    api.milestone(phase, { httpStatus: 502, retryCount: 1 });
+  }
   const result = plain(api.report());
+  assert.deepEqual(result.transitions.map(event => event.type), [
+    'startup-proxy-fallback', 'startup-proxy-start', 'startup-proxy-resumed'
+  ]);
+  assert.ok(result.transitions.every(event => event.httpStatus === 502 && event.retryCount === 1));
   assert.deepEqual(result.rateControl.events, rateEvents);
   assert.equal(result.rateControl.timeOrigin, 123456);
   assert.equal(result.rateControl.controllerDiscardedEvents, 7);
