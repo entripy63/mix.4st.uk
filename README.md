@@ -118,6 +118,10 @@ negative excursions returning within thirty seconds, with matching one-minute
 flanks, are omitted without inventing samples. The estimator fits accepted
 observations directly, without display averaging. Supported same-station retries
 and owned buffer resets now retain confirmed history with independent levels and clock origins.
+Successive owned buffer replacements also retain it when a failed replacement
+has not yet selected its MSE backend; an empty backend outside an existing
+automatic replacement gap does not qualify. Each attempt restarts readiness
+without renewing the gap's original start or counting downtime as observations.
 Missing-input gaps retain evidence provisionally for at most 120s, without
 renewing that deadline on repeated samples. Validated resumption, a 60s named-event
 quarantine, normal lookahead and one newly confirmed minute are required before

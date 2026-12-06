@@ -1515,7 +1515,7 @@ for (const mode of ['compensate', 'correct']) test(`actual estimator and actuato
   expect(after.nominalRate).toBeCloseTo(.9998, 9);
 });
 
-for (const nominal of [-200, 0]) for (const kind of ['buffered', 'reset']) {
+for (const nominal of [-200, 0]) for (const kind of ['buffered', 'reset', 'loading replacements']) {
   test(`mature amber history survives ${kind} interruption at ${nominal}ppm without cold settling`, async ({ page }, testInfo) => {
     test.setTimeout(90000);
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
@@ -1551,26 +1551,45 @@ for (const nominal of [-200, 0]) for (const kind of ['buffered', 'reset']) {
     expect(missing.available).toBe(false); expect(missing.supportedGap).toBe(true);
     expect(missing.continuity).toBe(before.continuity);
     await page.evaluate(kind => {
-      reserveView.interrupt(kind === 'reset' ? 'buffer-reset' : 'retry');
+      reserveView.interrupt(kind === 'buffered' ? 'retry' : 'buffer-reset');
       fixture.modelReserve = fixture.reserve - 2;
       fixture.modelMedia = fixture.time; fixture.modelAt = performance.now();
-      if (kind === 'reset') {
+      if (kind !== 'buffered') {
         fixture.paused = true; aud.dispatchEvent(new Event('pause'));
         fixture.source = 'data:startup-placeholder'; fixture.modelMedia = 0;
         aud.dispatchEvent(new Event('emptied'));
         fixture.rate = 1; aud.dispatchEvent(new Event('ratechange')); // Browser default on loading a new clock.
+        if (kind === 'loading replacements') fixture.backend = '';
         streamPlayer = { state: 'playing', get playbackMethod() { return fixture.backend; } };
+        if (kind === 'loading replacements') reserveView.interrupt('buffer-reset'); // Permission not consumed yet.
         aud.dispatchEvent(new Event('loadstart'));
       }
     }, kind);
     await page.clock.runFor(30000);
-    expect((await page.evaluate(() => reserveView.estimate('amber'))).available).toBe(false);
+    const loading = await page.evaluate(() => reserveView.estimate('amber'));
+    expect(loading.available).toBe(false);
+    expect(loading.continuity).toBe(before.continuity);
+    if (kind === 'loading replacements') {
+      await page.evaluate(() => {
+        reserveView.interrupt('buffer-reset'); // Sampler has now admitted the failed loading player.
+        aud.dispatchEvent(new Event('emptied'));
+        streamPlayer = { state: 'playing', get playbackMethod() { return fixture.backend; } };
+        aud.dispatchEvent(new Event('loadstart'));
+      });
+      await page.clock.runFor(15000);
+      const retry = await page.evaluate(() => reserveView.estimate());
+      expect(retry.available).toBe(false); expect(retry.supportedGap).toBe(true);
+      expect(retry.continuity).toBe(before.continuity);
+      expect(retry.interruption.ageSeconds).toBeGreaterThan(40); // Replacements cannot slide the gap start.
+    }
     await page.evaluate(kind => {
-      fixture.modelReserve = 27; fixture.modelMedia = kind === 'reset' ? 2 : fixture.time;
+      fixture.modelReserve = kind === 'loading replacements' ? 170 : 27;
+      fixture.modelMedia = kind === 'buffered' ? fixture.time : 2;
       fixture.modelAt = performance.now(); fixture.rate = .9995;
       fixture.recovery = { enabled: true, mode: 'recovery', baselinePpm: 0, reference: 30, entryThreshold: 28 };
       reserveView.rateChange(); aud.dispatchEvent(new Event('ratechange'));
-      fixture.source = kind === 'reset' ? 'blob:replacement' : fixture.source;
+      fixture.backend = 'mediasource';
+      fixture.source = kind === 'buffered' ? fixture.source : 'blob:replacement';
       fixture.paused = false; fixture.appending = true;
       aud.dispatchEvent(new Event('playing'));
     }, kind);
@@ -1604,7 +1623,7 @@ for (const nominal of [-200, 0]) for (const kind of ['buffered', 'reset']) {
   });
 }
 
-for (const fault of ['missing', 'frozen', 'retry', 'replacement']) {
+for (const fault of ['missing', 'frozen', 'retry', 'replacement', 'loading replacement']) {
   test(`retained resumption discards candidate input after ${fault} during readiness`, async ({ page }) => {
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
     await page.evaluate(() => {
@@ -1627,13 +1646,25 @@ for (const fault of ['missing', 'frozen', 'retry', 'replacement']) {
         streamPlayer = { state: 'playing', playbackMethod: 'mediasource' };
         fixture.frozen = fixture.time;
       }
+      if (fault === 'loading replacement') {
+        fixture.backend = '';
+        reserveView.interrupt('buffer-reset');
+        fixture.paused = true; aud.dispatchEvent(new Event('pause'));
+        fixture.source = 'data:placeholder'; aud.dispatchEvent(new Event('emptied'));
+        streamPlayer = { state: 'playing', get playbackMethod() { return fixture.backend; } };
+        aud.dispatchEvent(new Event('loadstart'));
+      }
     }, fault);
     await page.clock.runFor(15000);
     const interrupted = await page.evaluate(() => reserveView.estimate());
     expect(interrupted.available).toBe(false);
     expect(interrupted.supportedGap).toBe(true);
     expect(interrupted.continuity).toBe(before.continuity);
-    await page.evaluate(() => { fixture.missing = false; delete fixture.frozen; });
+    await page.evaluate(() => {
+      fixture.missing = false; delete fixture.frozen;
+      fixture.backend = 'mediasource'; fixture.paused = false;
+      if (fixture.source === 'data:placeholder') fixture.source = 'blob:resumed';
+    });
     await page.clock.runFor(240000);
     // Failed priming cannot turn into confirmed fresh support four minutes later.
     expect((await page.evaluate(() => reserveView.estimate())).available).toBe(false);
@@ -1642,6 +1673,43 @@ for (const fault of ['missing', 'frozen', 'retry', 'replacement']) {
     expect(resumed.available).toBe(true);
     expect(resumed.continuity).toBe(before.continuity);
     expect(resumed.remainingCorrectionPpm).toBeCloseTo(-200, 3);
+  });
+}
+
+for (const fault of ['no gap', 'unnamed gap', 'user pause', 'seek', 'station', 'unowned player', 'unsupported backend', 'retry']) {
+  test(`loading replacement retention still rejects ${fault}`, async ({ page }) => {
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+    await page.evaluate(() => {
+      fixture.rate = 1;
+      Object.defineProperty(fixture, 'time', { get: () => 100 + performance.now() / 1000 });
+      Object.defineProperty(fixture, 'ranges', { get: () => [[0, fixture.time + 30 - performance.now() / 5000000]] });
+    });
+    await page.clock.runFor(1800000);
+    const before = await page.evaluate(() => reserveView.estimate());
+    expect(before.available).toBe(true);
+    if (fault === 'unnamed gap') {
+      await page.evaluate(() => { fixture.autoAppends = false; });
+      await page.clock.runFor(20000);
+    } else if (fault !== 'no gap') {
+      await page.evaluate(() => {
+        reserveView.interrupt('buffer-reset');
+        streamPlayer = { state: 'playing', get playbackMethod() { return fixture.backend; } };
+      });
+      await page.clock.runFor(5000); // Consume the initial allowPlayer permission.
+    }
+    await page.evaluate(fault => {
+      fixture.backend = '';
+      if (fault === 'user pause') state.userPausedStream = true;
+      if (fault === 'seek') aud.seeking = true;
+      if (fault === 'station') state.streamUrl = 'https://example.invalid/other';
+      if (fault === 'unowned player') streamPlayer = { state: 'loading', playbackMethod: '' };
+      if (fault === 'unsupported backend') fixture.backend = 'webaudio';
+      reserveView.interrupt(fault === 'retry' ? 'retry' : 'buffer-reset');
+    }, fault);
+    const rejected = await page.evaluate(() => reserveView.estimate());
+    expect(rejected.available).toBe(false);
+    expect(rejected.supportedGap).toBe(false);
+    expect(rejected.continuity).not.toBe(before.continuity);
   });
 }
 

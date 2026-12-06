@@ -52,7 +52,11 @@ const reserveView = (() => {
   function interruptAnalysis(reason = 'source-or-media-state') {
     if (['retry', 'buffer-reset'].includes(reason) && hasPlayed && currentStation() === station
       && !state.userPausedStream && !aud.seeking && !aud.srcObject
-      && streamPlayer?.playbackMethod === 'mediasource') {
+      && (streamPlayer?.playbackMethod === 'mediasource'
+        // A failed owned replacement can be replaced again before MSE exists.
+        || reason === 'buffer-reset' && streamPlayer && !streamPlayer.playbackMethod
+          && Object.values(gaps).some(gap => gap?.named && gap.automaticPause
+            && (streamPlayer === analysisPlayer || gap.allowPlayer)))) {
       for (const name of Object.keys(analyses)) beginGap(name, reason, true, reason === 'buffer-reset' && 'player');
     } else {
       for (const [name, analysis] of Object.entries(analyses)) { analysis.reset(false, reason); gaps[name] = null; }
