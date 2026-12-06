@@ -89,9 +89,15 @@ contribute to ppm scaling when in view. The checkbox choice is retained, and the
 Remaining correction headline stays visible with its normal fresh/previous indication.
 It is not the absolute balance target. Collection continues with the panel or
 trace hidden; unavailable/relearning periods leave gaps instead of plotting the
-remembered previous readout. Display and refinement share a growing six-hour
+remembered previous readout. Display and refinement share a growing four-hour
 estimate; there is no separate Trend window control. Earlier estimates are not
 rewritten. History shares the existing age/count bounds and station/reload reset.
+For extended testing, `reserveView.averagingHours()` reads the shared window;
+`reserveView.averagingHours(6)` changes it for this tab (numeric 2, 3, 4 or 6).
+Reload restores four hours. Increasing cannot recover discarded history.
+A change clears unfinished refinement settling/approval, not learned correction,
+reserve references or recovery. Saved graph points keep their original window;
+the slope traces break at changes rather than joining unlike estimates.
 Dashed blue **Rate imbalance** records the same
 estimate's absolute balance target relative to 1×, independently of applied
 correction. For example, −200ppm imbalance with a −100ppm learned baseline
@@ -127,15 +133,15 @@ renewing that deadline on repeated samples. Validated resumption, a 60s named-ev
 quarantine, normal lookahead and one newly confirmed minute are required before
 reuse. No outage/refill samples or made-up gap data enter the fit. Deliberate
 pause/stop, unowned source changes and unexplained clock/rate faults still clear it.
-History ages during outages and expires after six real hours. Small/noisy
+History ages during outages and expires after four real hours by default. Small/noisy
 discontinuities can be missed; patient averaging can lag a genuine slope change.
 At least ten minutes of within-section support are required from a fresh start.
-The shared estimate caps retained history at six hours. Reserve low collection
+The shared estimate caps retained history at the selected averaging window. Reserve low collection
 continues while hidden; graph controls do not change the estimate.
 
 Refinement decides once at successful recovery
 completion from settled, baseline-normalized Remaining correction. It requests
-amber/growing history capped at six hours independently of graph controls,
+amber/growing history capped at four hours by default independently of graph controls,
 requires at least thirty observed minutes and twenty-three supported minutes
 across a twenty-nine-minute envelope in the last thirty minutes, within a 50ppm
 range, and applies 100/50/25ppm steps for
@@ -177,7 +183,7 @@ of a trace crossing either scale edge, rather than dropping the whole connecting
 line. Both reserve traces are cropped to the plot; out-of-range values are not
 flattened onto its edges. Missing data, source/reset boundaries and interruptions
 still break the line; the rate trace and all measurements are unchanged.
-Display ranges do not change the six-hour estimate or rate control.
+Display ranges do not change the shared estimate or rate control.
 Both axes share six horizontal intervals; Auto
 rounds up in six-second increments. **Rate scale**
 selects a fixed ±150, ±300, ±600 or ±900ppm range around zero, or **Auto** (default).
@@ -224,7 +230,7 @@ button opens fit details and explanations without using permanent panel height;
 click/tap or keyboard activation opens it, and Close, Escape or clicking outside
 closes it. Current values and clipping/availability warnings remain visible.
 The displayed estimates and automatic refinement use growing confirmed history
-capped at six hours; History changes only the plotted timespan. Reserve slope
+capped at four hours by default; History changes only the plotted timespan. Reserve slope
 is shown in seconds/hour. The main **Remaining correction** readout shows the estimated
 additional rate change from the normal learned baseline while recovery is enabled
 (otherwise the fitted element rate), approaching zero when
@@ -233,7 +239,7 @@ target** relative to 1×. For example, −200ppm applied with a −217.8ppm bala
 target leaves −17.8ppm remaining. Negative remaining correction means slower,
 positive means faster; neither estimate adds a reserve-rebuilding margin.
 The actuator's absolute `nominalRate` contract is unchanged. Locally, estimation
-requires at least ten minutes of confirmed within-section support, not six hours
+requires at least ten minutes of confirmed within-section support, not four hours
 of waiting. A joint slope with independent section levels retains history through
 confirmed steps and known rate ramps without deriving slope from step amplitudes.
 Supported automatic same-station interruptions retain confirmed history only
@@ -296,7 +302,7 @@ Back/forward buttons
 move by half the selected History span, plus **Latest** to resume following.
 Browsing holds a fixed historical window while sampling continues. Changing
 History while browsing zooms around the window's centre; in Latest mode it keeps
-the right edge at now. The readouts above the graph and the shared six-hour
+the right edge at now. The readouts above the graph and the shared
 estimate remain live. Navigation stops at the oldest retained sample; expiry or a
 larger span can shift the window to fit available history. Reaching now resumes
 Latest mode.

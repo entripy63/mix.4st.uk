@@ -104,6 +104,34 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
     event(type) { aud.dispatchEvent(new Event(type)); } };
 }
 
+test('console averaging changes the shared window without changing playback or reserve ownership', async () => {
+  const h = harness({ host: 'm.4st.uk' }); await h.start();
+  h.run(`window.location = location; state.streamUrl = 'http://localhost/stream';
+    document.getElementById = () => ({ hidden: true, value: '1',
+    addEventListener() {}, querySelectorAll: () => [] });`);
+  h.run(fs.readFileSync(new URL('../../stream-reserve.js', import.meta.url), 'utf8'));
+  h.playFor(1200000, 10, 10);
+  assert.equal(h.run('reserveView.averagingHours()'), 4);
+  const before = h.status().recovery, writes = h.writes.length;
+  const fit = JSON.parse(h.run('JSON.stringify(reserveView.estimate())'));
+  assert.equal(fit.available, true, JSON.stringify(fit));
+  assert.equal(fit.windowMinutes, 240);
+  for (const hours of [6, 3, 2, 4]) {
+    assert.equal(h.run(`reserveView.averagingHours(${hours})`), hours);
+    const next = JSON.parse(h.run('JSON.stringify(reserveView.estimate())'));
+    assert.equal(next.windowMinutes, hours * 60);
+    assert.equal(next.continuity, fit.continuity);
+    assert.equal(next.observedMinutes, fit.observedMinutes);
+    assert.equal(next.nominalRate, fit.nominalRate);
+  }
+  for (const value of ['0', '5', 'Infinity', 'NaN', '"4"', 'null']) {
+    assert.throws(() => h.run(`reserveView.averagingHours(${value})`), /2, 3, 4 or 6/);
+    assert.equal(h.run('reserveView.averagingHours()'), 4);
+  }
+  assert.equal(h.writes.length, writes);
+  assert.deepEqual(h.status().recovery, before);
+});
+
 test('only m/p/t/f automatically enable recovery and refinement; unsupported playback stays untouched', async () => {
   for (const host of ['m.4st.uk', 'p.4st.uk', 't.4st.uk', 'f.4st.uk', 'mixes.4st.uk', 'player.4st.uk', 'localhost', 'm.4st.uk.invalid', 'f.4st.uk.invalid']) {
     const h = harness({ host });
@@ -586,6 +614,24 @@ async function provisionalHarness(baseline = 0, balancePpm = baseline - 200) {
   h.playFor(66000, 10); h.playFor(305000, 7); h.playFor(2100000, 7);
   return h;
 }
+
+test('changing the averaging window discards old settling and provisional approval but not recovery', async () => {
+  for (const unavailable of [false, true]) {
+    const h = await provisionalHarness();
+    assert.ok(h.status().recovery.provisionalQualification);
+    const reference = h.status().recovery.reference;
+    h.run(`provisionalInput = { windowMinutes: 240, available: ${!unavailable}, supportedGap: ${unavailable} }`);
+    h.playFor(5000, 7);
+    assert.equal(h.status().recovery.provisionalQualification, null);
+    assert.equal(h.status().recovery.mode, 'recovery');
+    assert.equal(h.status().recovery.reference, reference);
+    h.playFor(35000, 10);
+    const q = h.status().recovery.refinementQualification;
+    assert.equal(q.applied, false);
+    assert.equal(q.windowMinutes, 240);
+    assert.equal(Math.round(h.status().recovery.baselinePpm), 0);
+  }
+});
 
 test('opt-in reserve control acquires a median and uses patient absolute targets, never the estimator', async () => {
   const h = harness(); await h.start();

@@ -8,6 +8,22 @@ const point = (t, reserve, extra = {}) => ({ ms: t * 1000, receiptMs: (t + 4) * 
   media: 100 + t * .9998, reserve, rate: -200, context: 'first', ...extra });
 const close = (a, b, tolerance = 1e-7) => assert.ok(Math.abs(a - b) < tolerance, `${a} != ${b}`);
 
+test('four-hour history follows a reversal without waiting for six-hour history to turn', () => {
+  const recent = new Analysis(), longer = new Analysis();
+  assert.equal(recent.maxMinutes, 240);
+  longer.maxMinutes = 360;
+  for (let t = 0; t <= 7 * 3600; t += 5) {
+    const reserve = 32 - Math.min(t, 3 * 3600) * .0002 + Math.max(0, t - 3 * 3600) * .00005;
+    for (const a of [recent, longer]) a.push(point(t, reserve, { media: 100 + t, rate: 0 }));
+  }
+  close((recent.estimate().nominalRate - 1) * 1e6, 50, 1e-5);
+  assert.ok((longer.estimate().nominalRate - 1) * 1e6 < 0);
+  recent.interrupt(7 * 3600000, 'retry');
+  const expired = recent.estimate(undefined, 11 * 3600000 + 1);
+  assert.equal(expired.available, false);
+  assert.equal(expired.retainedHistory.samples, 0);
+});
+
 test('mature joint slopes survive unequal steps and known recovery ramps, including a coincident step', () => {
   for (const nominal of [-200, 0, 70]) for (const clockFactor of [1, 1.00018]) {
     const a = new Analysis();
@@ -374,5 +390,5 @@ test('a flat noisy level followed by a step does not manufacture depletion; stor
     }
   }
   assert.ok(a.pending.length <= 61); // Five minutes at the five-second cadence.
-  assert.ok(a.clean.length <= 4321);
+  assert.ok(a.clean.length <= 2881);
 });

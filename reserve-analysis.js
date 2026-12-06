@@ -1,7 +1,7 @@
 // Passive, fixed-lag reserve analysis. Observation and receipt clocks are ms;
 // reserve/media are seconds. No playback, DOM, timers, storage or network access.
 class ReserveAnalysis {
-  constructor() { this.reset(); }
+  constructor() { this.maxMinutes = 240; this.reset(); }
 
   reset(retain = false, reason = 'reset') {
     this.pending = [];
@@ -29,7 +29,7 @@ class ReserveAnalysis {
   }
 
   prune(now) {
-    while (this.clean.length && this.clean[0].ms < now - 360 * 60000) this.clean.shift();
+    while (this.clean.length && this.clean[0].ms < now - this.maxMinutes * 60000) this.clean.shift();
   }
 
   static median(values) {
@@ -176,7 +176,7 @@ class ReserveAnalysis {
     return output;
   }
 
-  estimate(minutes = 30, now = this.last?.receiptMs ?? this.retained?.since ?? 0) {
+  estimate(minutes = this.maxMinutes, now = this.last?.receiptMs ?? this.retained?.since ?? 0) {
     this.prune(now);
     const retainedHistory = this.retained && { ...this.retained,
       ageSeconds: (now - this.retained.since) / 1000, samples: this.clean.length };

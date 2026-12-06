@@ -131,7 +131,7 @@ fitted element rate as before. The measured reserve slope is unchanged.
 start a new section but retain supported normalized history. A previous display retains its original
 correction/reference rather than being rebased from stale evidence. Automatic
 refinement now uses this same normalized calculation at recovery completion,
-with a fixed amber source and growing/up-to-six-hour history independent
+with a fixed amber source and growing/up-to-four-hour history by default, independent
 of display controls, as described below.
 
 The value describes balance, not a recovery instruction.
@@ -168,14 +168,14 @@ running pages or enable learning merely because recovery is already enabled.
 Decide once at successful recovery
 completion using fresh, settled **normalized Remaining correction**, replacing the
 separate pre-entry direction snapshot/veto. The automatic estimate uses amber
-pre-append low and growing history capped at six hours, through the shared
-`reserveView.estimate('amber')` calculation. The display now uses the same fixed
-six-hour cap, with no separate Trend window control. The graph's visibility,
+pre-append low and growing history capped at four hours by default, through the shared
+`reserveView.estimate('amber')` calculation. The display uses the same
+cap, with no separate Trend window control. The graph's visibility,
 trace checkboxes, diagnostic source override and historical view cannot change learning.
 
 The shared estimate fits one
 normalized slope with a free level for each accepted section. Confirmed level-only
-steps and known controller rate changes retain mature history, capped at six hours.
+steps and known controller rate changes retain mature history within the selected window.
 Actual rate writes are recorded synchronously in the media clock, including ramps;
 normalization integrates d(media)/actualRate rather than substituting wall time.
 Confirmed history also survives
@@ -525,11 +525,11 @@ streamRateControl.report()
 ## Reserve estimate and explicit compensation
 
 `estimate()` is read-only and does not require arming. It returns the reserve
-view's shared six-hour-capped estimate, independently of the chart's
+view's shared four-hour-capped estimate by default, independently of the chart's
 History window or whether Reserve is visible. It returns `available: false` with
 a reason until at least ten minutes of confirmed within-section MSE support
 are available. Supported interruptions can reuse older support after the fresh
-resumption gates above. The fit grows up to six hours; shorter observed tails
+resumption gates above. The fit grows up to the selected window; shorter observed tails
 are allowed after the ten-minute minimum. Reloads start with no history.
 
 ### One Reserve low estimate source
@@ -546,7 +546,7 @@ not the later five-second sample clock. Missing fresh append observations make
 the amber estimate unavailable and break its continuous fitting tail; there is
 no fallback to current reserve or held amber measurement. The estimate uses the
 experimental joint slope/free-section-level fit, ten-minute supported minimum,
-fixed six-hour cap and playback-continuity guards. A one-minute two-sided
+shared averaging cap and playback-continuity guards. A one-minute two-sided
 median/MAD level/impulse gate (factor four, 0.25s floor) quarantines ±30s, with a
 180s receipt hold before publishing, with an explicit unpublished-dependency barrier.
 Missing data and interruptions discard pending tails; only supported same-station
@@ -594,8 +594,17 @@ names the most recent hard-clear cause, not a current health assessment.
 Old endpoint-delta
 and minute-median count/scatter fields are removed. Delay is explicit: an available
 estimate describes confirmed evidence, not the still-unconfirmed last three minutes.
-The single six-hour cap offers patient growing history across accepted sections.
-The window is no longer configurable in the UI or the reserve-view estimate API;
+The default four-hour cap offers patient growing history across accepted sections.
+For extended testing, `reserveView.averagingHours()` reads the current hours;
+`reserveView.averagingHours(6)` selects a numeric 2, 3, 4 or 6 hours for this tab.
+It changes both display/refinement fitting and analysis retention, not graph History.
+Reducing the window prunes older analysis immediately; increasing cannot restore it.
+Changing the window clears unfinished refinement settling and provisional approval,
+but preserves learned correction, reserve references, recovery and playback.
+Saved graph estimates retain their original window labels, with a trace break at changes.
+There is no persistence or UI control; reload restores four hours. Re-selecting
+the same window is a no-op. All recovery/refinement qualification safeguards remain unchanged.
+The reserve-view estimate API stays read-only;
 `reserveView.estimate(source)` accepts only the optional explicit source `'amber'`.
 A growing fit can lag a recent direction change even while numerically stable;
 the settling test does not remove this limitation.

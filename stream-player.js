@@ -230,7 +230,7 @@ const streamRateControl = (() => {
     const previous = recovery.estimate;
     recovery.estimate = basis;
     if (basis.continuity === undefined || !basis.available && !basis.supportedGap
-      || previous && ['continuity', 'source', 'correctionBaseRate'].some(key => basis[key] !== previous[key])) {
+      || previous && ['continuity', 'source', 'correctionBaseRate', 'windowMinutes'].some(key => basis[key] !== previous[key])) {
       recovery.estimates = [];
       clearProvisional('evidence-invalidated');
     }
@@ -263,7 +263,7 @@ const streamRateControl = (() => {
       if (end <= start) continue;
       supportedMs += end - start; supportStart ??= start; supportEnd = end;
     }
-    const result = { ms: now, source: 'amber', windowMinutes: 360, applied: false,
+    const result = { ms: now, source: 'amber', windowMinutes: basis?.windowMinutes, applied: false,
       requestedStepPpm: 0, appliedStepPpm: 0, baselinePpm: (recovery.baseline - 1) * 1e6 };
     if (!basis?.available) return { ...result, reason: 'estimate-unavailable', detail: basis?.reason };
     const values = [...updates.map(p => p.ppm), basis.remainingCorrectionPpm];
@@ -299,7 +299,7 @@ const streamRateControl = (() => {
     const cached = recovery.provisional;
     if (cached && (now > cached.ms + 600000
       || cached.baselinePpm !== (recovery.baseline - 1) * 1e6
-      || ['continuity', 'source', 'correctionBaseRate'].some(key => cached[key] !== basis[key]))) {
+      || ['continuity', 'source', 'correctionBaseRate', 'windowMinutes'].some(key => cached[key] !== basis[key]))) {
       clearProvisional(now > cached.ms + 600000 ? 'expired' : 'evidence-invalidated');
     }
     const due = now >= recovery.nextProvisional;

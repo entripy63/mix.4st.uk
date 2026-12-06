@@ -891,7 +891,7 @@ test('collects offscreen, breaks late observations and resets on station change'
   expect(await page.locator('.reserve-append').getAttribute('d')).not.toContain('L');
 });
 
-test('seven-day history retains old observations without changing the six-hour estimate', async ({ page }) => {
+test('seven-day history retains old observations without changing the four-hour estimate', async ({ page }) => {
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.evaluate(() => {
     reserveView.show(false); fixture.ranges = [[90, 137]];
@@ -920,7 +920,7 @@ test('seven-day history retains old observations without changing the six-hour e
   await page.clock.runFor(5000);
   await expect(page.locator('#reserveStatus')).not.toContainText('clipped');
   await expect(page.locator('#reserveNow')).toHaveText('6.000 s');
-  expect((await page.evaluate(() => reserveView.estimate())).windowMinutes).toBe(360);
+  expect((await page.evaluate(() => reserveView.estimate())).windowMinutes).toBe(240);
   await expect(page.locator('#reserveStatus')).toHaveText('');
   expect(await page.evaluate(() => ({ rate: aud.playbackRate, paused: aud.paused })))
     .toEqual({ rate: .99985, paused: false });
@@ -1054,7 +1054,7 @@ test('Reserve low is the only plotted and estimated reserve, with no current-res
     .toEqual({ rate: .99985, paused: false });
 });
 
-test('correction history records shared six-hour estimates while hidden and preserves gaps', async ({ page }) => {
+test('correction history records shared four-hour estimates while hidden and preserves gaps', async ({ page }) => {
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.selectOption('#reserveHistory', '1');
   await page.evaluate(() => {
@@ -1092,11 +1092,11 @@ test('correction history records shared six-hour estimates while hidden and pres
   await page.getByRole('checkbox', { name: 'Remaining correction', exact: true }).check();
   await page.locator('#reserveGraph').focus();
   await page.keyboard.press('ArrowRight');
-  await expect(page.locator('#reserveInspect')).toContainText('remaining −120.0ppm (6h trend)');
+  await expect(page.locator('#reserveInspect')).toContainText('remaining −120.0ppm (4h trend)');
   const beforeHistoryChange = await page.evaluate(() => reserveView.estimate());
   await page.selectOption('#reserveHistory', '3');
   expect(await page.evaluate(() => reserveView.estimate())).toEqual(beforeHistoryChange);
-  expect((await page.evaluate(() => reserveView.estimate())).windowMinutes).toBe(360);
+  expect((await page.evaluate(() => reserveView.estimate())).windowMinutes).toBe(240);
   await page.clock.runFor(60000);
   expect((await page.locator('.reserve-correction').getAttribute('d')).match(/M/g)).toHaveLength(1);
   expect((await page.locator('.reserve-imbalance').getAttribute('d')).match(/M/g)).toHaveLength(1);
@@ -1116,6 +1116,14 @@ test('correction history records shared six-hour estimates while hidden and pres
   const fresh = await page.evaluate(() => reserveView.estimate());
   expect(fresh.available, fresh.reason).toBe(true);
   expect((await page.locator('.reserve-correction').getAttribute('d')).match(/M/g)).toHaveLength(2);
+  expect(await page.evaluate(() => reserveView.averagingHours(6))).toBe(6);
+  expect((await page.evaluate(() => reserveView.estimate())).windowMinutes).toBe(360);
+  await page.clock.runFor(65000);
+  await page.locator('#reserveGraph').focus(); await page.keyboard.press('ArrowRight');
+  await expect(page.locator('#reserveInspect')).toContainText('(6h trend)');
+  expect((await page.locator('.reserve-correction').getAttribute('d')).match(/M/g)).toHaveLength(3);
+  await page.keyboard.press('ArrowLeft'); await page.keyboard.press('ArrowLeft');
+  await expect(page.locator('#reserveInspect')).toContainText('(4h trend)');
   await page.evaluate(() => { state.streamUrl = 'https://example.invalid/new'; });
   await page.clock.runFor(5000);
   await expect(page.locator('.reserve-correction')).toHaveAttribute('d', '');
@@ -1541,7 +1549,7 @@ for (const nominal of [-200, 0]) for (const kind of ['buffered', 'reset', 'loadi
     await page.clock.runFor(4200000);
     const before = await page.evaluate(() => reserveView.estimate());
     expect(before).toEqual(await page.evaluate(() => reserveView.estimate('amber')));
-    expect(before.windowMinutes).toBe(360);
+    expect(before.windowMinutes).toBe(240);
     expect(before.available).toBe(true); expect(before.observedMinutes).toBeGreaterThan(60);
     expect(Math.abs(before.remainingCorrectionPpm - nominal)).toBeLessThan(25);
     // Amber can disappear before the native/library interruption notification.

@@ -525,7 +525,7 @@ sessions. Local preparation is not deployment or live endurance acceptance.
 
 Connection recovery and reserve recovery address different problems on different
 timescales. Baseline refinement is a third, slower path, enabled by automatic
-m/p/t/f startup and opt-in elsewhere. It uses the shared six-hour amber estimate,
+m/p/t/f startup and opt-in elsewhere. It uses the shared four-hour amber estimate by default,
 normalized to the normal learned baseline even during recovery, not the
 superseded pre-entry ten-minute amber direction veto.
 
@@ -573,7 +573,9 @@ provisional fallback described above. A reconnect-associated loss is not proof
 of clock drift. Known controller ramps are normalized using actual media-clock
 rate writes, and accepted sections have independent fitted levels. Outage/refill
 data never enter the fit. Display controls cannot change the fixed amber
-refinement source or its shared six-hour cap.
+refinement source or its shared averaging cap. The tab-local console override is
+documented in the rate-control guide; changing it invalidates unfinished
+settling and provisional approval, not learned correction or reserve recovery.
 
 Invalidating evidence does not mean discarding every accepted reference. The
 recovery mode and last actually applied correction survive applicable

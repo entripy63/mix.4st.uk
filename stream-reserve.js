@@ -219,6 +219,7 @@ const reserveView = (() => {
       const trend = estimate();
       rows.at(-1).correction = trend.available ? trend.remainingCorrectionPpm : null;
       rows.at(-1).imbalance = trend.available ? ppm(trend.nominalRate) : null;
+      rows.at(-1).windowMinutes = trend.windowMinutes;
       // Explicit memory and age bounds, even under repeated media events.
       while (rows.length && (rows[0].ms < now - 7 * DAY || rows.length > 126000)) rows.shift();
       if (rows.at(-1).eligible && reserve !== null) hasPlayed = true;
@@ -260,9 +261,22 @@ const reserveView = (() => {
     return null;
   }
 
+  function averagingHours(hours) {
+    if (hours === undefined) return analyses.amber.maxMinutes / 60;
+    if (![2, 3, 4, 6].includes(hours)) throw new RangeError('Averaging must be 2, 3, 4 or 6 hours.');
+    if (hours === averagingHours()) return hours;
+    for (const analysis of Object.values(analyses)) {
+      analysis.maxMinutes = hours * 60;
+      analysis.prune(performance.now());
+    }
+    lastEstimate = null;
+    render();
+    return hours;
+  }
+
   function estimate(estimateSource = 'amber') {
-    const minutes = 360;
     if (estimateSource !== 'amber') throw new Error('Reserve low is the only estimate source.');
+    const minutes = analyses[estimateSource].maxMinutes;
     const reason = observationReason();
     if (reason && !gaps[estimateSource] && currentStation() === station && hasPlayed
       && streamPlayer === analysisPlayer && aud.playbackRate === recordedRate && !aud.paused
@@ -448,7 +462,8 @@ const reserveView = (() => {
         if (row[key] == null || !row.running) { flush(); points.push(null); previous = null; continue; }
         if (previous && (row.segment !== previous.segment
           || row.ms - previous.ms > 15000
-          || ['correction', 'imbalance'].includes(key) && row.estimateEpoch !== previous.estimateEpoch)) {
+          || ['correction', 'imbalance'].includes(key) && (row.estimateEpoch !== previous.estimateEpoch
+            || row.windowMinutes !== previous.windowMinutes))) {
           flush(); points.push(null);
         }
         if (bucket.length && Math.floor(x(row.ms)) !== Math.floor(x(bucket[0].ms))) flush();
@@ -489,7 +504,7 @@ const reserveView = (() => {
         + (row.appendReserve == null ? '' : ` · low ${row.appendReserve.toFixed(3)}s`)
         + (row.rate == null ? '' : ` · rate ${signed(row.rate)}ppm`)
         + (row.correction == null ? ' · correction unavailable'
-          : ` · remaining ${signed(row.correction)}ppm (6h trend)`)
+          : ` · remaining ${signed(row.correction)}ppm (${row.windowMinutes / 60}h trend)`)
         + (row.imbalance == null ? ' · imbalance unavailable' : ` · imbalance ${signed(row.imbalance)}ppm`)
         + (!row.running ? ' · interrupted' : '');
       const nearby = visibleEvents.filter(event => {
@@ -623,5 +638,5 @@ const reserveView = (() => {
       if (type === 'ratechange' || wasWaiting && !waiting) render();
     }));
   setInterval(sample, 5000);
-  return { show, estimate, rateChange, interrupt: interruptAnalysis };
+  return { show, estimate, averagingHours, rateChange, interrupt: interruptAnalysis };
 })();
