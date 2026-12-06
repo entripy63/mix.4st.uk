@@ -121,12 +121,16 @@ class ReserveAnalysis {
       const originalLeft = pending.filter(p => p.ms >= centre.ms - 60000 && p.ms < centre.ms);
       const originalRight = pending.filter(p => p.ms >= centre.ms && p.ms < centre.ms + 60000);
       const left = originalLeft.filter(p => !p.omitted), right = originalRight.filter(p => !p.omitted);
-      if (originalLeft.length < 8 || originalRight.length < 8 || centre.ms - originalLeft[0].ms < 45000
-        || originalRight.at(-1).ms - centre.ms < 45000 || left.length < 4 || right.length < 4) {
-        // A continuity-legal but sparse neighbourhood is not proof of no edge.
-        // Startup is separately excluded; unsupported later inputs stay out.
+      const sparse = originalLeft.length < 8 || originalRight.length < 8 || centre.ms - originalLeft[0].ms < 45000
+        || originalRight.at(-1).ms - centre.ms < 45000;
+      if (sparse || left.length < 4 || right.length < 4) {
+        // Neither missing nor omitted neighbours prove there is no edge. Reject
+        // both neighbourhoods, but only missing original support clears history.
         if (centre.ms >= this.firstMs + 60000) {
-          for (const p of pending) if (Math.abs(p.ms - centre.ms) <= 30000) p.masked = p.unsupported = true;
+          for (const p of pending) if (Math.abs(p.ms - centre.ms) <= 30000) {
+            p.masked = true;
+            p.unsupported = sparse || p.unsupported === true ? true : 'omission';
+          }
         }
         continue;
       }
@@ -150,7 +154,10 @@ class ReserveAnalysis {
       if (p.masked || p.ms < this.firstMs + 60000) {
         if (!this.gap) this.section++;
         this.gap = true;
-        if (p.unsupported && this.clean.length) { this.clean = []; this.continuity++; }
+        if (p.unsupported === true && this.clean.length) { this.clean = []; this.continuity++; }
+        if (p.unsupported === 'omission' && (!this.retained || this.retained.section < this.section)) {
+          this.retained = { since: p.receiptMs, reason: 'omitted-neighbours', section: this.section };
+        }
         continue;
       }
       this.gap = false;

@@ -174,6 +174,68 @@ test('sparse legal-cadence observations cannot bypass an unsupported discontinui
   close(a.estimate().secondsPerHour, -.36);
 });
 
+test('omission-only uncertainty retains mature history without admitting the uncertain boundary', () => {
+  // Reduced from the saved Monkey Radio cadence, with synthetic reserve dips.
+  // At the centre, eleven original left neighbours become three after omission.
+  // Regularizing these times to five seconds would miss the regression.
+  const times = [-179, -171, -168, -165, -158, -155, -148, -145, -138, -131, -130, -121,
+    -120, -114, -107, -103, -100, -94, -86, -81, -76, -71, -66, -61, -56, -54, -46,
+    -41, -36, -32, -30, -21, -17, -14, -7, 0, 3, 9, 13, 19, 23, 28, 34, 38, 40, 49,
+    54, 59, 61, 66, 73, 79, 84, 89, 95, 98, 104, 108, 112, 116, 124, 128, 133, 138,
+    143, 150, 153, 156, 164, 169, 172, 176];
+  const dips = new Map([[-138, -.49], [-131, -.96], [-130, -.6], [-121, -.38], [-120, -.7],
+    [-107, -.35], [-54, -.75], [-30, -.58], [-21, -.28], [-17, -.71], [-14, -.67],
+    [19, -.53], [23, -.97]]);
+  const observations = times.map(t => [3600 + t, dips.get(t) ?? 0]);
+  for (let t = 0; t <= 5400; t += 5) if (t < 3420 || t > 3780) observations.push([t, null]);
+  observations.sort((a, b) => a[0] - b[0]);
+  for (const ppm of [-180, -15, 0, 15]) for (const later of ['steady', 'sparse', 'context', 'overlap']) {
+    const a = new Analysis(), published = [];
+    let before, first, withheld = false;
+    const input = later === 'overlap' ? observations.filter(([t]) => t < 3650 || t > 3900) : observations;
+    if (later === 'overlap') {
+      // Still within the legal <=15s cadence, but too sparse to prove continuity.
+      // Its quarantine overlaps the omission-only neighbourhood.
+      for (let t = 3650; t <= 3900; t += 10) input.push([t, null]);
+      input.sort((a, b) => a[0] - b[0]);
+    }
+    for (const [t, noise] of input) {
+      if (later === 'sparse' && t >= 3900 && t < 4200 && t % 10 !== 0) continue;
+      const reserve = noise === null ? 32 + t * ppm / 1e6 : 32 + 3600 * ppm / 1e6 + noise;
+      published.push(...a.push(point(t, reserve, { context: later === 'context' && t >= 3900 ? 'changed' : 'first' })));
+      const fit = a.estimate(360);
+      if (t === 3300) before = fit;
+      if (t >= 3750 && t < 3900) {
+        if (later !== 'overlap') assert.equal(fit.continuity, before.continuity, 'Rejected fresh evidence must not erase older support');
+        if (!fit.available) withheld = true;
+        else if (withheld && !first) {
+          first = fit;
+          const fresh = published.filter(p => p.section === fit.section);
+          assert.ok(fresh.at(-1).ms - fresh[0].ms >= 60000, 'Wait for one fresh confirmed minute');
+          assert.ok(fit.observedMinutes > 55, 'Return with mature support, not a cold ten-minute fit');
+          assert.ok(fit.sectionCount > 1, 'Do not join levels across the uncertain boundary');
+        }
+      }
+      if (t >= 3750 && t <= 3820) assert.equal(fit.available, false, 'Unreliable fresh evidence stays unavailable');
+    }
+    assert.ok(withheld, 'Exercise rejection of fresh evidence');
+    if (later === 'overlap') assert.equal(first, undefined, 'Genuine overlapping sparsity must require a new fit');
+    else assert.ok(first, 'Exercise confirmed resumption with retained history');
+    assert.ok(published.every(p => Math.abs(p.ms / 1000 - 3600) > 30), 'Never publish the unsupported neighbourhood');
+    const fit = a.estimate(360);
+    assert.equal(fit.available, true);
+    if (later === 'steady') {
+      assert.equal(fit.continuity, before.continuity);
+      assert.ok(fit.observedMinutes > 80);
+      close((fit.nominalRate - fit.baseRate) * 1e6, ppm, 10);
+    } else {
+      assert.ok(fit.continuity > before.continuity, 'Later genuine invalidations must still discard history');
+      assert.ok(fit.observedMinutes < 25);
+      close((fit.nominalRate - fit.baseRate) * 1e6, ppm, 1e-4);
+    }
+  }
+});
+
 test('confirmed returning dips preserve a growing section and affine observations without inventing samples', () => {
   for (const duration of [5, 15, 30]) for (const ppm of [-180, 0, 60]) {
     const a = new Analysis(), out = [];

@@ -566,8 +566,13 @@ section history. Isolated excursions no longer split a section on their own;
 unless omitted by the negative-impulse rule, they remain noisy observations in
 the within-section fit. Persistent flank-level contrast still splits either step
 direction. Contrast windows retain original coverage requirements and at least
-four non-omitted readings per flank. Retaining a section does not itself grant
-permission to refine; completion-time settling and deficit qualification still apply.
+four non-omitted readings per flank. If only omission makes that neighbour count
+insufficient, the unsupported neighbourhood still stays out, but older confirmed
+history survives in separate sections. Estimates wait for one fresh confirmed
+minute after the boundary; genuinely sparse original observations still clear
+history, including where their masks overlap an omission-only boundary.
+Retaining history does not itself grant permission to refine; completion-time
+settling and deficit qualification still apply.
 This preserves longer evidence through bounded noise, not a guaranteed ±25ppm
 error bound: large retained outliers, small missed steps and changing noise
 occupancy can still bias an estimate, especially over short durations.
