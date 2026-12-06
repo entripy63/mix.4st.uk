@@ -341,6 +341,40 @@ Reserve low is the sole estimator and refinement source; missing low observation
 leave gaps. See
 [implementation and validation](docs/STREAM-RECOVERY.md#passive-pre-append-reserve-comparison).
 
+## Sparse rate observations
+
+On HTTPS player sites under `.4st.uk`, the existing automatic-reporting choice
+also permits one small observation after twelve active hours of same-station
+native MSE playback, once the shared estimate is fresh and available. Pauses,
+stalls, non-advancing clocks and sampling gaps over fifteen seconds earn no time;
+automatic retries keep accumulated time. A station change or reload starts again.
+Collection reuses the reserve sampler's row and estimate; no extra timer or fit.
+
+Reports contain schema/asset versions, active seconds, Reserve low/current reserve
+(0.1s), normal baseline/actual correction and absolute imbalance (whole ppm),
+recovery mode, averaging cap and observed support minutes. They omit station
+URLs/fingerprints, session IDs, nicknames, UA and diagnostics. After the baseline,
+new Reserve low >200s or absolute imbalance >100ppm conditions need thirty
+minutes of fresh supporting samples. The baseline counts any current outlier as
+already reported. An unchanged outlier does not repeat; departures and fresh
+re-entry can qualify again, subject to twelve hours between attempts and two per
+UTC day per tab. Delivery is best-effort, without retries, cookies or referrers.
+This is a long-session sample, not a population survey or playback guarantee.
+
+`rate-observation.php` accepts only the bounded numeric schema (2 KiB maximum),
+adds receipt time and does not store IPs or send mail. It writes to the private
+sibling `../rate-observations-<12-character SHA-256 prefix of the app directory>/`,
+mode 0700 with 0600 daily JSONL files, capped at 1 MiB/day. Valid arrivals prune
+days older than today plus six preceding UTC days; no scheduled purge is installed.
+Before deployment, verify PHP can write that sibling and that no other vhost or
+alias serves it. The endpoint refuses storage under the configured document root
+and returns 503 on unwritable/full storage. No public viewer or new provisioning
+is included. Hosting access logs can still retain IPs/headers independently.
+
+Focused checks: `node --test tools/rate-observation.test.mjs`. Endpoint checks
+require PHP CLI (`PHP_BINARY=/path/to/php` if not on PATH); they run a disposable
+loopback server, never a listening session or a deployed endpoint.
+
 ## Playback diagnostics
 
 Open **Settings → Playback diagnostics / Report an issue**, or **Help → Report an Issue**.

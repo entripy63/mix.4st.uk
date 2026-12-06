@@ -124,6 +124,12 @@
 - **Used by**: player.html
 - **Features**: Anonymous nickname generation, daily-deduplicated beacons, debounced search tracking
 
+#### rate-observation.js / rate-observation.php
+- **Purpose**: Sparse long-running stream observations, separate from usage beacons and fault emails
+- **Dependencies**: Existing reserve samples/shared estimates, controller status and automatic-reporting preference; PHP for receipt
+- **Used by**: player.html and stream-reserve.js
+- **Contract**: One fresh twelve-active-hour observation, then sustained new outliers with twelve-hour spacing/two-per-day tab limits; no station/session identifiers, storage writes in the browser or playback changes. Private bounded server logs and deployment prerequisites are documented in the README's Sparse rate observations section.
+
 #### queuestore.js
 - **Purpose**: Queue collection persistence (save/load to .mixes files)
 - **Dependencies**: core.js, queue.js, modals.js

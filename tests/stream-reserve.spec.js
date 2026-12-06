@@ -44,6 +44,28 @@ test.beforeEach(async ({ page }) => {
   await page.selectOption('#reserveScale', '12');
 });
 
+test('passive rate reporting receives the existing sample and shared estimate without changing playback', async ({ page }) => {
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+  await page.evaluate(() => {
+    window.rateObservationReports = { observe(station, row, estimate) { fixture.report = { station, row, estimate }; } };
+    Object.defineProperty(fixture, 'time', { get: () => 100 + performance.now() / 1000 * fixture.rate });
+    Object.defineProperty(fixture, 'ranges', { get: () => [[0, fixture.time + 23]] });
+  });
+  await page.clock.runFor(900000);
+  const reported = await page.evaluate(() => fixture.report);
+  expect(reported.station).toBe('https://example.invalid/radio');
+  expect(reported.row.reserve).toBeCloseTo(23, 6);
+  expect(reported.row.appendReserve).toBeCloseTo(23, 6);
+  expect(reported.estimate.available, reported.estimate.reason).toBe(true);
+  expect(reported.estimate).toEqual(await page.evaluate(() => reserveView.estimate()));
+  expect(await page.evaluate(() => ({ rate: aud.playbackRate, paused: aud.paused })))
+    .toEqual({ rate: .99985, paused: false });
+  await page.evaluate(() => { state.isStream = false; });
+  await page.clock.runFor(5000);
+  expect((await page.evaluate(() => fixture.report)).station).toBe(null);
+  expect((await page.evaluate(() => fixture.report)).estimate).toBe(null);
+});
+
 test('terminal player stop closes Waiting instead of accumulating stopped time', async ({ page }) => {
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.clock.runFor(5000);

@@ -1,4 +1,5 @@
-// Passive native-buffer/rate history. No audio processing, playback writes or I/O.
+// Native-buffer/rate history. No audio processing or playback writes.
+// Reuses observations for the separate, best-effort sparse reporting path.
 // Loaded before visualiser.js; sampling is independent of the selected mode.
 const reserveView = (() => {
   const panel = document.getElementById('reserveView');
@@ -130,6 +131,7 @@ const reserveView = (() => {
       lastEstimate = null;
       interruptAnalysis();
     }
+    let trend = null;
     if (station) {
       if (streamPlayer !== analysisPlayer) {
         if (!Object.values(gaps).some(gap => gap?.allowPlayer)) interruptAnalysis('unowned-player-change');
@@ -216,7 +218,7 @@ const reserveView = (() => {
       }
       // Fresh estimates remain baseline-relative during recovery. Unavailable
       // evidence still leaves a gap; remembered readouts never fill history.
-      const trend = estimate();
+      trend = estimate();
       rows.at(-1).correction = trend.available ? trend.remainingCorrectionPpm : null;
       rows.at(-1).imbalance = trend.available ? ppm(trend.nominalRate) : null;
       rows.at(-1).windowMinutes = trend.windowMinutes;
@@ -241,6 +243,9 @@ const reserveView = (() => {
     }
     appendLow = null; // Never carry a remembered trough into a window without new appends.
     appendSince = now; // A late completion cannot import a pre-sample observation.
+    if (typeof rateObservationReports !== 'undefined') {
+      rateObservationReports.observe(station, rows.at(-1), trend);
+    }
     render();
   }
 

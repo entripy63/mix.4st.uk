@@ -539,7 +539,7 @@
           <label class="checkbox-label">
             <input type="checkbox" id="autoPlaybackReports" onchange="storage.set('autoPlaybackReports', this.checked)"> Automatically send minimal persistent-fault reports
           </label>
-          <p>On by default; uncheck to opt out for this browser and site. At most one attempt per hour. No nickname, raw stream URL or audio. <a href="reporting.html" target="_blank" rel="noopener noreferrer">Reporting &amp; privacy details (new tab)</a>.</p>
+          <p>On by default; uncheck to opt out for this browser and site. Problem reports: at most one attempt per hour. This choice also covers occasional reports about the player's internal operation after twelve hours of listening. No nickname, station address or audio. <a href="reporting.html" target="_blank" rel="noopener noreferrer">Reporting &amp; privacy details (new tab)</a>.</p>
           <p id="diagnosticsAutoStatus" class="report-status" role="status"></p>
           <p id="diagnosticsSummary" aria-live="polite"></p>
           <p>Detailed diagnostics stay local unless you copy or attach them below.</p>
@@ -587,6 +587,7 @@
   <script src="player.js?v=2"></script>
   <script src="tempo.js?v=2"></script>
   <script src="reserve-analysis.js?v=1"></script>
+  <script src="rate-observation.js?v=1"></script>
   <script src="stream-reserve.js?v=e80d66b10a"></script>
   <script src="visualiser.js?v=2"></script>
   <script src="meter.js?v=2"></script>
