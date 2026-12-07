@@ -128,13 +128,24 @@ The public endpoints accept no control parameters. The local source also accepts
 the app's exact optional `?icy=1` compatibility query on both audio paths,
 including OPTIONS preflight and HEAD; other query parameters, duplicate flags
 and different values remain rejected. Metadata framing still depends only on
-the `Icy-MetaData` request header. This local fix requires a separate source
-deployment; it does not describe the already installed version.
+the `Icy-MetaData` request header.
 Both sources start off after process restart. Endurance permits **one** audio connection, within the existing
 **four total** ceiling; HEAD/OPTIONS do not consume an audio slot or burst.
 Requests, reconnects, status checks and rate changes cannot extend the original
 armed deadline. `/mode/off` affects only the original short-test source;
 `/endurance/off` affects only endurance. Stop the service to disable both.
+
+The query compatibility fix was deployed on 7 December 2026 at 21:15 GMT by
+replacing only `/opt/test-radio/server.mjs` and restarting `test-radio.service`,
+after confirming zero connected clients. The installed SHA-256 is
+`95e2250c72423813b5c7c09b67c6b7389a7ba5b5496335616eb51179e6292529`;
+the prior file is preserved at
+`/opt/test-radio/rollback-icy-query-20261207T211543Z/server.mjs`.
+Public OPTIONS with `?icy=1` returned 204 with CORS headers; HEAD returned the
+expected 503 with CORS while disabled. Post-restart status was off, zero clients,
+endurance unarmed. Apache and live-proxy MainPIDs, audio assets and service unit
+were unchanged. No audio GET, browser check, re-arm or playback-session change
+accompanied this deployment; direct Firefox playback remains to be checked.
 
 Positive ppm sends audio faster than nominal playback; negative ppm sends it
 slower. Whole MP3 frames are paced with fractional credit retained, including
