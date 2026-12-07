@@ -56,13 +56,63 @@ before loading the app, until actual test-mail delivery has been approved.
 The minimal-reporting files are deployed to t only; other sites require separate
 deployment approval. The old long-running t tab retains its loaded client code.
 
-## Endurance extension — local, not deployed
+## Endurance extension
 
-The local source also implements `/test-radio/endurance.mp3`. It loops the same
+The source also implements `/test-radio/endurance.mp3`. It loops the same
 complete tone frames but has independent, private controls for long-duration
-supply-rate tests. No server files, app, proxies, DNS, service unit or playback
-sessions have been changed by this extension. Normal app deployment does not
-install this service code; installation/restart and live testing need approval.
+supply-rate tests. Source commit `39530fe` was installed on player.opt9 on
+7 December 2026, restarting only test-radio after confirming zero clients.
+Both endpoints remain off with zero clients; loopback and HTTPS HEAD checks
+returned 503. Short browser qualification subsequently passed in disposable
+Chromium and Firefox sessions, as recorded below; multi-day endurance behaviour
+remains untested. No app deployment or existing playback-session changes
+accompanied deployment or qualification.
+
+The previous source is preserved on player.opt9 at
+`/var/backups/test-radio/20261207T152812Z-before-39530fe/server.mjs`.
+Installed source SHA-256 is
+`f024d5ad6954d9d9c3354e89c9084b2877f060d8710cf9b1833cfdedece43421`.
+The audio clips, service unit, Apache vhost and live proxy code retained their
+pre-deployment hashes; Apache and stream-proxy MainPIDs remained unchanged.
+The listener is still loopback-only, controls remain in a mode-0700 runtime
+directory and boot enablement remains disabled. Normal app deployment does not
+install this service code; future installation/restart and live testing need approval.
+
+### Short browser qualification, 7 December 2026
+
+Fresh headless Chromium and Firefox sessions ran sequentially at low priority,
+using the deployed t app's normal Add stream and Play controls through C2.
+Each used isolated browser storage and a disposable null audio sink; existing
+browser profiles, outputs and playback sessions were not accessed. Requests to
+`report.php`, `rate-observation.php` and `ping.php` were intercepted before
+navigation. Audio decoding and clocks remained real, without injected samples
+or accelerated time.
+
+- Both acquired current and low reserve references near ten seconds. One
+  private 330-second burst raised usable Reserve low to **339.952s in Chromium**
+  and **339.949s in Firefox** at the post-burst snapshots, with decoded tone
+  RMS around 0.027 and advancing programme clocks.
+- Playback retained the same decoder/source and approximately ten-second
+  references through the burst and subsequent +1000/−1000/0ppm supply commands.
+  No interruption transitions or new source pacing losses occurred between
+  reference acquisition and the end of those commands.
+- Deliberate pause/resume closed and reopened the connection. Reserve returned
+  near ten seconds, with no repeated burst or deadline renewal. Private off
+  closed the source connection; after browser teardown, both public endpoints
+  returned 503 and private status showed off with zero clients.
+- The first Chromium harness run incorrectly required zero lifetime pacing
+  loss, including unused fractional credit discarded by its initial probe.
+  Its 25ms loss was already present before playback and did not grow during the
+  burst. The corrected check requires no increase from the acquired-reference
+  baseline; the complete rerun passed, as did Firefox. No service/app code changed.
+
+Evidence and the qualification script are retained locally under
+`.amp/in/artifacts/endurance-browser/`, with full logs alongside that directory.
+The deployed app reported `stream-player.js` asset version `1d48d893fd`; this
+qualifies source delivery and browser buffering, not the newer local surplus
+controller or its multi-day decisions. No startup-burst/high-reference variant
+or long-term offset accuracy was tested. Before a separately approved endurance
+trial, verify the chosen app build and measured balance/correction relationship.
 
 Private HTTP controls on the existing Unix socket (all actions use POST):
 
