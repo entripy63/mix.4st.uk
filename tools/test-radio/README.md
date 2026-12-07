@@ -34,7 +34,7 @@ Replace `tone` in the command with:
 - `tone`: resume normal generated audio, including on held connections.
 - `off`: close test connections and reject subsequent playback with 503.
 
-All connected test listeners share the selected mode. Every non-off command
+All connected `tone.mp3` listeners share the selected mode. Every non-off mode command
 opens/renews a **15-minute window**, after which the service switches off and
 closes its connections. Each connection also has a **10-minute maximum**;
 at most **four** audio connections are accepted simultaneously. Slow consumers
@@ -56,11 +56,95 @@ before loading the app, until actual test-mail delivery has been approved.
 The minimal-reporting files are deployed to t only; other sites require separate
 deployment approval. The old long-running t tab retains its loaded client code.
 
+## Endurance extension — local, not deployed
+
+The local source also implements `/test-radio/endurance.mp3`. It loops the same
+complete tone frames but has independent, private controls for long-duration
+supply-rate tests. No server files, app, proxies, DNS, service unit or playback
+sessions have been changed by this extension. Normal app deployment does not
+install this service code; installation/restart and live testing need approval.
+
+Private HTTP controls on the existing Unix socket (all actions use POST):
+
+| Path | Behaviour |
+| --- | --- |
+| `/endurance/arm?hours=168&ppm=175` | Explicit window, minimum one minute, maximum seven days. Signed supply offset defaults to zero and is bounded to ±1000 ppm. An active window cannot be renewed. |
+| `/endurance/ppm?value=-175` | Change subsequent supply pacing on the current connection, without changing its deadline. |
+| `/endurance/burst?seconds=330` | Once per armed run, supply additional audio; default 330 seconds, maximum 360, minimum 0.001. Requires an already connected endurance client. |
+| `/endurance/off` | Close the endurance client and disable this endpoint only. |
+| `/status` (GET) | Read-only status; never renews either window. |
+
+The public endpoint accepts no control parameters. Both sources start off after
+process restart. Endurance permits **one** audio connection, within the existing
+**four total** ceiling; HEAD/OPTIONS do not consume an audio slot or burst.
+Requests, reconnects, status checks and rate changes cannot extend the original
+armed deadline. `/mode/off` affects only the original short-test source;
+`/endurance/off` affects only endurance. Stop the service to disable both.
+
+Positive ppm sends audio faster than nominal playback; negative ppm sends it
+slower. Whole MP3 frames are paced with fractional credit retained, including
+small offsets such as 25 ppm. There is no real-time encoder or per-frame logging.
+
+### Deliberate early reserve boost
+
+The burst is a separate private command, **not automatic on first GET**: a
+resolver probe must not consume it. After confirming the intended player is
+connected, request it once. Burst delivery is at most **20× nominal total**,
+then returns to the configured ppm pacing. A 330-second extra allowance takes
+about 17.4 seconds at that ceiling. The actual reserve seen by the browser is
+not guaranteed and must be checked in the eventual live test.
+
+For the primary surplus-safeguard test, first let the normal approximately
+10-second reference settle, then request the burst. Requesting it immediately
+after connection is a separate startup/high-reference experiment. On disconnect,
+any unused burst is cancelled; retrying never repeats it. A new explicitly
+armed run is required to obtain another burst.
+
+Supply offset alone does not reproduce an over-corrected playback system:
+the safeguard only releases an existing slowdown, never speeds playback above
+normal. A meaningful release test needs a measured negative nominal balance
+and a more-negative applied correction, so release can eventually stop growth.
+
+### Bounds, counters and local tests
+
+There is no unbounded byte queue. A slow endurance consumer pauses delivery for
+at most ten seconds awaiting drain, then disconnects. Unsent burst credit is
+retained during that wait, but ordinary lost supply is not caught up. Scheduler
+delays also receive at most 250 ms of supply credit per callback; longer gaps
+are counted as lost instead of creating an uncontrolled burst.
+
+Nested `endurance` status contains accepted frame/audio totals, cumulative
+connected seconds, elapsed time since arming, remaining window, known pacing
+losses, requested/delivered burst allowance, unallocated burst allowance,
+disconnect count and last reason. Sub-frame pending credit may make burst
+remaining plus delivered slightly less than requested. These are server-side
+delivery counters, **not proof of browser receipt, decoding or reserve**.
+Counters are in memory and reset on a new arm/process restart. Investigate any
+pacing losses before interpreting a measured imbalance as the requested offset.
+
+At 128 kbps, one listener uses approximately **1.38 GB/day, 9.68 GB/week** of
+audio, plus protocol overhead; the burst peaks around **2.56 Mbps**. A live
+trial uses home-server bandwidth and requires separate approval.
+
+Run the focused local checks at low priority:
+
+```sh
+nice -n 19 node --test tools/test-radio/server.test.mjs
+```
+
+The tests exercise actual request handlers with deterministic time, complete
+identifiable MPEG-frame fixtures and an ephemeral loopback HTTP/Unix-socket
+integration. They cover signed pacing, changes of direction, finite bursts,
+probe/retry boundaries, slow consumers, deadlines, ICY framing and preservation
+of the original short-test limits. They do not decode audio in a browser or
+verify a seven-day live run, public routing or the installed server version.
+
 ## Installation and separation
 
 Source files in this directory:
 
 - `server.mjs`: Node service; audio listener is **127.0.0.1:8090** only.
+- `server.test.mjs`: offline pacing/control tests and local transport integration.
 - `generate-audio.py`: generates four-second tone/silence MP3 clips locally
   using `libmp3lame.so.0`. Disables the MP3 bit reservoir and tags, allowing
   frame-aligned looping and switching without cross-frame dependencies.
