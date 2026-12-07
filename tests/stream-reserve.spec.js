@@ -1046,7 +1046,7 @@ test('Reserve low is the only plotted and estimated reserve, with no current-res
   expect((await page.locator('.reserve-correction').getAttribute('d')).match(/M/g)).toHaveLength(1);
   await page.locator('#reserveGraph').focus();
   await page.keyboard.press('ArrowRight');
-  await expect(page.locator('#reserveInspect')).toContainText('remaining −310.0ppm (6h trend)');
+  await expect(page.locator('#reserveInspect')).toContainText('remaining −310.0ppm (4h trend)');
   expect(await page.evaluate(() => {
     try { reserveView.estimate('purple'); return 'accepted'; } catch (error) { return error.message; }
   })).toBe('Reserve low is the only estimate source.');
@@ -1423,7 +1423,7 @@ test('recovery keeps the headline correction visible and preserves stale estimat
   await expect(page.locator('#reserveBalance')).toBeVisible();
   expect(await page.evaluate(() => reserveView.estimate())).toEqual(estimate);
   await page.locator('#reserveGraph').focus(); await page.keyboard.press('ArrowRight');
-  await expect(page.locator('#reserveInspect')).toContainText('remaining −200.0ppm (6h trend)');
+  await expect(page.locator('#reserveInspect')).toContainText('remaining −200.0ppm (4h trend)');
   await expect(page.locator('#reserveEstimateStatus')).toContainText('Balance target −200.0 ppm');
   await expect(page.locator('#reserveEstimateStatus')).toContainText('Remaining correction −200.0 ppm: balance only');
   await page.clock.runFor(60000);

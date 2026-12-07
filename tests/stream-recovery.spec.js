@@ -1275,7 +1275,7 @@ test.describe('limited patience app recovery', () => {
     if (kind === 'falling') {
       const displayed = await page.evaluate(() => reserveView.estimate());
       expect(displayed.available, JSON.stringify(displayed)).toBe(true);
-      expect(displayed.windowMinutes).toBe(360);
+      expect(displayed.windowMinutes).toBe(240);
       // History is 15m; the fit must also exceed the former 30m display cap.
       expect(displayed.observedMinutes).toBeGreaterThan(30);
       expect(displayed.nominalRate).toBeCloseTo(.9998, 6);
@@ -1304,7 +1304,7 @@ test.describe('limited patience app recovery', () => {
     if (applied) {
       expect(completed.refinementQualification.remainingCorrectionPpm).toBeCloseTo(-200, 1);
       expect(completed.refinementQualification.source).toBe('amber');
-      expect(completed.refinementQualification.windowMinutes).toBe(360);
+      expect(completed.refinementQualification.windowMinutes).toBe(240);
     }
     const report = await page.evaluate(() => streamRateControl.report());
     expect(report.events.filter(e => e.type === 'reserve-refinement-qualified')).toHaveLength(1);
