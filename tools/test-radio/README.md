@@ -124,8 +124,13 @@ Private HTTP controls on the existing Unix socket (all actions use POST):
 | `/endurance/off` | Close the endurance client and disable this endpoint only. |
 | `/status` (GET) | Read-only status; never renews either window. |
 
-The public endpoint accepts no control parameters. Both sources start off after
-process restart. Endurance permits **one** audio connection, within the existing
+The public endpoints accept no control parameters. The local source also accepts
+the app's exact optional `?icy=1` compatibility query on both audio paths,
+including OPTIONS preflight and HEAD; other query parameters, duplicate flags
+and different values remain rejected. Metadata framing still depends only on
+the `Icy-MetaData` request header. This local fix requires a separate source
+deployment; it does not describe the already installed version.
+Both sources start off after process restart. Endurance permits **one** audio connection, within the existing
 **four total** ceiling; HEAD/OPTIONS do not consume an audio slot or burst.
 Requests, reconnects, status checks and rate changes cannot extend the original
 armed deadline. `/mode/off` affects only the original short-test source;

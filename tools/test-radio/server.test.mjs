@@ -115,6 +115,49 @@ test('endurance is off by default, private-only, strictly bounded and isolated f
   assert.equal(harness().stream().statusCode, 503, 'A new process must not restore a run');
 });
 
+test('direct playback accepts only the optional icy=1 query, including CORS preflight without consuming a client or burst', () => {
+  const h = harness(); arm(h); h.control('/mode/tone');
+  for (const path of ['/test-radio/tone.mp3', '/test-radio/endurance.mp3']) {
+    for (const query of ['', '?icy=1']) {
+      const url = path + query;
+      for (const method of ['OPTIONS', 'HEAD']) {
+        const response = h.request(0, url, { method, headers: {
+          origin: 'https://m.4st.uk',
+          'access-control-request-method': 'GET',
+          'access-control-request-headers': 'icy-metadata'
+        } });
+        assert.equal(response.statusCode, method === 'OPTIONS' ? 204 : 200, url);
+        assert.equal(response.headers['Access-Control-Allow-Origin'], '*');
+        assert.equal(response.headers['Access-Control-Allow-Methods'], 'GET, HEAD, OPTIONS');
+        assert.equal(response.headers['Access-Control-Allow-Headers'], 'Range, Icy-MetaData');
+        assert.ok(response.ended);
+        assert.equal(response.bytes, 0);
+        assert.equal(h.status().clients, 0);
+        assert.equal(h.status().endurance.burstRequestedSeconds, 0);
+      }
+      const client = h.request(0, url, { capture: true });
+      assert.equal(client.statusCode, 200);
+      assert.equal(client.headers['Access-Control-Allow-Origin'], '*');
+      assert.equal(client.headers['icy-metaint'], undefined, 'Query alone must not enable metadata framing');
+      h.play(2);
+      const data = Buffer.concat(client.parts);
+      assert.ok(data.length > 16384, 'Cross a metadata boundary to detect unwanted framing');
+      assert.equal(data.length % 417, 0);
+      for (let offset = 0, i = 0; offset < data.length; offset += 417, i++) {
+        assert.deepEqual(data.subarray(offset, offset + 417), tone.subarray(i % 7 * 417, (i % 7 + 1) * 417));
+      }
+      client.destroy();
+    }
+    for (const query of ['?icy=0', '?icy=', '?ICY=1', '?icy=1&icy=1', '?icy=1&ppm=500', '?other=1']) {
+      for (const method of ['GET', 'HEAD', 'OPTIONS']) {
+        assert.equal(h.request(0, path + query, { method }).statusCode, 404, `${method} ${path}${query}`);
+      }
+    }
+  }
+  assert.equal(h.status().clients, 0);
+  assert.equal(h.status().endurance.burstRequestedSeconds, 0);
+});
+
 test('complete-frame delivery preserves fractional ppm under nonuniform callbacks and a direction change', () => {
   for (const ppm of [0, -1000, 1000, -175, 175, -25, 25]) {
     const h = harness(); arm(h, ppm); const client = h.stream();
@@ -229,7 +272,8 @@ test('late clocks expose pacing losses, do not backfill outages, and cannot evad
 });
 
 test('ICY boundaries and original ten/fifteen-minute limits remain intact alongside endurance', () => {
-  const h = harness(); arm(h); const long = h.stream({ headers: { 'icy-metadata': '1' }, capture: true });
+  const h = harness(); arm(h);
+  const long = h.request(0, '/test-radio/endurance.mp3?icy=1', { headers: { 'icy-metadata': '1' }, capture: true });
   h.control('/mode/tone'); const old = h.request(0, '/test-radio/tone.mp3');
   h.play(2);
   const data = Buffer.concat(long.parts);
@@ -268,8 +312,22 @@ test('real loopback HTTP and private Unix-socket controls deliver only a bounded
     });
   }
   assert.equal((await control('/endurance/arm?hours=1&ppm=175')).status, 200);
+  const preflight = await new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port: audioServer.address().port,
+      path: '/test-radio/endurance.mp3?icy=1', method: 'OPTIONS', agent: false,
+      headers: { Origin: 'https://m.4st.uk', 'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'icy-metadata' } }, res => {
+      res.resume(); res.on('end', () => resolve(res));
+    });
+    req.on('error', reject); req.end();
+  });
+  assert.equal(preflight.statusCode, 204);
+  assert.equal(preflight.headers['access-control-allow-origin'], '*');
+  assert.equal(preflight.headers['access-control-allow-headers'], 'Range, Icy-MetaData');
+  assert.equal(h.status().clients, 0);
+  assert.equal(h.status().endurance.burstRequestedSeconds, 0);
   const response = await new Promise((resolve, reject) => {
-    http.get(`http://127.0.0.1:${audioServer.address().port}/test-radio/endurance.mp3`, { agent: false }, resolve).on('error', reject);
+    http.get(`http://127.0.0.1:${audioServer.address().port}/test-radio/endurance.mp3?icy=1`, { agent: false }, resolve).on('error', reject);
   });
   const parts = []; response.on('data', data => parts.push(data));
   response.on('error', () => {}); // Closing an intentionally endless source aborts the HTTP response.

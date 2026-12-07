@@ -60,8 +60,11 @@ setInterval(() => {
 }, 250).unref();
 
 const stream = http.createServer((req, res) => {
-  const long = req.url === '/test-radio/endurance.mp3';
-  if (!long && req.url !== '/test-radio/tone.mp3') { res.writeHead(404).end(); return; }
+  // The app appends this proxy compatibility flag, including on CORS preflight.
+  // Accept only that exact optional query; metadata still follows its header.
+  const path = req.url.replace(/\?icy=1$/, '');
+  const long = path === '/test-radio/endurance.mp3';
+  if (!long && path !== '/test-radio/tone.mp3') { res.writeHead(404).end(); return; }
   expireEndurance();
   const run = long ? endurance : null;
   const headers = {
