@@ -4,7 +4,7 @@
   "streams": [
     {
       "name": "Nu Disco Funk",
-      "m3u": "https://my.radiolize.com/radio/8090/radio.mp3",
+      "m3u": "https://s117.radiolize.com:8000/radio.mp3",
       "genre": "Funk"
     },
     {
