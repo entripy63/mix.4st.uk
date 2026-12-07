@@ -78,7 +78,7 @@ test('oversized diagnostic export protects the latest 32 rate events before trim
 test('export retains decisions ahead of later ramp writes, including unknown decision types', () => {
   const at = new Date().toISOString();
   const decisions = Array.from({ length: 12 }, (_, i) => ({ sequence: i + 1, ms: i * 1000,
-    type: ['correct', 'reserve-refinement-qualified', 'future-decision'][i % 3] }));
+    type: ['correct', 'reserve-refinement-qualified', 'future-decision', 'reserve-surplus-released'][i % 4] }));
   const ramps = Array.from({ length: 68 }, (_, i) => ({ sequence: i + 13, ms: (i + 12) * 1000,
     type: 'rate', actual: 1 - (i + 1) / 1e6, target: 1 - 68 / 1e6 }));
   const incident = { at, attempt: 1, reason: 'stalled-playback', firstError: { at, reason: 'stalled-playback' },

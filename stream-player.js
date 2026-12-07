@@ -147,6 +147,9 @@ const streamRateControl = (() => {
         baselinePpm: (recovery.baseline - 1) * 1e6,
         initialBaselinePpm: (recovery.initialBaseline - 1) * 1e6,
         refinementEnabled: recovery.refine, refinementPending: recovery.refinementPending,
+        surplus: recovery.surplus?.qualification ?? { reason: !recovery.enabled ? 'recovery-disabled'
+          : !recovery.refine ? 'refinement-disabled' : 'collecting-support' },
+        lastSurplusRelease: recovery.lastSurplusRelease ?? null,
         refinementQualification: recovery.qualification ?? null,
         provisionalQualification: recovery.provisional ? { ...recovery.provisional,
           qualificationAgeSeconds: (performance.now() - recovery.provisional.ms) / 1000,
@@ -177,12 +180,13 @@ const streamRateControl = (() => {
     }
     recovery.appendLow = null; recovery.appendSince = performance.now();
     recovery.low.reserve = null; recovery.low.sampleMs = null;
+    if (recovery.surplus) recovery.surplus.gap = true;
   }
   function resetRecoveryObservation(why, retain = false) {
     if (!recovery) return;
     clearRecoverySamples(why); recovery.previous = null;
     recovery.lastSample = null; recovery.reason = why;
-    if (!retain) { recovery.estimates = []; recovery.estimate = null; clearProvisional(why); }
+    if (!retain) { recovery.estimates = []; recovery.estimate = null; recovery.surplus = null; clearProvisional(why); }
   }
   function observeReserveLow({ detail: observation }) {
     const now = performance.now();
@@ -232,6 +236,7 @@ const streamRateControl = (() => {
     if (basis.continuity === undefined || !basis.available && !basis.supportedGap
       || previous && ['continuity', 'source', 'correctionBaseRate', 'windowMinutes'].some(key => basis[key] !== previous[key])) {
       recovery.estimates = [];
+      recovery.surplus = null;
       clearProvisional('evidence-invalidated');
     }
     const updates = recovery.estimates;
@@ -288,6 +293,63 @@ const streamRateControl = (() => {
     const deficit = Math.round(-basis.remainingCorrectionPpm * 1e6) / 1e6;
     result.requestedStepPpm = deficit > 150 ? 100 : deficit > 75 ? 50 : deficit > 25 ? 25 : 0;
     return { ...result, reason: result.requestedStepPpm ? 'settled-deficit' : 'within-deadband-or-not-depleting' };
+  }
+  function sampleSurplus(now) {
+    if (!recovery.refine) return;
+    const basis = recovery.estimate;
+    const s = recovery.surplus ||= { records: [], nextSample: now,
+      nextCheck: null, lastStamp: -Infinity, gap: true };
+    if (recovery.mode !== 'baseline' || recovery.baseline >= 1 || !basis?.available
+      || !Number.isFinite(basis.remainingCorrectionPpm) || !Number.isFinite(basis.sampleMs) || basis.sampleMs > now) {
+      s.gap = true; s.qualification = { reason: 'baseline-or-estimate-unavailable' }; return;
+    }
+    if (now < s.nextSample) return;
+    s.nextSample = now + 300000; // No catch-up support after delayed callbacks.
+    while (s.records.length > 1 && s.records[1].ms <= now - 172800000) s.records.shift();
+    if (basis.sampleMs <= s.lastStamp) {
+      s.gap = true; s.qualification = { reason: 'estimate-held' }; return;
+    }
+    s.records.push({ ms: now, ppm: basis.remainingCorrectionPpm, gap: s.gap });
+    s.lastStamp = basis.sampleMs; s.gap = false;
+    s.nextCheck ??= now + 172800000;
+    if (now < s.nextCheck) { s.qualification ??= { reason: 'collecting-support' }; return; }
+    s.nextCheck = now + 3600000;
+    const halves = [0, 0]; let weighted = 0;
+    for (let i = 1; i < s.records.length; i++) {
+      const a = s.records[i - 1], b = s.records[i];
+      if (b.gap || b.ms - a.ms > 315000) continue;
+      for (let half = 0; half < 2; half++) {
+        const start = now - 172800000 + half * 86400000;
+        const duration = Math.max(0, Math.min(b.ms, start + 86400000) - Math.max(a.ms, start));
+        halves[half] += duration; weighted += duration * (a.ppm + b.ppm) / 2;
+      }
+    }
+    const support = halves[0] + halves[1];
+    const q = s.qualification = { ms: now, supportedHours: support / 3600000,
+      halfHours: halves.map(ms => ms / 3600000), meanPpm: support ? weighted / support : null,
+      source: basis.source, windowMinutes: basis.windowMinutes, continuity: basis.continuity,
+      sampleMs: basis.sampleMs, lowReserve: recovery.low.reserve,
+      lowAgeSeconds: recovery.low.sampleMs === null ? null : (now - recovery.low.sampleMs) / 1000,
+      reason: 'insufficient-support', applied: false };
+    if (support < 151200000 || halves.some(ms => ms < 72000000)) return;
+    // Match refinement's conversion-roundoff convention at exact ppm tiers.
+    const surplusPpm = Math.round(q.meanPpm * 1e6) / 1e6;
+    q.reason = 'not-growing';
+    if (!(surplusPpm > 5)) return;
+    q.reason = 'insufficient-headroom';
+    if (!(recovery.low.reserve > 300) || now - recovery.low.sampleMs > 15000) return;
+    const requestedStepPpm = Math.min(200, Math.max(25, Math.floor(surplusPpm / 50) * 25));
+    const previousBaseline = recovery.baseline;
+    const next = Math.min(1, previousBaseline + requestedStepPpm / 1e6);
+    Object.assign(q, { reason: 'applied', applied: true, requestedStepPpm,
+      appliedStepPpm: (next - previousBaseline) * 1e6, previousBaseline, baseline: next });
+    recovery.baseline = next;
+    resetRecoveryObservation('surplus-release');
+    recovery.refinementPending = false;
+    recovery.lastSurplusRelease = q;
+    log('reserve-surplus-released', q);
+    apply({ targetRate: next, reserveMode: 'baseline', reason: 'surplus-release' }, true);
+    window.dispatchEvent(new Event('streamratecontrolrefined'));
   }
   function clearProvisional(why) {
     if (recovery.provisional) recovery.provisionalReason = why;
@@ -361,7 +423,9 @@ const streamRateControl = (() => {
     // interval. Returning low cancels it even when low itself is below reference.
     const currentPass = qualifyReserve(recovery, reserve, now, previous.rate, 'current',
       recovery.mode === 'baseline' || !lowUsable);
-    if (!lowPass && !currentPass) return;
+    if (!lowPass && !currentPass) { sampleSurplus(now); return; }
+    // Reserve recovery always wins, and its temporary slowdown earns no surplus support.
+    if (recovery.surplus) recovery.surplus.gap = true;
     const reserveSource = lowPass ? 'low' : recovery.mode === 'baseline' ? 'current-guard' : 'current-fallback';
     const qualifiedSeconds = (now - (lowPass ? recovery.low.pending : recovery.pending)) / 1000;
     let refined = false;
@@ -383,6 +447,7 @@ const streamRateControl = (() => {
       if (qualification.requestedStepPpm && next < recovery.baseline - 1e-12) {
         const previousBaseline = recovery.baseline;
         recovery.baseline = next;
+        recovery.surplus = null;
         refined = true;
         qualification.appliedStepPpm = (previousBaseline - next) * 1e6;
         log('reserve-baseline-refined', { previousBaseline, baseline: next,
@@ -576,6 +641,7 @@ const streamRateControl = (() => {
       if (recovery?.enabled) {
         recovery.refine = refine;
         if (!refine) {
+          recovery.surplus = null;
           recovery.refinementPending = false; recovery.estimates = []; recovery.estimate = null;
           clearProvisional('refinement-opt-out');
           recovery.qualification = { direction: 'unknown', reason: 'refinement-opt-out', applied: false };

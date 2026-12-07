@@ -265,8 +265,9 @@ unchanged. Ordinary recovery remains reserve-only and does not need a slope.
 Learning stops at 300ppm below the initially captured baseline, or −475ppm
 absolute, whichever is reached first. The latter retains at least 25ppm of
 additional slowing authority for recovery; a final step can therefore be smaller
-than 25ppm. An initial baseline already below −475ppm is not sped up or refined.
-There is no automatic upward adjustment or localStorage persistence.
+than 25ppm. Negative refinement leaves an initial baseline below −475ppm unchanged.
+The patient surplus safeguard below can release slowdown separately. There is
+no localStorage persistence.
 
 The refinement opportunity is armed at recovery
 entry and retained across same-station waits, pauses, retries/reconnections,
@@ -293,7 +294,8 @@ automatic ownership; resume only at the accepted settled baseline.
 The 50ppm settling range is not an accuracy bound: missed steps, changing noise
 occupancy and genuine changes without a detected boundary can bias or delay the
 long-history estimate. The 25ppm deadband deliberately permits slow residual
-depletion. One-way learning and reversal remain unresolved and unchanged.
+depletion. High-reserve surplus release below is a separate, patient response,
+not an immediate reversal detector or a guarantee against excess correction.
 A synthetic steady-deficit model tests feedback, not a real station's balance.
 Test-site defaults remain limited to m/p/t/f; other hosts stay explicitly opt-in.
 
@@ -307,6 +309,54 @@ limiting and resulting baseline in `reserve-refinement-qualified`.
 An accepted change also adds a `reserve-baseline-refined` report event. Controller reports are included in ordinary MR exports; collector 6 requests an extra MR+RS save after refinement.
 No visual control, collector-schema change, deployment or session handover is
 part of this local implementation.
+
+## Patient high-reserve surplus release
+
+This uses the same `recovery.refine` permission as negative baseline refinement.
+Manual recovery without refinement does not silently acquire another controller.
+There is no new timer, console toggle, persistence or estimator/graph setting.
+
+While healthy playback progresses at a settled negative baseline, retain fresh,
+advancing control estimates every five minutes for 48 hours plus one boundary
+anchor. Evaluate hourly after the first 48 hours. Time-weight adjacent supported
+records; missing/held evidence, interrupted playback and clock gaps earn no
+bridged time, including interruptions between scheduled records. Earlier valid
+records survive ordinary gaps and age normally. True estimator invalidation,
+changed continuity/source/averaging window/baseline, station changes, disablement
+or refinement opt-out clear accumulated qualification.
+
+Require at least **42 supported hours total and 20 hours in each 24-hour half**,
+a mean Remaining correction **strictly above +5ppm**, and current, fresh
+**Reserve low strictly above 300 seconds**. Current reserve is not a fallback.
+Neither high reserve by itself nor a positive latest estimate is enough.
+Ordinary reserve recovery takes priority when its persistence qualifies.
+
+Release half the positive mean, rounded down to 25ppm increments, with a
+minimum request of 25ppm and a maximum of **200ppm**. For example, +80 requests
+25, +175 requests 75, +200 requests 100 and +400 requests 200ppm. Remove only
+existing slowdown, capping the resulting baseline at normal speed (0ppm).
+Sub-microppm conversion roundoff is rounded as in negative refinement; meaningful
+differences below a tier are not promoted. Apply through the existing slew.
+Clear old support and collect a fresh 48-hour qualification after settling;
+do not repeat releases hourly from the same evidence. Both reserve references,
+`initialBaseline`, recovery/refinement permission and ordinary later recovery
+remain intact. This does not redefine the negative-refinement authority budget.
+
+`status().recovery.surplus` reports the latest qualification or blocking reason;
+evaluated checks include support in each half, time-weighted mean and headroom.
+`lastSurplusRelease` retains the latest accepted decision while fresh support
+accumulates. `reserve-surplus-released` records requested/applied release and
+previous/new baseline, alongside support, mean and headroom. It is prioritized
+over routine ramp writes in MR exports. The existing `streamratecontrolrefined`
+event asks an installed collector for its normal extra MR+RS checkpoint.
+
+This is a patient headroom safeguard, not a guarantee of exact balance or a
+300-second target. A biased estimate can spend some surplus unnecessarily; a
+positive imbalance at normal speed cannot be corrected by releasing slowdown.
+Focused controller tests cover tiers, deadband, headroom, evidence gaps/identity,
+phase-varying balance, permission, recovery priority, later reserve loss and
+seven simulated days of feedback. Synthetic tests do not establish live
+endurance behaviour or inaudibility. Deployment and session handover are separate.
 
 ## Historical reserve-protection proposal — superseded
 

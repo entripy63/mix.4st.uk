@@ -160,7 +160,18 @@ Outside that bounded provisional exception, unavailable, unsettled or near-balan
 delayed recovery exit. Same-recovery interruptions retain the opportunity but
 always clear health/entry/exit persistence credit. Ordinary reserve thresholds,
 slew and learning limits are unchanged. Stability is not proof of accuracy;
-one-way learning remains.
+refinement can still lag a changing balance.
+
+With refinement permission, a patient surplus safeguard can release existing
+slowdown, never accelerate beyond normal speed. It checks hourly after 48 hours,
+requiring 42 supported hours (20 in each half), mean Remaining correction above
++5ppm and fresh Reserve low above 300s. It releases half the positive mean,
+rounded down to 25ppm steps, with a 25–200ppm request and a cap at normal speed.
+Gaps earn no support; baseline/evidence identity changes discard old qualification.
+Each release uses the existing slew and starts a fresh 48-hour qualification
+after settling. Reserve references, initial baseline and ordinary recovery are
+retained. This is not a 300s reserve target or protection against every possible
+source of growth. Status and diagnostic exports record support and decisions.
 See the [rate-control guide](tools/manual-stream-rate/README.md).
 
 The separate [minimum-reserve experiment](tools/minimum-reserve/README.md)

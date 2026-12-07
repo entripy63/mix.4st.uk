@@ -104,6 +104,149 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
     event(type) { aud.dispatchEvent(new Event(type)); } };
 }
 
+const HOUR = 3600000;
+async function surplusHarness(remaining = 175, baseline = -400, refine = true) {
+  const h = harness({ balancePpm: baseline + remaining }); await h.start();
+  h.run(`streamRateControl.correct(${baseline})`);
+  h.playFor(120000, 10, 10);
+  h.run(`streamRateControl.recovery(true, { refine: ${refine} })`);
+  h.playFor(70000, 10, 10); // Keep ordinary references at ten, not the later high reserve.
+  return h;
+}
+
+test('surplus release earns 48h support, respects graduated tiers and never speeds above normal', async () => {
+  for (const [remaining, baseline, expected] of [
+    [5, -400, 0], [5.01, -400, 25], [49.99, -400, 25], [80, -400, 25],
+    [99.99, -400, 25], [100, -400, 50], [175, -400, 75], [200, -400, 100],
+    [399.99, -400, 175], [400, -400, 200], [800, -400, 200], [400, -30, 30]
+  ]) {
+    const h = await surplusHarness(remaining, baseline);
+    h.playFor(47 * HOUR, 350, 350);
+    assert.equal(h.status().recovery.lastSurplusRelease, null);
+    h.run('window.addEventListener("streamratecontrolrefined", () => window.surplusCheckpoint = true)');
+    h.playFor(2 * HOUR, 350, 350);
+    const r = h.status().recovery;
+    assert.ok(Math.abs(r.baselinePpm - baseline - expected) < 1e-6, `${remaining}: ${r.baselinePpm}`);
+    assert.equal(r.reference, 10); assert.equal(r.low.reference, 10);
+    assert.ok(Math.abs(r.initialBaselinePpm - baseline) < 1e-6);
+    assert.equal(r.enabled, true); assert.equal(r.refinementEnabled, true);
+    assert.equal(h.run('!!window.surplusCheckpoint'), expected > 0);
+    if (expected) {
+      const decision = r.lastSurplusRelease;
+      assert.ok(decision.supportedHours >= 42);
+      assert.ok(decision.halfHours.every(hours => hours >= 20));
+      assert.ok(Math.abs(decision.appliedStepPpm - expected) < 1e-6);
+      const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
+      assert.equal(report.events.filter(e => e.type === 'reserve-surplus-released').length, 1);
+    } else assert.equal(r.surplus.reason, 'not-growing');
+  }
+});
+
+test('surplus headroom is fresh Reserve low, retains earlier support and leaves recovery available', async () => {
+  const h = await surplusHarness();
+  h.playFor(49 * HOUR, 400, 300);
+  assert.equal(h.status().recovery.lastSurplusRelease, null);
+  assert.equal(h.status().recovery.surplus.reason, 'insufficient-headroom');
+  h.playFor(HOUR, 400); // Current reserve cannot substitute for missing Reserve low.
+  assert.equal(h.status().recovery.lastSurplusRelease, null);
+  h.playFor(HOUR, 400, 301);
+  assert.ok(h.status().recovery.lastSurplusRelease);
+  h.playFor(46 * HOUR, 400, 301);
+  assert.equal(h.run('streamRateControl.report().events.filter(e => e.type === "reserve-surplus-released").length'), 1);
+  h.playFor(310000, 7.9, 7.9);
+  assert.equal(h.status().recovery.mode, 'recovery');
+  h.playFor(150000, 10, 10);
+  assert.equal(h.status().recovery.mode, 'baseline');
+  assert.equal(h.status().recovery.reference, 10);
+});
+
+test('surplus rejects held evidence, unsupported identities, missing half support and manual opt-out', async () => {
+  for (const fault of ['held', 'gap', 'identity', 'permission', 'clock']) {
+    const h = await surplusHarness();
+    h.playFor(24 * HOUR, 350, 350);
+    h.run('window.savedEstimate = reserveView.estimate; window.savedStamp = performance.now() - 180000');
+    if (fault === 'held') h.run(`reserveView.estimate = () => ({ ...window.savedEstimate('amber'), sampleMs: window.savedStamp })`);
+    if (fault === 'gap') h.run(`reserveView.estimate = () => ({ available: false, supportedGap: true,
+      continuity: aud.currentSrc, source: 'amber', correctionBaseRate: streamRateControl.status().target, windowMinutes: 360 })`);
+    if (fault === 'identity') h.run(`reserveView.estimate = () => ({ ...window.savedEstimate('amber'), windowMinutes: 240 })`);
+    if (fault === 'permission') h.run('streamRateControl.recovery(true, { refine: false })');
+    if (fault === 'clock') h.advance(6 * HOUR, true);
+    else h.playFor(6 * HOUR, 350, 350);
+    if (['gap', 'held'].includes(fault)) h.run('reserveView.estimate = window.savedEstimate');
+    h.playFor(19 * HOUR, 350, 350);
+    assert.equal(h.status().recovery.lastSurplusRelease, null, fault);
+    if (['gap', 'held', 'clock'].includes(fault)) {
+      assert.equal(h.status().recovery.surplus.reason, 'insufficient-support', fault);
+    }
+  }
+});
+
+test('a short interruption between surplus samples earns no bridged time but retains earlier evidence', async () => {
+  const h = await surplusHarness();
+  h.playFor(47 * HOUR, 350, 350);
+  h.event('waiting');
+  h.playFor(2 * HOUR, 350, 350);
+  const decision = h.status().recovery.lastSurplusRelease;
+  assert.ok(decision, JSON.stringify(h.status().recovery));
+  assert.ok(decision.supportedHours < 48);
+  assert.ok(decision.supportedHours > 47);
+});
+
+test('surplus uses time-weighted history, not the latest cycle phase, and accepts adequate gapped support', async () => {
+  for (const scenario of ['cycle', 'small-gap', 'unbalanced-coverage', 'recovery-priority']) {
+    const h = await surplusHarness();
+    if (scenario === 'cycle') {
+      h.run(`window.savedEstimate = reserveView.estimate;
+        window.balanceStart = performance.now();
+        reserveView.estimate = () => ({ ...window.savedEstimate('amber'), remainingCorrectionPpm:
+          Math.sin((performance.now() - window.balanceStart) / 86400000 * Math.PI * 2) * 100 })`);
+      h.playFor(49 * HOUR, 350, 350);
+      assert.equal(h.status().recovery.lastSurplusRelease, null);
+      assert.equal(h.status().recovery.surplus.reason, 'not-growing');
+    } else if (scenario === 'recovery-priority') {
+      // This fixture has already collected one minute before returning from
+      // reference acquisition. Align current-guard qualification with the 48h check.
+      h.playFor(47 * HOUR + 53 * 60000 + 55000, 350, 350);
+      h.playFor(310000, 7.9, 350); // The immediate current-reserve guard takes precedence.
+      assert.equal(h.status().recovery.mode, 'recovery');
+      assert.equal(h.status().recovery.lastSurplusRelease, null);
+    } else {
+      h.playFor(6 * HOUR, 350, 350);
+      h.run(`window.savedEstimate = reserveView.estimate;
+        reserveView.estimate = () => ({ ...window.savedEstimate('amber'), available: false, supportedGap: true })`);
+      h.playFor((scenario === 'small-gap' ? 3 : 5) * HOUR, 350, 350);
+      h.run('reserveView.estimate = window.savedEstimate');
+      h.playFor((scenario === 'small-gap' ? 40 : 38) * HOUR, 350, 350);
+      const r = h.status().recovery;
+      if (scenario === 'small-gap') {
+        assert.ok(r.lastSurplusRelease);
+        assert.ok(r.lastSurplusRelease.supportedHours < 45.1);
+      } else {
+        assert.equal(r.lastSurplusRelease, null);
+        assert.equal(r.surplus.reason, 'insufficient-support');
+        assert.ok(r.surplus.supportedHours >= 42);
+        assert.ok(r.surplus.halfHours[0] < 20);
+      }
+    }
+  }
+});
+
+test('seven-day surplus feedback releases patiently and resets support after every accepted baseline', async () => {
+  const h = await surplusHarness(400);
+  let reserve = 350;
+  const releases = new Map();
+  for (let hour = 0; hour < 7 * 24; hour++) {
+    reserve += (h.status().recovery.baselinePpm * -1) * .0036;
+    h.playFor(HOUR, reserve, reserve);
+    const q = h.status().recovery.lastSurplusRelease;
+    if (q) releases.set(q.ms, q);
+  }
+  assert.deepEqual([...releases.values()].map(q => q.requestedStepPpm), [200, 100, 50]);
+  const decisions = [...releases.values()];
+  for (let i = 1; i < decisions.length; i++) assert.ok(decisions[i].ms - decisions[i - 1].ms > 48 * HOUR);
+  assert.ok(Math.abs(h.status().recovery.baselinePpm + 50) < 1e-6);
+});
+
 test('console averaging changes the shared window without changing playback or reserve ownership', async () => {
   const h = harness({ host: 'm.4st.uk' }); await h.start();
   h.run(`window.location = location; state.streamUrl = 'http://localhost/stream';
