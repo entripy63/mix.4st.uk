@@ -11,17 +11,19 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const code = await fs.readFile(new URL('../rate-observation.js', import.meta.url), 'utf8');
 const HOUR = 3600000;
-function harness({ hostname = 'm.4st.uk', protocol = 'https:', failure = false } = {}) {
+function harness({ hostname = 'm.4st.uk', protocol = 'https:', responses = [204], startHour = 0 } = {}) {
   let now = 0, media = 1;
   const requests = [], control = { actual: .9998, recovery: { enabled: true, mode: 'baseline', baselinePpm: -200 } };
   const preference = { enabled: true };
   const context = vm.createContext({ URL, location: { hostname, protocol, href: `${protocol}//${hostname}/` },
-    Date: class extends Date { constructor() { super(Date.UTC(2026, 11, 6) + now); } },
+    Date: class extends Date { constructor() { super(Date.UTC(2026, 11, 6) + startHour * HOUR + now); } },
     document: { querySelector: () => ({ src: 'https://m.4st.uk/asset.js?v=abc123' }) },
     storage: { getBool: () => preference.enabled },
     streamRateControl: { status: () => control },
     fetch(url, options) { requests.push({ url, ...options, packet: JSON.parse(options.body) });
-      return failure ? Promise.reject(new Error('offline')) : Promise.resolve({ status: 204 }); } });
+      const response = responses[Math.min(requests.length - 1, responses.length - 1)];
+      if (response instanceof Error) return Promise.reject(response);
+      return typeof response === 'number' ? Promise.resolve({ status: response }) : response; } });
   vm.runInContext(code, context);
   const settings = { station: 'https://private.invalid/my-secret-stream', eligible: true,
     progressing: true, available: true, reserve: 23.987, low: 22.234, ppm: -190.2 };
@@ -71,24 +73,27 @@ test('pauses, frozen clocks, delayed sampling and station changes do not earn pl
   assert.equal(other.requests.length, 1);
 });
 
-test('unavailable evidence delays the baseline and cannot confirm an outlier', () => {
+test('unavailable evidence delays the baseline and cannot confirm an outlier', async () => {
   const h = harness(); h.run(13 * HOUR, { available: false });
   assert.equal(h.requests.length, 0);
   h.tick(5000, { available: true, ppm: 0 }); assert.equal(h.requests.length, 1);
+  await delay(0);
   h.run(12 * HOUR);
   h.run(25 * 60000, { low: 201 }); h.run(10 * 60000, { available: false });
   h.run(30 * 60000, { available: true }); assert.equal(h.requests.length, 1);
   h.tick(); assert.equal(h.requests.length, 2);
 });
 
-test('outliers use low reserve and absolute imbalance, with strict thresholds, persistence and cooldown', () => {
+test('outliers use low reserve and absolute imbalance, with strict thresholds, persistence and cooldown', async () => {
   for (const outlier of [{ low: 200.1 }, { ppm: 101 }, { ppm: -101 }]) {
     const h = harness(); h.run(12 * HOUR, { ppm: 0 });
+    await delay(0);
     h.run(HOUR, { low: 200, reserve: 250, ppm: -100 }); // Current reserve alone is not an outlier.
     assert.equal(h.requests.length, 1);
     h.run(10 * HOUR, { low: 22, ...outlier }); assert.equal(h.requests.length, 1);
     h.run(HOUR); assert.equal(h.requests.length, 2);
     assert.equal(h.requests[1].packet.reason, 'outlier');
+    await delay(0);
     h.run(24 * HOUR); assert.equal(h.requests.length, 2);
     h.tick(5000, { low: 22, ppm: 0 });
     h.run(30 * 60000, outlier); assert.equal(h.requests.length, 2);
@@ -96,13 +101,107 @@ test('outliers use low reserve and absolute imbalance, with strict thresholds, p
   }
 });
 
-test('failed delivery is not retried, reload starts over, and non-app hosts never send', async () => {
-  const h = harness({ failure: true }); h.run(36 * HOUR);
-  await delay(0); assert.equal(h.requests.length, 1);
+test('reload starts over and non-app hosts never send', () => {
   const reloaded = harness(); reloaded.run(HOUR); assert.equal(reloaded.requests.length, 0);
   for (const options of [{ hostname: 'localhost' }, { hostname: 'm.4st.uk.evil.invalid' }, { protocol: 'http:' }]) {
     const blocked = harness(options); blocked.run(13 * HOUR); assert.equal(blocked.requests.length, 0);
   }
+});
+
+test('temporary failures retry the identical anonymous observation once after thirty minutes', async () => {
+  for (const failure of [503, 500, 599, new Error('offline')]) {
+    const h = harness({ responses: [failure, 204] });
+    h.run(12 * HOUR); await delay(0);
+    h.run(HOUR / 2 - 5000, { low: 400, ppm: 250, available: false });
+    assert.equal(h.requests.length, 1);
+    h.tick(); assert.equal(h.requests.length, 2);
+    assert.equal(h.requests[1].body, h.requests[0].body);
+    assert.equal(h.requests[1].credentials, 'omit');
+    assert.equal(h.requests[1].referrerPolicy, 'no-referrer');
+    await delay(0);
+    h.run(3 * HOUR); assert.equal(h.requests.length, 2);
+    assert.equal(h.control.actual, .9998);
+    assert.equal(h.control.recovery.baselinePpm, -200);
+  }
+});
+
+test('success and non-server responses never retry; a failed retry is final', async () => {
+  for (const status of [204, 200, 400, 422, 429, 404]) {
+    const h = harness({ responses: [status] }); h.run(12 * HOUR); await delay(0);
+    h.run(3 * HOUR); assert.equal(h.requests.length, 1, String(status));
+  }
+  for (const failure of [503, new Error('offline')]) {
+    const h = harness({ responses: [failure] }); h.run(12 * HOUR); await delay(0);
+    h.run(HOUR / 2); await delay(0);
+    h.run(36 * HOUR); assert.equal(h.requests.length, 2);
+  }
+});
+
+test('retries require progressing playback and expire after two hours, including sampling gaps', async () => {
+  for (const pause of [{ eligible: false }, { progressing: false }]) {
+    const h = harness({ responses: [503, 204] }); h.run(12 * HOUR); await delay(0);
+    h.run(HOUR, pause); assert.equal(h.requests.length, 1);
+    h.tick(5000, { eligible: true, progressing: true }); h.tick();
+    assert.equal(h.requests.length, 2);
+  }
+  const boundary = harness({ responses: [503, 204] }); boundary.run(12 * HOUR); await delay(0);
+  boundary.run(2 * HOUR - 5000, { progressing: false });
+  boundary.tick(5000, { progressing: true }); assert.equal(boundary.requests.length, 2);
+  for (const gap of [false, true]) {
+    const h = harness({ responses: [503, 204] }); h.run(12 * HOUR); await delay(0);
+    if (gap) h.tick(2 * HOUR + 5000);
+    else h.run(2 * HOUR + 5000, { eligible: false });
+    h.tick(5000, { eligible: true }); h.tick(); h.run(HOUR);
+    assert.equal(h.requests.length, 1);
+  }
+});
+
+test('station changes and opt-out cancel pending retries, even with late failure responses', async () => {
+  for (const late of [false, true]) for (const cancel of ['station', 'preference']) {
+    let resolve;
+    const response = late ? new Promise(done => { resolve = done; }) : 503;
+    const h = harness({ responses: [response] }); h.run(12 * HOUR); await delay(0);
+    if (cancel === 'station') h.tick(5000, { station: 'https://other.invalid/radio' });
+    else { h.preference.enabled = false; h.tick(); h.preference.enabled = true; }
+    if (late) { resolve({ status: 503 }); await delay(0); }
+    h.run(3 * HOUR); assert.equal(h.requests.length, 1);
+  }
+});
+
+test('requests never overlap, even when station changes or expiry discard the original observation', async () => {
+  let resolve;
+  const h = harness({ responses: [new Promise(done => { resolve = done; }), 204] });
+  h.run(12 * HOUR); h.tick(5000, { station: 'https://other.invalid/radio' });
+  h.run(13 * HOUR); assert.equal(h.requests.length, 1);
+  resolve({ status: 503 }); await delay(0);
+  h.tick(); assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].packet.reason, 'baseline');
+});
+
+test('retries count against the UTC daily budget and start the next twelve-hour cooldown', async () => {
+  const h = harness({ responses: [503, 204, 503, 204] });
+  h.run(12 * HOUR, { ppm: 0 }); await delay(0);
+  h.run(HOUR / 2); await delay(0); assert.equal(h.requests.length, 2);
+  h.run(11.5 * HOUR, { low: 250 }); // Midnight: new day, but only 11.5 hours since retry.
+  assert.equal(h.requests.length, 2);
+  h.run(HOUR / 2 - 5000); assert.equal(h.requests.length, 2);
+  h.tick(); assert.equal(h.requests.length, 3); await delay(0);
+  h.run(HOUR / 2); assert.equal(h.requests.length, 4); await delay(0);
+  h.tick(5000, { low: 22 }); h.run(12 * HOUR, { low: 250 });
+  assert.equal(h.requests.length, 4); // Two attempts already consumed on this UTC day.
+  h.run(11 * HOUR); assert.equal(h.requests.length, 5);
+});
+
+test('a retry cannot exceed the daily budget, but can use the next UTC day within its lifetime', async () => {
+  const full = harness({ responses: [204, 503, 204], startHour: 12 });
+  full.run(12 * HOUR, { ppm: 0 }); await delay(0); // First attempt at midnight.
+  full.run(12 * HOUR, { low: 250 }); await delay(0); // Second at midday.
+  assert.equal(full.requests.length, 2);
+  full.run(3 * HOUR); assert.equal(full.requests.length, 2);
+  const midnight = harness({ responses: [503, 204], startHour: 11 + 50 / 60 });
+  midnight.run(12 * HOUR); await delay(0); // First attempt at 23:50 UTC.
+  midnight.run(HOUR / 2); assert.equal(midnight.requests.length, 2); await delay(0);
+  midnight.run(3 * HOUR); assert.equal(midnight.requests.length, 2);
 });
 
 test('the existing automatic-reporting opt-out also blocks sparse rate reports', () => {

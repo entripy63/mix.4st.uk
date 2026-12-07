@@ -357,8 +357,14 @@ URLs/fingerprints, session IDs, nicknames, UA and diagnostics. After the baselin
 new Reserve low >200s or absolute imbalance >100ppm conditions need thirty
 minutes of fresh supporting samples. The baseline counts any current outlier as
 already reported. An unchanged outlier does not repeat; departures and fresh
-re-entry can qualify again, subject to twelve hours between attempts and two per
-UTC day per tab. Delivery is best-effort, without retries, cookies or referrers.
+re-entry can qualify again, subject to twelve hours since the latest attempt and
+two attempts per UTC day per tab, including retries. A network failure or HTTP
+5xx permits one retry of the identical observation after thirty minutes, only
+while playback progresses and no later than two hours after the original attempt.
+This retry alone bypasses twelve-hour spacing; other HTTP responses do not retry.
+Pending retries stay in memory and are discarded on station change, reload or
+reporting opt-out. Requests never overlap. A lost response can cause a duplicate;
+delivery remains best-effort, without cookies or referrers.
 This is a long-session sample, not a population survey or playback guarantee.
 
 `rate-observation.php` accepts only the bounded numeric schema (2 KiB maximum),
