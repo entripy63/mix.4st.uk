@@ -1526,6 +1526,8 @@ test('startup HTTP failure selects the next proxy for the same upstream and reta
     'http://c2/?url=http%3A%2F%2Fstation%2Flive&icy=1',
     'http://us/?url=http%3A%2F%2Fstation%2Flive&icy=1'
   ]);
+  assert.deepEqual(h.players.map(p => p.options.bufferLength), [10, 10],
+    'Proxy fallback before programme playback retains the initial readiness threshold');
   assert.equal(h.players[0].state, 'stopped');
   assert.equal(h.stored.get('streamUrl'), 'http://us/?url=http%3A%2F%2Fstation%2Flive');
   assert.equal(h.stored.get('streamDisplayText'), 'Station');
@@ -1543,7 +1545,10 @@ test('startup HTTP failure selects the next proxy for the same upstream and reta
   h.advance(1999); assert.equal(h.players.length, 2);
   h.advance(1); assert.equal(h.players.length, 3);
   assert.equal(h.players[2].url, h.players[1].url);
+  assert.equal(h.players[2].options.bufferLength, 3, 'Established playback earns a shorter replacement wait');
   assert.equal(h.milestones.find(e => e.phase === 'http-retry-scheduled').retryDelayMs, 2000);
+  await h.run('streamPlay("http://station/other", "Other station")');
+  assert.equal(h.players.at(-1).options.bufferLength, 10, 'A new station starts with ten seconds again');
 });
 
 test('startup HTTP fallback never loops, skips earlier proxies and does not mistake a placeholder for programme audio', async () => {

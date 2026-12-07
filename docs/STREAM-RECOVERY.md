@@ -436,7 +436,7 @@ That historical trial selected ten seconds only for the known DVR upstream
 `88.208.218.19:9106/stream`, directly or wrapped in a proxy's `url` parameter;
 other endpoints request three seconds.
 
-The repository startup request is ten seconds for every
+The repository initial-startup request is ten seconds for every
 station, regardless of endpoint, proxy or display name. The shared
 `STREAM_STARTUP_BUFFER_SECONDS` value in `core.js` supplies the player option
 and timed-fade startup allowance. This replaces the DVR-specific endpoint test.
@@ -452,10 +452,23 @@ Resumed playback or stop clears it; late callbacks from stopped/superseded playe
 cannot resurrect it or overwrite a newer connection's message. This uses the
 existing library callbacks and does not add buffering waits or alter recovery.
 
-This increases the initial readiness threshold for each new internal player,
-including a decoder constructed after failed or PCM matching. Encoded-frame
-matching keeps the existing decoder. It does not refill a running decoder to ten
-seconds, deliberately restart healthy playback, add adaptation or change retries.
+After established programme playback, a native-MSE replacement uses a
+three-second readiness minimum, both for app-managed recovery and internal
+failed/PCM-match handoffs. The library captures the old native decoder's
+threshold before construction changes the shared audio element, lowering it
+only after programme time has advanced (not during the looping placeholder).
+Subsequent replacements retain that shorter threshold. Initial buffering,
+startup proxy fallback and a new user-selected station retain ten seconds.
+Encoded-frame matching keeps the existing decoder and its reserve unchanged.
+Neither minimum caps reserve: a source burst may supply substantially more.
+No station classification, new handoff scheduling or retry-policy change is added.
+
+A replacement can therefore acquire a control reference below five seconds.
+The existing healthy-minute acquisition, five-minute entry persistence and
+5s/10s threshold floors remain unchanged. Recovery can take hours to rebuild
+ten seconds; successful completion promotes low references to ten seconds for
+the subsequent 8–10s band. Learned correction is retained, but fresh buffering
+does not earn observation support. Shorter waits do not guarantee gapless joins.
 Startup/replacement can take longer; a source burst can fill the reserve faster
 than real time. More reserve can bridge short delivery gaps but cannot guarantee
 75 hours on one decoder or repair different/missing programme content.
@@ -645,7 +658,8 @@ SHA-256 of the main bundle:
 - Richer observer with terminal-event qualification (before arrival capture): `5dc1349a008c73c12c4f27e0c388554097e6cecf5518635099404aeb59697847`
 - Local passive-arrival observer: `b83ce13146e40b5d875cfc7400aea3cbc4db3aa77227f9f88d9f85ee27ed26f8`
 - Startup-play cancellation: `2620b9ae849d4c9d228e0c6221d7cbd11713ba51001d1397653c327d77fdbc79`
-- Current local pre-play recovery deadline guard: `406487b3e5abf6279fef47470758293e55f4167584a07b2fd2415fa11d92f55f`
+- Pre-play recovery deadline guard: `406487b3e5abf6279fef47470758293e55f4167584a07b2fd2415fa11d92f55f`
+- Current local three-second native reconnect minimum: `b1df0e785e29f597320d002830c42e1f2bf6a78030078c430aee99a4252c2a9f`
 
 Verify with `node tools/patch-icecast-player.mjs --check`. To regenerate from a
 separately preserved pristine bundle, put that file at its original vendor path

@@ -18,8 +18,26 @@ const refillHash = 'aa932a28904fd154768f3c04ae08017b16e83712ae22440da32fc498dc99
 const completionHash = '5dc1349a008c73c12c4f27e0c388554097e6cecf5518635099404aeb59697847';
 const arrivalHash = 'b83ce13146e40b5d875cfc7400aea3cbc4db3aa77227f9f88d9f85ee27ed26f8';
 const playCancellationHash = '2620b9ae849d4c9d228e0c6221d7cbd11713ba51001d1397653c327d77fdbc79';
-const patchedHash = '406487b3e5abf6279fef47470758293e55f4167584a07b2fd2415fa11d92f55f';
+const recoveryDeadlineHash = '406487b3e5abf6279fef47470758293e55f4167584a07b2fd2415fa11d92f55f';
+const patchedHash = 'b1df0e785e29f597320d002830c42e1f2bf6a78030078c430aee99a4252c2a9f';
 const hash = source => createHash('sha256').update(source).digest('hex');
+
+function patchReconnectBuffer(source) {
+  const before = 'case k:case D:o.icecastMetadataQueue=c,o.codecUpdateQueue=l,[this.Ls,this.ge]=this.ve(t,s,e),this.Se.push(...o.syncFrames),h=setTimeout(u,Math.max(o.syncDelay,0))';
+  assert.equal(source.split(before).length, 2, 'Reconnect buffer patch must match exactly once');
+  // Capture the old native decoder before construction changes the shared audio
+  // element. Placeholder/never-played startup retains its original threshold.
+  // Carry a shorter threshold through subsequent replacements, without changing
+  // the instance option or the exact-frame path that retains its decoder.
+  return source.replace(before, `case k:case D: {
+  const bufferLength = o instanceof it && !this.oi.loop && o.currentTime > 0
+    ? Math.min(o.ci, 3) : o.ci;
+  o.icecastMetadataQueue=c; o.codecUpdateQueue=l;
+  [this.Ls,this.ge]=this.ve(t,s,e);
+  if (this.Ls instanceof it) this.Ls.ci = bufferLength;
+  this.Se.push(...o.syncFrames); h=setTimeout(u,Math.max(o.syncDelay,0));
+}`);
+}
 
 function patchRecoveryDeadline(source) {
   // Both startup's silent play and programme PLAY_READY must check the current
@@ -306,7 +324,7 @@ export function patchIcecastPlayer(source) {
 })(),s.get(this)[pt]=0`);
   // The upstream mapping no longer describes this modified file.
   source = source.replace(/\/\/# sourceMappingURL=icecast-metadata-player-1\.17\.13\.main\.min\.js\.map\s*$/, '');
-  return patchRecoveryDeadline(patchPlayCancellation(patchArrivalObservation(patchReserveCompletion(patchReserveObservation(patchCrcAttribution(patchCrcSearch(patchBufferRetention(patchTiming('// Local recovery patch: see tools/patch-icecast-player.mjs and docs/STREAM-RECOVERY.md\n' + source)))))))));
+  return patchReconnectBuffer(patchRecoveryDeadline(patchPlayCancellation(patchArrivalObservation(patchReserveCompletion(patchReserveObservation(patchCrcAttribution(patchCrcSearch(patchBufferRetention(patchTiming('// Local recovery patch: see tools/patch-icecast-player.mjs and docs/STREAM-RECOVERY.md\n' + source))))))))));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -317,7 +335,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } else {
     assert.ok(!process.argv.includes('--check'), 'Bundle is not the reviewed patched version');
     const result = hash(source) === upstreamHash ? patchIcecastPlayer(source)
-      : patchRecoveryDeadline(hash(source) === playCancellationHash ? source
+      : hash(source) === recoveryDeadlineHash ? patchReconnectBuffer(source)
+      : patchReconnectBuffer(patchRecoveryDeadline(hash(source) === playCancellationHash ? source
       : patchPlayCancellation(hash(source) === arrivalHash ? source
       : hash(source) === completionHash ? patchArrivalObservation(source) : patchArrivalObservation(patchReserveCompletion(patchReserveObservation(
       [refillHash, preRefillHash, attributionHash].includes(hash(source)) ? source
@@ -325,7 +344,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         : hash(source) === cleanupHash ? patchCrcAttribution(patchCrcSearch(source))
         : [timingHash, retentionHash].includes(hash(source)) ? patchCrcAttribution(patchCrcSearch(patchBufferRetention(source)))
         : hash(source) === recoveryHash ? patchCrcAttribution(patchCrcSearch(patchBufferRetention(patchTiming(source))))
-        : assert.fail('Unrecognised vendor bundle'))))));
+        : assert.fail('Unrecognised vendor bundle')))))));
     assert.equal(hash(result), patchedHash, 'Generated patch must match the reviewed bundle');
     await writeFile(file, result);
     console.log(`Patched IcecastMetadataPlayer: ${hash(result)}`);

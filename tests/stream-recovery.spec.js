@@ -157,9 +157,12 @@ test.beforeAll(async () => {
         setTimeout(() => write(Buffer.concat(batch.slice(8))), kind.endsWith('late') ? 750 : 150);
       } else write(Buffer.concat(batch));
       offset += count(3);
+      let batches = 0;
       const timer = setInterval(() => {
         write(Buffer.concat(data.slice(offset, offset + count(1))));
         offset += count(1);
+        // Progress matching across batches, but never supply ten seconds.
+        if (kind.endsWith('-limited') && ++batches === 5) clearInterval(timer);
       }, 1000);
       res.on('close', () => clearInterval(timer));
     }
@@ -173,7 +176,7 @@ test.afterAll(async () => {
   await new Promise(resolve => server.close(resolve));
 });
 
-async function start(page, kind = 'pcm', holdPlay = false, bufferLength = 0.25) {
+async function start(page, kind = 'pcm', holdPlay = false, bufferLength = 0.25, retryTimeout = 1) {
   const id = `${Date.now()}-${kind}`;
   await page.route('**/*', route => {
     const url = route.request().url();
@@ -184,7 +187,7 @@ async function start(page, kind = 'pcm', holdPlay = false, bufferLength = 0.25) 
   await page.addScriptTag({ url: `${origin}/vendor/icecast-metadata-player-1.17.13.main.min.js` });
   await page.evaluate(() => { window.playbackDiagnostics = { requestAttempt: () => undefined }; });
   await page.addScriptTag({ content: wrapper });
-  await page.evaluate(({ url, holdPlay, bufferLength }) => {
+  await page.evaluate(({ url, holdPlay, bufferLength, retryTimeout }) => {
     window.audio = new Audio();
     window.events = [];
     const context = new AudioContext();
@@ -198,7 +201,7 @@ async function start(page, kind = 'pcm', holdPlay = false, bufferLength = 0.25) 
       return Math.sqrt(data.reduce((sum, value) => sum + value * value, 0) / data.length);
     };
     window.player = new IcecastMetadataPlayer(url, {
-      audioElement: audio, metadataTypes: [], bufferLength, retryTimeout: 1,
+      audioElement: audio, metadataTypes: [], bufferLength, retryTimeout,
       onWarn: (...messages) => events.push({ type: 'sync', messages: messages.map(String), at: performance.now() }),
       onError: (...messages) => events.push({ type: 'error', messages: messages.map(String), at: performance.now() })
     });
@@ -216,7 +219,7 @@ async function start(page, kind = 'pcm', holdPlay = false, bufferLength = 0.25) 
       };
     }
     document.querySelector('#start').onclick = () => { context.resume(); player.play(); };
-  }, { url: `${origin}/stream?id=${id}&kind=${kind}`, holdPlay, bufferLength });
+  }, { url: `${origin}/stream?id=${id}&kind=${kind}`, holdPlay, bufferLength, retryTimeout });
   await page.click('#start');
   await expect.poll(() => page.evaluate(() => audio.currentTime)).toBeGreaterThan(0.3);
   await expect.poll(() => page.evaluate(() => rms())).toBeGreaterThan(0.01);
@@ -637,6 +640,29 @@ test('ten-second startup reserve survives cleanup and a six-second delivery gap'
   await page.request.get(`${origin}/feed?id=${id}&seconds=6`);
   await expect.poll(() => page.evaluate(() => audio.currentTime)).toBeGreaterThan(before.clock + 6.5);
 });
+
+for (const kind of ['pcm-limited', 'failed-limited']) {
+  test(`${kind} replacement resumes with three seconds without waiting for ten`, async ({ page }) => {
+    test.setTimeout(30000);
+    const disconnect = await start(page, kind, false, 10, 5);
+    if (kind === 'failed-limited') {
+      // Exhaust the real old buffer before asynchronous PCM alignment can finish.
+      await page.evaluate(() => { audio.currentTime = audio.buffered.end(0) - .01; });
+    }
+    const before = await page.evaluate(() => ({ source: audio.src, clock: audio.currentTime }));
+    await disconnect();
+    await expect.poll(() => page.evaluate(() => events.filter(event => event.type === 'sync')
+      .flatMap(event => event.messages)), { timeout: 15000 })
+      .toEqual(expect.arrayContaining([expect.stringMatching(kind === 'pcm-limited'
+        ? /% confidence/ : /Unable to sync old and new request/)]));
+    await expect.poll(() => page.evaluate(() => audio.src), { timeout: 15000 }).not.toBe(before.source);
+    await expect.poll(() => page.evaluate(() => audio.currentTime), { timeout: 15000 }).toBeGreaterThan(.3);
+    expect(await page.evaluate(() => audio.buffered.end(0))).toBeGreaterThanOrEqual(3);
+    expect(await page.evaluate(() => audio.buffered.end(0))).toBeLessThan(9);
+    await expect.poll(() => page.evaluate(() => rms())).toBeGreaterThan(.01);
+    expect(await page.evaluate(() => events.some(event => event.type === 'retrytimeout'))).toBe(false);
+  });
+}
 
 for (const kind of ['crc', 'pcm']) {
   test(`ten-second reserve recovers through ${kind} matching`, async ({ page }) => {
@@ -1547,12 +1573,13 @@ test.describe('limited patience app recovery', () => {
     const restart = await page.evaluate(() => playbackDiagnostics.report().transitions.find(e => e.type === 'patience-restart'));
     expect(restart.starvationMs).toBeGreaterThanOrEqual(10000);
     expect(restart.starvationMs).toBeLessThan(12000);
-    await page.request.get(`${origin}/feed?id=${id}&seconds=4`);
+    await page.request.get(`${origin}/feed?id=${id}&seconds=2`);
     await expect(page.getByRole('status').filter({ hasText: 'Buffering…' })).toBeVisible();
     expect(await page.evaluate(() => aud.currentTime)).toBe(0);
-    await page.request.get(`${origin}/feed?id=${id}&seconds=9`);
+    await page.request.get(`${origin}/feed?id=${id}&seconds=2`);
     await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
-      .find(e => e.type === 'patience-resumed')?.bufferSeconds)).toBeGreaterThan(10);
+      .find(e => e.type === 'patience-resumed')?.bufferSeconds)).toBeGreaterThan(3);
+    expect(await page.evaluate(() => aud.buffered.end(0))).toBeLessThan(5);
     await expect(page.getByRole('status').filter({ hasText: /Reconnecting…|Buffering…/ })).toHaveCount(0);
     await expect(page.locator('#playPauseBtn')).toHaveText('❚❚');
     // Less than one minute of normal playback must not grant another restart.
@@ -1707,8 +1734,7 @@ for (const kind of ['pcm', 'crc']) {
       message.includes(kind === 'pcm' ? '% confidence' : 'overlapping audio')), kind), { timeout: 15000 }).toBe(true);
     if (kind === 'pcm') {
       await expect.poll(() => page.evaluate(() => aud.currentSrc), { timeout: 15000 }).not.toBe(before.source);
-      await expect(page.getByRole('status').filter({ hasText: 'Buffering…' })).toBeVisible();
-      // A new decoder must now accumulate ten seconds before it can resume.
+      // A replacement decoder resumes after three seconds, retaining burst excess.
       await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 15000 }).toBeGreaterThan(0.7);
       expect(await page.evaluate(() => aud.currentTime)).toBeLessThan(before.clock);
     }

@@ -812,8 +812,9 @@ async function streamPlay(url, displayText) {
     const player = streamPlayer = new IcecastMetadataPlayer(icyUrl, {
       audioElement: aud,
       metadataTypes: ['icy'],
-      // Startup/replacement threshold, not a target for an already-playing decoder.
-      bufferLength: STREAM_STARTUP_BUFFER_SECONDS,
+      // Only established programme playback earns the shorter replacement wait.
+      // Startup proxy fallback still uses ten seconds; neither value caps reserve.
+      bufferLength: played ? Math.min(STREAM_STARTUP_BUFFER_SECONDS, 3) : STREAM_STARTUP_BUFFER_SECONDS,
       enableLogging: true,
       onLoad: () => playbackDiagnostics.milestone('library-load', { attempt }),
       onStreamStart: () => playbackDiagnostics.milestone('stream-start', { attempt }),

@@ -37,8 +37,10 @@ playback rates, reserve targets and retry policy are unchanged by that feedback.
 
 Every station requests a ten-second startup
 buffer, replacing the DVR-only ten-second / other-stations three-second split.
-This also applies to replacement decoders, not to already-playing buffers.
-Startup bursts can satisfy it immediately; otherwise the Buffering message stays
+After established playback, replacement decoders use a three-second minimum;
+startup proxy fallback and a newly selected station still use ten seconds.
+Neither minimum caps reserve or refills an already-playing decoder. Startup
+bursts can satisfy either immediately; otherwise the Buffering message stays
 while the missing audio arrives. A local feedback fix also restores that message
 when an internal replacement decoder buffers, and clears it on resumed playback
 or stop without letting superseded players overwrite newer connection feedback.
