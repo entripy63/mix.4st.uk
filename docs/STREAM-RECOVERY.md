@@ -131,6 +131,17 @@ a saved last-resort route retries ordinary routes on the next new start. Healthy
 uninterrupted playback is never migrated just to leave a last-resort proxy.
 Initial HTTP failures use the separate startup fallback below.
 
+An established-playback reconnection through a configured proxy also has a
+five-second response-header deadline when an untried alternative remains.
+Expiry cancels that request and tries the next proxy through the same bounded
+recovery episode and further-start allowance. Diagnostics record
+`reconnect-header-timeout` and a `header-timeout` fallback trigger, not a synthetic
+HTTP status. Initial startup, direct/unconfigured routes, and the final route
+without alternatives retain their existing policy. Headers arriving within the
+deadline cancel the timer; subsequent body stalls use existing recovery. Pause,
+station changes and teardown cancel pending header waits. The Worker retains its
+own fifteen-second upstream-header deadline; no Worker change accompanies this.
+
 The existing fetch wrapper observes real response statuses, capturing the decoder
 owner at request start. This is essential because the library can suppress its
 HTTP error callback while already retrying a network error. Its internal retry

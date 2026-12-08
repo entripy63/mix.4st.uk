@@ -113,9 +113,13 @@ test.beforeAll(async () => {
         res.writeHead(status, { 'Access-Control-Allow-Origin': '*' });
         res.end(); return;
       }
-      if (status === 'body') {
+      if (status === 'body' || status === 'body-prefix') {
         res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Access-Control-Allow-Origin': '*' });
-        res.flushHeaders(); return;
+        res.flushHeaders();
+        // Expose headers through Firefox's intercepted fetch without supplying
+        // any complete audio frame or enough data to start the decoder.
+        if (status === 'body-prefix') res.write(Buffer.alloc(1024));
+        return;
       }
     }
     res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Access-Control-Allow-Origin': '*' });
@@ -1430,6 +1434,102 @@ test.describe('limited patience app recovery', () => {
     await page.locator('#playPauseBtn').click();
   });
 
+  test('header timeout recovery tries ordinary proxies then home and retains correction', async ({ page }) => {
+    test.setTimeout(45000);
+    const id = `${Date.now()}-app-header-timeout`;
+    await page.evaluate(() => { aud.preservesPitch = false; streamRateControl.arm(); });
+    await startProxyRecovery(page, id, 'a', ['a', 'home', 'b']);
+    await expect.poll(() => page.evaluate(() => streamRateControl.status().phase)).toBe('active');
+    await page.evaluate(() => streamRateControl.correct(-25));
+    await expect.poll(() => page.evaluate(() => aud.playbackRate), { timeout: 8000 }).toBeCloseTo(.999975, 8);
+    sessions.get(id).plan = ['headers', 'headers', 200];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(event => event.type === 'reconnect-header-timeout')?.timeoutMs), { timeout: 8000 }).toBe(5000);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(event => event.type === 'http-resumed')?.retryCount), { timeout: 18000 }).toBe(2);
+    const session = sessions.get(id);
+    expect(session.routes).toEqual(['/proxy-a', '/proxy-a', '/proxy-b', '/proxy-home']);
+    for (const index of [1, 2]) {
+      expect(session.requestsAt[index + 1] - session.requestsAt[index]).toBeGreaterThanOrEqual(4900);
+      expect(session.requestsAt[index + 1] - session.requestsAt[index]).toBeLessThan(7000);
+      expect(session.closed).toContain(index + 1);
+    }
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(event => event.type === 'http-proxy-fallback'))).toMatchObject({ trigger: 'header-timeout', retryCount: 2 });
+    expect(await page.evaluate(() => aud.buffered.end(0) - aud.currentTime)).toBeLessThan(7);
+    await expect.poll(() => page.evaluate(() => aud.playbackRate)).toBeCloseTo(.999975, 8);
+    await page.locator('#playPauseBtn').click();
+  });
+
+  test('header deadline leaves the final proxy waiting under existing recovery policy', async ({ page }) => {
+    const id = `${Date.now()}-app-header-final`;
+    await startProxyRecovery(page, id, 'a', ['a', 'home']);
+    sessions.get(id).plan = [502, 'headers'];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => sessions.get(id).requests).toBe(3);
+    await page.waitForTimeout(5600);
+    expect(sessions.get(id).routes).toEqual(['/proxy-a', '/proxy-a', '/proxy-home']);
+    expect(sessions.get(id).closed).not.toContain(3);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .some(event => event.type === 'reconnect-header-timeout'))).toBe(false);
+    await page.locator('#playPauseBtn').click();
+  });
+
+  test('header deadline excludes startup and stops watching once headers arrive', async ({ page }) => {
+    test.setTimeout(40000);
+    const id = `${Date.now()}-app-header-startup`;
+    await page.route(url => url.origin === origin && url.pathname === '/proxy-a', async route => {
+      await new Promise(resolve => setTimeout(resolve, 5500));
+      await route.continue();
+    }, { times: 1 });
+    await startProxyRecovery(page, id);
+    expect(sessions.get(id).routes).toEqual(['/proxy-a']);
+    // A replacement with prompt headers but no body must not switch proxies.
+    sessions.get(id).plan = ['body-prefix'];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => sessions.get(id).requests).toBe(2);
+    await page.waitForTimeout(5800);
+    expect(sessions.get(id).routes).toEqual(['/proxy-a', '/proxy-a']);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .some(event => event.type === 'reconnect-header-timeout'))).toBe(false);
+    await page.locator('#playPauseBtn').click();
+  });
+
+  test('headers arriving before the reconnect deadline retain the current proxy', async ({ page }) => {
+    const id = `${Date.now()}-app-header-before-deadline`;
+    await startProxyRecovery(page, id);
+    await page.route(url => url.origin === origin && url.pathname === '/proxy-a', async route => {
+      await new Promise(resolve => setTimeout(resolve, 4200));
+      await route.continue();
+    }, { times: 1 });
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => sessions.get(id).requests, { timeout: 8000 }).toBe(2);
+    await page.waitForTimeout(1800);
+    expect(sessions.get(id).routes).toEqual(['/proxy-a', '/proxy-a']);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .some(event => event.type === 'reconnect-header-timeout'))).toBe(false);
+    await page.locator('#playPauseBtn').click();
+  });
+
+  for (const action of ['pause', 'station-change', 'teardown']) {
+    test(`header deadline cancels on ${action}`, async ({ page }) => {
+      const id = `${Date.now()}-app-header-${action}`;
+      await startProxyRecovery(page, id);
+      sessions.get(id).plan = ['headers'];
+      await page.request.get(`${origin}/break?id=${id}`);
+      await expect.poll(() => sessions.get(id).requests).toBe(2);
+      if (action === 'pause') await page.locator('#playPauseBtn').click();
+      else if (action === 'station-change') await page.evaluate(url => playStream(url, 'Next station', true),
+        `${origin}/stream?id=${id}-next&kind=http`);
+      else await page.evaluate(() => window.dispatchEvent(new Event('beforeunload')));
+      await page.waitForTimeout(5500);
+      expect(sessions.get(id).routes).toEqual(['/proxy-a', '/proxy-a']);
+      expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+        .some(event => event.type === 'reconnect-header-timeout'))).toBe(false);
+    });
+  }
+
   test('502 proxy recovery moves forward after brief resumption and retains correction and selection', async ({ page }) => {
     test.setTimeout(45000);
     const id = `${Date.now()}-app-http-proxies`;
@@ -1538,7 +1638,7 @@ test.describe('limited patience app recovery', () => {
       await page.route(url => url.origin === origin && url.pathname === '/proxy-b', async route => {
         // Separate the failures enough to catch accidentally granting a fresh
         // sixty seconds at each route switch.
-        await new Promise(resolve => setTimeout(resolve, 10000));
+        await new Promise(resolve => setTimeout(resolve, 4000));
         await route.continue();
       });
       sessions.get(id).plan = [502, 502, stalled];
@@ -1700,8 +1800,10 @@ test.describe('limited patience app recovery', () => {
     expect(await page.evaluate(() => playbackDiagnostics.report().transitions
       .findLast(event => event.type === 'http-resumed')?.retryCount)).toBe(1);
     expect(sessions.get(id).requests).toBe(5);
+    // A fresh episode can reconsider earlier ordinary proxies; only the
+    // previous episode's untried-route list excluded the original proxy.
     expect(sessions.get(id).routes).toEqual(status === 502
-      ? ['/proxy-a', '/proxy-a', '/proxy-b', '/proxy-b', '/proxy-c'] : Array(5).fill('/proxy-a'));
+      ? ['/proxy-a', '/proxy-a', '/proxy-b', '/proxy-b', '/proxy-a'] : Array(5).fill('/proxy-a'));
     await page.locator('#playPauseBtn').click();
   });
 

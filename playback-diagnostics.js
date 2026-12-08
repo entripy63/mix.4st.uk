@@ -226,15 +226,16 @@ const playbackDiagnostics = (() => {
   }
 
   function milestone(phase, { attempt = generation, httpStatus, mediaType, bufferSeconds, starvationMs,
-    trigger, waitCount, waitingMs, windowMs, retryCount, retryDelayMs, recoveryMs, episodeMs, remainingMs, outcome } = {}) {
+    trigger, waitCount, waitingMs, windowMs, timeoutMs, retryCount, retryDelayMs, recoveryMs, episodeMs, remainingMs, outcome } = {}) {
     if (['fetch-start', 'fetch-error', 'fetch-headers', 'fetch-first-byte'].includes(phase)) {
       transition(phase, { attempt, httpStatus });
     }
     const recovery = {
-      ...(['continuous', 'short-waits', 'repeated-waits', 'stalled-wait'].includes(trigger) ? { trigger } : {}),
+      ...(['continuous', 'short-waits', 'repeated-waits', 'stalled-wait', 'header-timeout'].includes(trigger) ? { trigger } : {}),
       ...(Number.isFinite(waitCount) ? { waitCount: Math.round(waitCount) } : {}),
       ...(Number.isFinite(waitingMs) ? { waitingMs: Math.round(waitingMs) } : {}),
       ...(Number.isFinite(windowMs) ? { windowMs: Math.round(windowMs) } : {}),
+      ...(Number.isFinite(timeoutMs) ? { timeoutMs: Math.round(timeoutMs) } : {}),
       ...(Number.isFinite(starvationMs) ? { starvationMs: Math.round(starvationMs) } : {}),
       ...(Number.isInteger(retryCount) ? { retryCount } : {}),
       ...(Number.isFinite(retryDelayMs) ? { retryDelayMs: Math.round(retryDelayMs) } : {}),
@@ -245,7 +246,7 @@ const playbackDiagnostics = (() => {
     };
     if (['patience-restart', 'patience-resumed', 'patience-timeout',
       'startup-proxy-fallback', 'startup-proxy-start', 'startup-proxy-resumed',
-      'http-proxy-fallback', 'http-proxy-start',
+      'http-proxy-fallback', 'http-proxy-start', 'reconnect-header-timeout',
       'http-retry-scheduled', 'http-retry-start', 'http-resumed', 'http-recovery-stopped'].includes(phase)) {
       transition(phase, { attempt, httpStatus, ...recovery,
         ...(Number.isFinite(bufferSeconds) ? { bufferSeconds: Math.round(bufferSeconds * 1000) / 1000 } : {})

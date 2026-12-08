@@ -7,6 +7,7 @@
 const _originalFetch = window.fetch;
 let _arrivalRequest = 0;
 let streamHttpFailure = null;
+let streamHeaderWait = null;
 let streamRecoveryAllowed = null;
 let streamHttpRecovering = false;
 playbackDiagnostics.arrivalProducer?.('fetch', 1);
@@ -21,12 +22,21 @@ window.fetch = async function(...args) {
   };
   checkRecovery();
   if (attempt !== undefined) playbackDiagnostics.milestone('fetch-start', { attempt });
+  const controller = attempt !== undefined && streamHeaderWait ? new AbortController() : null;
+  let finishHeaderWait;
+  if (controller) {
+    const signal = args[1]?.signal ?? (args[0] instanceof Request ? args[0].signal : null);
+    args[1] = { ...args[1], signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal };
+    finishHeaderWait = streamHeaderWait(controller, args[1].signal, attempt);
+  }
   let response;
   try {
     response = await _originalFetch.apply(this, args);
   } catch (error) {
     if (attempt !== undefined) playbackDiagnostics.milestone('fetch-error', { attempt });
     throw error;
+  } finally {
+    finishHeaderWait?.();
   }
   try { checkRecovery(); } catch (error) {
     response.body?.cancel().catch(() => {});
@@ -924,6 +934,20 @@ async function streamPlay(url, displayText) {
     streamHttpFailure = (status, requestAttempt) => {
       if (requestAttempt === attempt && !playerStopped && streamPlayer === player && ownsPlayback()) recoverHttp(player, status);
     };
+    streamHeaderWait = (controller, signal, requestAttempt) => {
+      if (requestAttempt !== attempt || !played || playerStopped || streamPlayer !== player || !ownsPlayback()
+          || signal.aborted || !(httpRecovery ? httpRecovery.urls.length : remainingProxyUrls().length)) return;
+      const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); };
+      const timer = setTimeout(() => {
+        finish();
+        if (playerStopped || streamPlayer !== player || !ownsPlayback() || signal.aborted || !allowRecovery(true)) return;
+        playbackDiagnostics.milestone('reconnect-header-timeout', { attempt, timeoutMs: 5000, ...episodeDetails() });
+        controller.abort(new DOMException('Reconnection response headers timed out', 'AbortError'));
+        recoverHttp(player, undefined, true);
+      }, 5000);
+      signal.addEventListener('abort', finish, { once: true });
+      return finish;
+    };
     streamRecoveryAllowed = (owner = player) => owner === player && !playerStopped && streamPlayer === player && allowRecovery();
     playbackDiagnostics.watchPlayer?.(streamPlayer, attempt);
     streamRateControl.watch(streamPlayer);
@@ -946,7 +970,7 @@ async function streamPlay(url, displayText) {
     });
     stopPlayback();
   };
-  const recoverHttp = (player, httpStatus) => {
+  const recoverHttp = (player, httpStatus, headerTimeout = false) => {
     if (replacing) return;
     const now = performance.now();
     if (!played) {
@@ -982,13 +1006,14 @@ async function streamPlay(url, displayText) {
     httpRecovery.resumed = false;
     if (now >= httpRecovery.deadline) { stopHttpRecovery('deadline'); return; }
     if (httpRecovery.count === httpRetryDelays.length) { stopHttpRecovery('request-limit'); return; }
-    const nextUrl = httpStatus === 502 ? httpRecovery.urls.shift() : null;
+    const nextUrl = httpStatus === 502 || headerTimeout ? httpRecovery.urls.shift() : null;
     if (nextUrl) {
       httpRecovery.count++;
       httpRecovery.nextAt = null;
       streamHttpRecovering = true;
       playbackDiagnostics.milestone('http-proxy-fallback', {
-        attempt, httpStatus, retryCount: httpRecovery.count, recoveryMs: now - httpRecovery.start,
+        attempt, httpStatus, ...(headerTimeout ? { trigger: 'header-timeout' } : {}),
+        retryCount: httpRecovery.count, recoveryMs: now - httpRecovery.start,
         ...episodeDetails()
       });
       replacePlayer(player, true, false, nextUrl);
@@ -1193,6 +1218,7 @@ async function streamPlay(url, displayText) {
 async function streamStop(keepArmed = false) {
   streamGeneration++;
   streamHttpFailure = null;
+  streamHeaderWait = null;
   streamRecoveryAllowed = null;
   streamHttpRecovering = false;
   clearInterval(streamRecoveryTimer); streamRecoveryTimer = null;
