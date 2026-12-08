@@ -23,8 +23,11 @@ The `backupUrl` fields are manual recovery references, not automatic failover.
 Station resolution probes proxies in order. Restoring a still-configured saved
 URL initially reuses its route. If an actual playback request returns HTTP
 4xx/5xx before programme audio advances, startup fallback can try later configured
-proxies for the same upstream within one bounded budget; it does not change
-established-playback recovery. See [startup HTTP fallback](STREAM-RECOVERY.md#http-failure-before-programme-playback).
+proxies for the same upstream within one bounded budget. After established
+playback, a confirmed 502 can also advance to later proxies, spending the existing
+HTTP recovery deadline and request allowance; other statuses retain same-route
+recovery. See [bounded HTTP recovery](STREAM-RECOVERY.md#bounded-http-recovery)
+and [startup HTTP fallback](STREAM-RECOVERY.md#http-failure-before-programme-playback).
 
 ### Original production architecture and trial history
 

@@ -735,12 +735,23 @@ async function streamPlay(url, displayText) {
   if (!ownsPlayback()) return;
   playbackDiagnostics.milestone('stop-previous-end', { attempt });
   let started = false, played = false, usedRestart = false, replacing = false;
-  // Only an initial HTTP failure activates fallback; all later proxy attempts
-  // share the original startup's budget, including teardown and buffering.
+  // Initial HTTP fallback shares the original startup's budget across proxies,
+  // including teardown and buffering; established playback has its own episode.
   const startupAt = performance.now();
   let startupFallback = null;
   let httpRecovery = null;
   const httpRetryDelays = [2000, 5000, 10000, 20000, 20000];
+  const laterProxyUrls = () => {
+    const upstream = unwrapProxiedUrl(url);
+    if (!upstream) return [];
+    const candidates = [...new Set(getProxyUrls(upstream))];
+    const current = new URL(url);
+    const index = candidates.findIndex(candidate => {
+      const proxy = new URL(candidate);
+      return proxy.origin === current.origin && proxy.pathname === current.pathname;
+    });
+    return index < 0 ? [] : candidates.slice(index + 1);
+  };
   let starvationAt = null, healthyAt = null, replacementDeadline = null, interruptionAt = null;
   let lastClock = null, lastSource = null, lastTick = performance.now();
   let shortWaits = [], waitingAt = null, recoveryDetails = {};
@@ -937,16 +948,9 @@ async function streamPlay(url, displayText) {
     if (!played) {
       if (!(httpStatus >= 400 && httpStatus <= 599)) { stopHttpRecovery('not-started', httpStatus); return; }
       if (!startupFallback) {
-        const upstream = unwrapProxiedUrl(url);
-        if (!upstream) { stopHttpRecovery('not-started', httpStatus); return; }
-        const candidates = [...new Set(getProxyUrls(upstream))];
-        const current = new URL(url);
-        const index = candidates.findIndex(candidate => {
-          const proxy = new URL(candidate);
-          return proxy.origin === current.origin && proxy.pathname === current.pathname;
-        });
-        if (index < 0 || index === candidates.length - 1) { stopHttpRecovery('not-started', httpStatus); return; }
-        startupFallback = { urls: candidates.slice(index + 1), count: 0, status: httpStatus };
+        const urls = laterProxyUrls();
+        if (!urls.length) { stopHttpRecovery('not-started', httpStatus); return; }
+        startupFallback = { urls, count: 0, status: httpStatus };
       }
       startupFallback.status = httpStatus;
       if (!allowRecovery(true)) return;
@@ -963,7 +967,8 @@ async function streamPlay(url, displayText) {
     beginEpisode(now);
     if (!allowRecovery(true)) return;
     if (!httpRecovery) {
-      httpRecovery = { start: now, deadline: now + 60000, count: 0, nextAt: null, resumed: false };
+      httpRecovery = { start: now, deadline: now + 60000, count: 0, nextAt: null, resumed: false,
+        urls: laterProxyUrls() };
       // HTTP recovery supersedes the shorter patience replacement deadline;
       // both paths share the healthy-playback rearm, not stacked allowances.
       replacementDeadline = null;
@@ -973,6 +978,18 @@ async function streamPlay(url, displayText) {
     httpRecovery.resumed = false;
     if (now >= httpRecovery.deadline) { stopHttpRecovery('deadline'); return; }
     if (httpRecovery.count === httpRetryDelays.length) { stopHttpRecovery('request-limit'); return; }
+    const nextUrl = httpStatus === 502 ? httpRecovery.urls.shift() : null;
+    if (nextUrl) {
+      httpRecovery.count++;
+      httpRecovery.nextAt = null;
+      streamHttpRecovering = true;
+      playbackDiagnostics.milestone('http-proxy-fallback', {
+        attempt, httpStatus, retryCount: httpRecovery.count, recoveryMs: now - httpRecovery.start,
+        ...episodeDetails()
+      });
+      replacePlayer(player, true, false, nextUrl);
+      return;
+    }
     const delay = httpRetryDelays[httpRecovery.count++];
     streamHttpRecovering = true;
     httpRecovery.nextAt = now + delay;
@@ -984,7 +1001,7 @@ async function streamPlay(url, displayText) {
     // The existing watchdog owns the delay, cancellation and absolute deadline.
     replacePlayer(player, true, true);
   };
-  const replacePlayer = async (player, reconnecting = false, waitForHttp = false, startupUrl = null) => {
+  const replacePlayer = async (player, reconnecting = false, waitForHttp = false, replacementUrl = null) => {
     if (replacing || !ownsPlayback() || streamPlayer !== player) return;
     if (!allowRecovery(true)) return;
     replacing = true;
@@ -995,12 +1012,14 @@ async function streamPlay(url, displayText) {
     try {
       await detachStreamPlayer(player);
       if (streamPlayer === player && allowRecovery(true) && !waitForHttp) {
-        if (startupUrl) {
-          url = startupUrl;
+        if (replacementUrl) {
+          url = replacementUrl;
           icyUrl = url.includes('?') ? url + '&icy=1' : url + '?icy=1';
           setCurrentStream(url, displayText, state.streamM3u);
           playbackDiagnostics.watchStream(icyUrl, attempt);
-          playbackDiagnostics.milestone('startup-proxy-start', { attempt, retryCount: startupFallback.count });
+          playbackDiagnostics.milestone(played ? 'http-proxy-start' : 'startup-proxy-start', {
+            attempt, retryCount: played ? httpRecovery.count : startupFallback.count
+          });
         }
         startPlayer(reconnecting);
       }

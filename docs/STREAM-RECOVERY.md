@@ -111,15 +111,21 @@ Loaded pages retain their own implementation until an approved handover.
 ## Bounded HTTP recovery
 
 After observed native MSE programme-clock progress, an HTTP 4xx/5xx response can
-start one bounded recovery episode on the same selected endpoint/proxy. The
-wrapper stops the old decoder and permits at most five further starts, delayed
-by 2, 5, 10, 20 and 20 seconds after successive failures. A monotonic 60-second
+start one bounded recovery episode for the same upstream endpoint. The wrapper
+stops the old decoder and permits at most five further starts. A confirmed 502
+tries the next later configured proxy immediately, without a separate probe;
+each later proxy is selected once, in order, without cycling back. Duplicate
+configured URLs are removed. Other statuses, direct streams, unconfigured proxies
+and routes with no later proxy retain same-route retries. Those retries use the
+2, 5, 10, 20 and 20 second delays indexed by the shared further-start count, so
+proxy switches also spend the request allowance. A monotonic 60-second
 absolute deadline from the first HTTP failure includes teardown, backoff,
 headers and buffering; the watchdog checks it before permitting another start.
 A slow or background-suspended event loop cannot promise exact wall-clock
 execution, but cannot grant a new start after observing an expired deadline.
-This established-playback recovery does not change credentials, proxy list or
-upstream selection. Initial HTTP failures use the separate startup fallback below.
+This recovery does not change credentials, proxy configuration or upstream
+selection. A successful route is retained for pause/resume and restoration.
+Initial HTTP failures use the separate startup fallback below.
 
 The existing fetch wrapper observes real response statuses, capturing the decoder
 owner at request start. This is essential because the library can suppress its
@@ -134,10 +140,13 @@ The last applied same-station correction is retained, not an unfinished target.
 
 Real programme progress marks recovery, but only sixty continuous healthy seconds
 rearm the allowance. A brief recovery retains the original count/deadline and
-subsequent failures use its remaining budget. HTTP recovery supersedes an active
-30-second patience-replacement deadline, not a second stacked patience restart;
-both paths share the healthy-playback rearm. Diagnostic transitions retain HTTP
+remaining proxy candidates; subsequent failures use its remaining budget.
+HTTP recovery supersedes an active 30-second patience-replacement deadline,
+not a second stacked patience restart; both paths share the healthy-playback
+rearm. Diagnostic transitions retain HTTP
 status, retry count/delay, elapsed recovery time, resumption and terminal outcome.
+`http-proxy-fallback` records a planned route switch and `http-proxy-start` records
+the new route after teardown; their playback snapshots identify the routes.
 The minimal automatic-report schema admits `http-recovery-failed` without adding
 raw URLs or messages. Local synthetic tests cover request spacing/caps, genuine
 MSE recovery, correction retention, absent headers/body, initial denial,

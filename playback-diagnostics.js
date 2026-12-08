@@ -245,6 +245,7 @@ const playbackDiagnostics = (() => {
     };
     if (['patience-restart', 'patience-resumed', 'patience-timeout',
       'startup-proxy-fallback', 'startup-proxy-start', 'startup-proxy-resumed',
+      'http-proxy-fallback', 'http-proxy-start',
       'http-retry-scheduled', 'http-retry-start', 'http-resumed', 'http-recovery-stopped'].includes(phase)) {
       transition(phase, { attempt, httpStatus, ...recovery,
         ...(Number.isFinite(bufferSeconds) ? { bufferSeconds: Math.round(bufferSeconds * 1000) / 1000 } : {})
