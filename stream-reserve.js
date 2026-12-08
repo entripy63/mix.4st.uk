@@ -441,7 +441,9 @@ const reserveView = (() => {
         + text(plotLeft - 7, y + 4, value, 'end', 'reserve-axis')
         + text(right + 7, y + 4, rate > 0 ? '+' + rate : rate, 'start', 'reserve-rate-axis');
     }
-    const ticks = plotWidth < 280 ? 2 : 4;
+    // Keep daily cycles and the three-part short ranges on natural boundaries.
+    const ticks = ({ 0.25: 3, 3: 3, 72: 3, 120: 5, 168: 7 })[windowMs / 3600000]
+      ?? (plotWidth < 280 ? 2 : 4);
     for (let i = 0; i <= ticks; i++) {
       const ago = now - to + windowMs * (ticks - i) / ticks;
       const label = !ago ? 'Now' : ago >= DAY ? '−' + +(ago / DAY).toFixed(2) + 'd'

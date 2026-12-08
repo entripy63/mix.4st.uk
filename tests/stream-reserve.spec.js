@@ -631,6 +631,36 @@ test('event selection stays latched across Latest scrolling and quiet data, and 
   await expect(popup).toBeHidden();
 });
 
+test('History axis uses natural divisions for daily and three-part ranges at wide and narrow widths', async ({ page }, testInfo) => {
+  const labels = page.locator('#reserveGraph text[y="176"]');
+  const ranges = [
+    ['0.25', ['−15m', '−10m', '−5m', 'Now']],
+    ['3', ['−3h', '−2h', '−1h', 'Now']],
+    ['72', ['−3d', '−2d', '−1d', 'Now']],
+    ['120', ['−5d', '−4d', '−3d', '−2d', '−1d', 'Now']],
+    ['168', ['−7d', '−6d', '−5d', '−4d', '−3d', '−2d', '−1d', 'Now']]
+  ];
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+  await page.clock.runFor(5000);
+  for (const width of [600, 320]) {
+    await page.setViewportSize({ width, height: 650 });
+    for (const [hours, expected] of ranges) {
+      await page.selectOption('#reserveHistory', hours);
+      await expect(labels).toHaveText(expected);
+      const boxes = await labels.evaluateAll(nodes => nodes.map(node => {
+        const r = node.getBoundingClientRect(); return { left: r.left, right: r.right };
+      }));
+      for (let i = 1; i < boxes.length; i++) expect(boxes[i].left).toBeGreaterThan(boxes[i - 1].right);
+      if (testInfo.project.name === 'chromium' && (width === 600 || hours === '168')) {
+        await page.locator('#reserveGraph').screenshot({ path: `.amp/in/artifacts/reserve-history-${hours}-${width}.png` });
+      }
+    }
+    await page.selectOption('#reserveHistory', '6');
+    await expect(labels).toHaveText(width === 600
+      ? ['−6h', '−4.5h', '−3h', '−1.5h', 'Now'] : ['−6h', '−3h', 'Now']);
+  }
+});
+
 test('compact controls, accessible info and shared-axis inspection work at narrow widths', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 384, height: 800 });
   await page.evaluate(() => {
@@ -658,9 +688,9 @@ test('compact controls, accessible info and shared-axis inspection work at narro
   }
   await page.keyboard.press('Escape');
   for (const [hours, start, midpoint] of [
-    ['2', '−2h', '−1h'], ['3', '−3h', '−1.5h'], ['12', '−12h', '−6h'],
-    ['24', '−1d', '−12h'], ['48', '−2d', '−1d'], ['72', '−3d', '−1.5d'],
-    ['120', '−5d', '−2.5d'], ['168', '−7d', '−3.5d']
+    ['2', '−2h', '−1h'], ['3', '−3h', '−2h'], ['12', '−12h', '−6h'],
+    ['24', '−1d', '−12h'], ['48', '−2d', '−1d'], ['72', '−3d', '−2d'],
+    ['120', '−5d', '−4d'], ['168', '−7d', '−6d']
   ]) {
     await page.selectOption('#reserveHistory', hours);
     await expect(page.locator('#reserveGraph')).toContainText(start);
