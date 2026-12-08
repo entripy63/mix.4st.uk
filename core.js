@@ -3,6 +3,30 @@
 // Requested stream startup reserve, also used by timed fades as a latency allowance.
 const STREAM_STARTUP_BUFFER_SECONDS = 10;
 
+// Explicit, tab-local protection for a long-running test. Never persisted.
+const enduranceProtection = (() => {
+  let enabled = false;
+  function set(value) {
+    if (value && Object.values(timedFades._savedLevel).some(level => level !== null)) {
+      throw new Error('Cancel the active timed fade before enabling endurance protection.');
+    }
+    enabled = value;
+    document.body.classList.toggle('endurance-protected', enabled);
+    document.getElementById('enduranceProtectionBanner').hidden = !enabled;
+    return { enabled };
+  }
+  return {
+    enable: () => set(true),
+    disable: () => set(false),
+    status: () => ({ enabled }),
+    blocked() {
+      if (!enabled) return false;
+      showToast('Endurance test protected — unlock with enduranceProtection.disable()');
+      return true;
+    }
+  };
+})();
+
 // Mixes base URLs - ordered list of sources to try, loaded from mixes-config.json
 let MIXES_BASE_URLS = ['/mixes/'];
 

@@ -21,6 +21,33 @@ SSH-only tone/silence/hold controls and safety limits are documented in
 [tools/test-radio/README.md](tools/test-radio/README.md). It uses the ordinary
 Add stream path without app or live-proxy modifications.
 
+## Console protection for endurance tests
+
+After setting up playback and cancelling any active timed fade, enable a
+tab-local playback lock from the console:
+
+```js copy Copy Endurance Protection
+enduranceProtection.enable()
+enduranceProtection.status()
+// Deliberately unlock before changing playback:
+enduranceProtection.disable()
+```
+
+The protected tab shows a persistent amber banner and a background tint.
+App pause/resume/stop, Play Now, station/mix/history playback, queue navigation
+and scheduled playback fades are blocked before changing selection or playback.
+Pending station resolution also rechecks protection before switching players.
+Automatic stream reconnection, rate control, sampling and diagnostics continue;
+graph controls, volume controls, browsing and non-playing list edits remain usable.
+Protection never mutes audio or changes volume, and enabling during an active
+timed fade is refused rather than silently cancelling or finishing that fade.
+
+Protection is off by default, is not stored or shared with other tabs, and is
+lost on reload. It does not intercept browser-owned media controls, tab closure,
+reload, crashes, suspension or direct low-level console calls. Enable only once
+the intended playback is established, not during a playback transition. Loaded
+test tabs do not acquire this feature without a separately agreed reload.
+
 ## Stream startup feedback
 
 Startup feedback keeps **Connecting to stream…** visible during preset

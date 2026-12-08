@@ -241,6 +241,7 @@ function addAllSearchResultsToQueue() {
 }
 
 async function playSearchResult(index) {
+  if (enduranceProtection.blocked()) return;
   const item = window.currentSearchMixes[index];
   if (item) {
     // Normalize search result to have djPath
@@ -255,12 +256,14 @@ async function playSearchResult(index) {
 }
 
 async function playSearchStream(index) {
+  if (enduranceProtection.blocked()) return;
   const item = window.currentSearchStreams?.[index];
   if (item) {
     historyRecord();
 
     const streamSource = item.m3u || item.url;
     const resolvedUrl = await resolveStreamPlaybackUrl(streamSource);
+    if (enduranceProtection.blocked()) return;
     if (!resolvedUrl) return;
 
     setCurrentStream(resolvedUrl, item.name, streamSource);

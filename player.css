@@ -8,6 +8,21 @@ html, body {
   overflow-y: auto;
 }
 
+body.endurance-protected { background: #282136; }
+#enduranceProtectionBanner {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  padding: 10px 12px;
+  border-bottom: 2px solid #e7bd75;
+  background: #493a24;
+  color: #ffe1a3;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#enduranceProtectionBanner:not([hidden]) { display: grid; gap: 2px; }
+
 /* Mobile-first: 1 column, right/middle/left top-to-bottom */
 .container {
   display: grid;

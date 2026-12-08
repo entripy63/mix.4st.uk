@@ -222,6 +222,7 @@ function getDJName(htmlPath) {
 }
 
 async function playMix(mix, source) {
+    if (enduranceProtection.blocked()) return;
     historyRecord();
     beacon('mix-play', getMixId(mix) || mix.name, source);
     document.title = `${mix.name} - Player`;
@@ -243,6 +244,7 @@ async function playMix(mix, source) {
         const mixId = getMixId(mix);
         storage.set('currentMixPath', mixId);
         const details = await fetchMixDetails(mix);
+        if (enduranceProtection.blocked()) return;
         if (details.audioSrc) {
             state.currentDownloadLinks = details.downloadLinks || [];
             state.currentCoverSrc = details.coverSrc;
@@ -255,6 +257,7 @@ async function playMix(mix, source) {
 }
 
 async function playNow(mixId, source) {
+    if (enduranceProtection.blocked()) return;
     state.currentQueueIndex = -1;
     const mix = state.currentMixes.find(m => getMixId(m) === mixId);
     await playMix(mix || { name: mixId.split('/').pop(), mixId: normalizeMixId(mixId) }, source);

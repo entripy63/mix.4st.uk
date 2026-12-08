@@ -395,6 +395,7 @@ test('station compensation survives native starvation and a forced MSE restart, 
   }, url);
   await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.2);
   await page.evaluate(() => {
+    enduranceProtection.enable();
     streamRateControl.arm();
     streamRateControl.correct(-50); rateClock.advance(1000);
   });
@@ -434,6 +435,8 @@ test('station compensation survives native starvation and a forced MSE restart, 
   expect(await page.evaluate(() => aud.playbackRate)).toBeCloseTo(.9998, 9);
   const resumedAnalysis = await page.evaluate(() => reserveView.estimate());
   expect(resumedAnalysis.continuity, JSON.stringify(resumedAnalysis)).toBe(analysisContinuity);
+  expect(await page.evaluate(() => enduranceProtection.status())).toEqual({ enabled: true });
+  await page.evaluate(() => enduranceProtection.disable());
   await page.evaluate(url => setCurrentStream(url, 'Other station', 'https://station.invalid/other.pls'), url);
   expect(await page.evaluate(() => aud.playbackRate)).toBe(1);
   expect(await page.evaluate(() => streamRateControl.status().rememberedRate)).toBe(1);
@@ -1567,6 +1570,7 @@ test.describe('limited patience app recovery', () => {
     await page.evaluate(url => { volume.mute(); playStream(url, 'Synthetic patience test', true); },
       `${origin}/stream?id=${id}&kind=patience&initial=11&replacement=0`);
     await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.3);
+    await page.evaluate(() => enduranceProtection.enable());
     await expect.poll(() => sessions.get(id)?.requests, { timeout: 30000 }).toBe(2);
     expect(sessions.get(id).closed).toContain(1);
     await expect(page.getByRole('status').filter({ hasText: 'Reconnecting…' })).toBeVisible();
@@ -1591,6 +1595,7 @@ test.describe('limited patience app recovery', () => {
     await expect.poll(() => reports.length).toBe(1);
     expect(reports[0].fault.reason).toBe('patience-restart-exhausted');
     expect(reports[0]).not.toHaveProperty('diagnostics');
+    expect(await page.evaluate(() => enduranceProtection.status())).toEqual({ enabled: true });
     expect(errors).toEqual([]);
   });
 
@@ -1729,6 +1734,7 @@ for (const kind of ['pcm', 'crc']) {
     expect(await page.evaluate(() => aud.paused)).toBe(false);
     const before = await page.evaluate(() => ({ source: aud.currentSrc, clock: aud.currentTime }));
     await expect(page.locator('#timeDisplay')).toHaveText(/LIVE/);
+    await page.evaluate(() => enduranceProtection.enable());
     await page.request.get(`${origin}/break?id=${id}`);
     await expect.poll(() => page.evaluate(kind => handoffs.some(message =>
       message.includes(kind === 'pcm' ? '% confidence' : 'overlapping audio')), kind), { timeout: 15000 }).toBe(true);

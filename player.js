@@ -130,6 +130,7 @@ function updateMuteBtn() {
 
 // Stream pause: stop MSE player (stops downloading)
 async function pauseStream() {
+  if (enduranceProtection.blocked()) return;
   streamStartupFeedback.clear();
   streamListeningTime.sample();
   state.userPausedStream = true;
@@ -147,6 +148,7 @@ async function pauseStream() {
 
 // Stream resume: restart MSE player
 function resumeStream() {
+  if (enduranceProtection.blocked()) return;
   state.userPausedStream = false;
   if (state.streamUrl) {
     playbackDiagnostics.begin();
@@ -169,6 +171,7 @@ function resumeStream() {
 
 // Start playing a stream via MSE
 function playStream(url, displayText, autoplay = false) {
+  if (enduranceProtection.blocked()) return;
   timeDisplay.title = safeDecodeURIComponent(url);
   state.userPausedStream = false;
   setCurrentStream(url, displayText, state.streamM3u);
@@ -207,6 +210,7 @@ function playStream(url, displayText, autoplay = false) {
 
 // Stop stream and return to normal mode
 function stopStream() {
+  if (enduranceProtection.blocked()) return;
   if (state.isStream) {
     pauseStream();
     clearCurrentStream();
@@ -229,6 +233,7 @@ window.addEventListener('keydown', function(e) {
 
 // Play/Pause button click — unified for both streams and mixes
 playPauseBtn?.addEventListener('click', async function(e) {
+  if (enduranceProtection.blocked()) return;
   if (isPlaybackPaused()) {
     if (state.isStream) {
       resumeStream();
@@ -394,9 +399,11 @@ aud.addEventListener("ended", async function () {
 });
 
 async function load(url) {
+  if (enduranceProtection.blocked()) return false;
   streamStartupFeedback.clear();
   // Declick before stopping current playback
   await declick.fadeOut();
+  if (enduranceProtection.blocked()) return false;
   // Stop MSE player if active (important when exiting stream mode)
   await streamStop();
   aud.pause();
@@ -415,7 +422,7 @@ async function load(url) {
 }
 
 async function playAt(url, position = 0) {
-  await load(url);
+  if (await load(url) === false) return;
   playbackDiagnostics.begin();
 
   if (position > 0) {
@@ -496,6 +503,10 @@ const timedFades = {
   },
 
   _startFade(type, fadeSecs) {
+    if (enduranceProtection.blocked()) {
+      this._finish(type, false);
+      return;
+    }
     if (type === 'fadeout') {
       this._startFadeOut(fadeSecs);
     } else {

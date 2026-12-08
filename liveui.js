@@ -137,6 +137,7 @@ function toggleStreamInfo(btn) {
 // ========== STREAM PLAYBACK ==========
 
 function playLiveStream(index, source) {
+  if (enduranceProtection.blocked()) return;
   const stream = liveStreams[index];
   if (!stream) return;
 
@@ -405,6 +406,7 @@ function displayPresetStreams(preset) {
 }
 
 async function playPresetStream(index) {
+  if (enduranceProtection.blocked()) return;
   const preset = window._currentBrowsedPreset;
   if (!preset || !preset.streams[index]) return;
 
@@ -421,6 +423,10 @@ async function playPresetStream(index) {
     resolvedUrl = await resolveStreamPlaybackUrl(stream.m3u);
   } catch {
     resolvedUrl = null;
+  }
+  if (enduranceProtection.blocked()) {
+    streamStartupFeedback.clear(connectingToast);
+    return;
   }
   // A newer selection or cancellation owns the feedback now.
   if (!connectingToast.isConnected) return;

@@ -278,6 +278,153 @@ test('stream playback enters live mode and supports pause/resume', async ({ page
   await expect(page.locator('#playPauseBtn')).toHaveClass(/playing/);
 });
 
+test('console endurance protection blocks playback actions before selection changes and unlocks normally', async ({ page }) => {
+  await page.waitForFunction(() => liveProbeReady);
+  await page.evaluate(() => {
+    playStream('https://example.com/protected', 'Protected station', true);
+    state.queue = [{ name: 'Other mix', mixId: 'test/other', queueId: 1, isLocal: true, audioSrc: '/tests/other.mp3' }];
+    state.currentQueueIndex = 0; saveQueue(); displayQueue();
+    liveStreams = [{ name: 'Other station', m3u: 'https://other.example/list.pls', url: 'https://other.example/live', available: true }];
+    displayLiveStreams();
+    window._currentBrowsedPreset = { streams: liveStreams };
+    window.currentSearchMixes = state.queue;
+    window.currentSearchStreams = liveStreams;
+    playHistory._entries = [{ type: 'stream', streamUrl: 'https://other.example/history', streamDisplayText: 'History station' }];
+    playHistory.display();
+  });
+  await expect(page.locator('#playPauseBtn')).toHaveClass(/playing/);
+  const before = await page.evaluate(() => ({
+    url: state.streamUrl, name: state.streamDisplayText, mix: state.currentMix,
+    queue: JSON.stringify(state.queue), index: state.currentQueueIndex,
+    saved: ['streamUrl', 'streamDisplayText', 'streamM3u', 'currentMixPath', 'queue', 'currentQueueIndex']
+      .map(key => storage.get(key)), rate: aud.playbackRate, volume: volume.get(), muted: volume.isMuted()
+  }));
+  await page.evaluate(() => { window.protectedPlayer = streamPlayer; });
+  expect(await page.evaluate(() => enduranceProtection.enable())).toEqual({ enabled: true });
+  await expect(page.locator('#enduranceProtectionBanner')).toContainText('leave playback running');
+  const clock = await page.evaluate(() => aud.currentTime);
+  await page.locator('#playPauseBtn').click();
+  await page.keyboard.press('Space');
+  await page.keyboard.press('Control+ArrowDown');
+  await page.evaluate(async () => {
+    await pauseStream(); resumeStream(); stopStream();
+    playStream('https://other.example/direct', 'Direct replacement', true);
+    await playNow('test/other'); await playFromQueue(0); skipPrev();
+    await playMix(state.queue[0]); await playAt('/tests/other.mp3');
+    playLiveStream(0); await playPresetStream(0);
+    await playSearchResult(0); await playSearchStream(0); await resumeFromHistory(0);
+    timedFades._startFade('fadeout', .1);
+  });
+  expect(await page.evaluate(() => ({
+    url: state.streamUrl, name: state.streamDisplayText, mix: state.currentMix,
+    queue: JSON.stringify(state.queue), index: state.currentQueueIndex,
+    saved: ['streamUrl', 'streamDisplayText', 'streamM3u', 'currentMixPath', 'queue', 'currentQueueIndex']
+      .map(key => storage.get(key)), rate: aud.playbackRate, volume: volume.get(), muted: volume.isMuted()
+  }))).toEqual(before);
+  expect(await page.evaluate(() => streamPlayer === protectedPlayer)).toBe(true);
+  await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(clock);
+  await expect(page.locator('#playPauseBtn')).toHaveClass(/playing/);
+  await page.evaluate(() => enduranceProtection.disable());
+  await expect(page.locator('#enduranceProtectionBanner')).toBeHidden();
+  await page.locator('#playPauseBtn').click();
+  await expect(page.locator('#playPauseBtn')).toHaveClass(/paused/);
+  await page.evaluate(() => playLiveStream(0));
+  expect(await page.evaluate(() => state.streamUrl)).toBe('https://other.example/live');
+});
+
+test('endurance protection is tab-local, preserves observation controls and displays a responsive banner', async ({ page, context }, testInfo) => {
+  await page.clock.install();
+  await page.reload();
+  await page.waitForFunction(() => liveProbeReady);
+  await page.evaluate(() => {
+    playStream('https://example.com/protected', 'Protected station', true);
+    enduranceProtection.enable();
+    updateVisualiserEnabled(true);
+  });
+  await page.locator('[data-vis="reserve"]').click();
+  await page.selectOption('#reserveHistory', '168');
+  await page.selectOption('#reserveScale', '24');
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+  await page.evaluate(() => {
+    window.protectedSamples = [];
+    rateObservationReports.observe = (station, row) => { if (row) protectedSamples.push(row.ms); };
+  });
+  await page.clock.runFor(16000);
+  const samples = await page.evaluate(() => protectedSamples);
+  expect(samples.length).toBeGreaterThanOrEqual(3);
+  for (let i = 1; i < samples.length; i++) expect(samples[i] - samples[i - 1]).toBe(5000);
+  await page.evaluate(() => { state.displayedMixes = [{ name: 'Queued only', mixId: 'test/queued' }]; addAllToQueue(); });
+  expect(await page.evaluate(() => state.queue.at(-1).name)).toBe('Queued only');
+  const report = await page.evaluate(() => playbackDiagnostics.report());
+  expect(report.current).toMatchObject({ userPaused: false });
+  expect(await page.evaluate(() => enduranceProtection.status())).toEqual({ enabled: true });
+  const other = await context.newPage();
+  await other.goto('/player.html');
+  expect(await other.evaluate(() => enduranceProtection.status())).toEqual({ enabled: false });
+  await other.close();
+  for (const width of [1100, 384]) {
+    await page.setViewportSize({ width, height: 900 });
+    const banner = page.locator('#enduranceProtectionBanner');
+    await expect(banner).toBeVisible();
+    expect(await banner.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    if (testInfo.project.name === 'chromium') {
+      await page.screenshot({ path: `.amp/in/artifacts/endurance-protected-${width}.png` });
+    }
+  }
+  await page.reload();
+  expect(await page.evaluate(() => enduranceProtection.status())).toEqual({ enabled: false });
+  await expect(page.locator('#enduranceProtectionBanner')).toBeHidden();
+});
+
+test('endurance protection skips scheduled fades and refuses to take over an active fade', async ({ page }) => {
+  await page.clock.install(); await page.reload();
+  await page.waitForFunction(() => liveProbeReady);
+  await page.evaluate(() => playStream('https://example.com/protected', 'Protected station', true));
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+  const level = await page.evaluate(() => volume.get());
+  await page.evaluate(() => {
+    storage.set('timedFadesEnabled', true);
+    storage.set('tf.fadeout.active', true);
+    storage.set('tf.fadeout.mode', 'in');
+    storage.set('tf.fadeout.time', '00:01');
+    storage.set('tf.fadeout.duration', 59);
+    timedFades.schedule('fadeout');
+    enduranceProtection.enable();
+  });
+  await page.clock.runFor(2000);
+  expect(await page.evaluate(() => ({ level: volume.get(), paused: aud.paused })))
+    .toEqual({ level, paused: false });
+  await page.evaluate(() => {
+    enduranceProtection.disable();
+    storage.set('tf.fadeout.active', true);
+    timedFades.schedule('fadeout');
+  });
+  await page.clock.runFor(2000);
+  const fadingLevel = await page.evaluate(() => volume.get());
+  expect(fadingLevel).toBeLessThan(level);
+  await expect(page.evaluate(() => enduranceProtection.enable())).rejects.toThrow('active timed fade');
+  expect(await page.evaluate(() => volume.get())).toBe(fadingLevel);
+  expect(await page.evaluate(() => enduranceProtection.status())).toEqual({ enabled: false });
+  await page.evaluate(() => timedFades.cancel('fadeout'));
+  expect(await page.evaluate(() => enduranceProtection.enable())).toEqual({ enabled: true });
+});
+
+test('enabling endurance protection during pending station resolution prevents the delayed switch', async ({ page }) => {
+  await page.waitForFunction(() => liveProbeReady);
+  await page.evaluate(() => playStream('https://example.com/protected', 'Original station', true));
+  await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.5);
+  await page.evaluate(() => {
+    resolveStreamPlaybackUrl = () => new Promise(resolve => { window.finishConnecting = resolve; });
+    window._currentBrowsedPreset = { streams: [{ name: 'Pending station', m3u: 'https://other.example/list.pls' }] };
+    void playPresetStream(0);
+    enduranceProtection.enable();
+    finishConnecting('https://other.example/live');
+  });
+  await expect(page.getByRole('status').filter({ hasText: 'Connecting to stream…' })).toHaveCount(0);
+  expect(await page.evaluate(() => state.streamUrl)).toBe('https://example.com/protected');
+  await expect(page.locator('#nowPlaying')).toContainText('Original station');
+});
+
 test('stream startup feedback survives callback-only playback and clears on pause or terminal stop', async ({ page }) => {
   await page.waitForFunction(() => liveProbeReady);
   await page.clock.install();

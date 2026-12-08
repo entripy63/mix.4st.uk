@@ -149,6 +149,7 @@ function calculateTotalDuration() {
 }
 
 function skipNext() {
+  if (enduranceProtection.blocked()) return;
   if (state.queue.length === 0) return;
   state.currentQueueIndex = (state.currentQueueIndex + 1) % state.queue.length;
   saveQueue();
@@ -156,6 +157,7 @@ function skipNext() {
 }
 
 function skipPrev() {
+  if (enduranceProtection.blocked()) return;
   if (state.queue.length === 0) return;
   state.currentQueueIndex = (state.currentQueueIndex - 1 + state.queue.length) % state.queue.length;
   saveQueue();
@@ -163,6 +165,7 @@ function skipPrev() {
 }
 
 async function playFromQueue(index, source) {
+  if (enduranceProtection.blocked()) return;
   state.currentQueueIndex = index;
   saveQueue();
   await playMix(state.queue[index], source || 'queue');

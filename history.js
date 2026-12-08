@@ -190,6 +190,7 @@ function removeFromHistory(index) {
 }
 
 async function resumeFromHistory(index) {
+  if (enduranceProtection.blocked()) return;
   const entry = playHistory._entries[index];
   if (!entry) return;
 
@@ -209,6 +210,7 @@ async function resumeFromHistory(index) {
     // Repair a stored URL whose proxy has been removed from the config.
     if (!isProxyCurrent(url)) {
       const fresh = await refreshProxiedUrl(url, entry.streamM3u || null);
+      if (enduranceProtection.blocked()) return;
       if (!fresh) {
         showToast('Stream is no longer reachable');
         return;
@@ -236,6 +238,7 @@ async function resumeFromHistory(index) {
     const savedPosition = entry.position || 0;
 
     const details = await fetchMixDetails(mix);
+    if (enduranceProtection.blocked()) return;
     if (details.audioSrc) {
       // Skip the historyRecord() call inside playMix — we already recorded above
       playHistory._skipNextRecord = true;
