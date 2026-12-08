@@ -734,6 +734,13 @@ async function streamPlay(url, displayText) {
     && state.isStream && !state.userPausedStream && attempt === playbackDiagnostics.attempt;
   if (!ownsPlayback()) return;
   playbackDiagnostics.milestone('stop-previous-end', { attempt });
+  await loadProxyConfig();
+  if (!ownsPlayback()) return;
+  const startUrl = getPlaybackProxyUrls(url)[0];
+  if (startUrl !== url) {
+    url = startUrl;
+    setCurrentStream(url, displayText, state.streamM3u);
+  }
   let started = false, played = false, usedRestart = false, replacing = false;
   // Initial HTTP fallback shares the original startup's budget across proxies,
   // including teardown and buffering; established playback has its own episode.
@@ -741,16 +748,13 @@ async function streamPlay(url, displayText) {
   let startupFallback = null;
   let httpRecovery = null;
   const httpRetryDelays = [2000, 5000, 10000, 20000, 20000];
-  const laterProxyUrls = () => {
-    const upstream = unwrapProxiedUrl(url);
-    if (!upstream) return [];
-    const candidates = [...new Set(getProxyUrls(upstream))];
+  const remainingProxyUrls = () => {
+    if (!unwrapProxiedUrl(url)) return [];
     const current = new URL(url);
-    const index = candidates.findIndex(candidate => {
+    return getPlaybackProxyUrls(url).filter(candidate => {
       const proxy = new URL(candidate);
-      return proxy.origin === current.origin && proxy.pathname === current.pathname;
+      return proxy.origin !== current.origin || proxy.pathname !== current.pathname;
     });
-    return index < 0 ? [] : candidates.slice(index + 1);
   };
   let starvationAt = null, healthyAt = null, replacementDeadline = null, interruptionAt = null;
   let lastClock = null, lastSource = null, lastTick = performance.now();
@@ -825,7 +829,7 @@ async function streamPlay(url, displayText) {
       metadataTypes: ['icy'],
       // Only established programme playback earns the shorter replacement wait.
       // Startup proxy fallback still uses ten seconds; neither value caps reserve.
-      bufferLength: played ? Math.min(STREAM_STARTUP_BUFFER_SECONDS, 3) : STREAM_STARTUP_BUFFER_SECONDS,
+      bufferLength: played ? Math.min(STREAM_STARTUP_BUFFER_SECONDS, 2) : STREAM_STARTUP_BUFFER_SECONDS,
       enableLogging: true,
       onLoad: () => playbackDiagnostics.milestone('library-load', { attempt }),
       onStreamStart: () => playbackDiagnostics.milestone('stream-start', { attempt }),
@@ -948,7 +952,7 @@ async function streamPlay(url, displayText) {
     if (!played) {
       if (!(httpStatus >= 400 && httpStatus <= 599)) { stopHttpRecovery('not-started', httpStatus); return; }
       if (!startupFallback) {
-        const urls = laterProxyUrls();
+        const urls = remainingProxyUrls();
         if (!urls.length) { stopHttpRecovery('not-started', httpStatus); return; }
         startupFallback = { urls, count: 0, status: httpStatus };
       }
@@ -968,7 +972,7 @@ async function streamPlay(url, displayText) {
     if (!allowRecovery(true)) return;
     if (!httpRecovery) {
       httpRecovery = { start: now, deadline: now + 60000, count: 0, nextAt: null, resumed: false,
-        urls: laterProxyUrls() };
+        urls: remainingProxyUrls() };
       // HTTP recovery supersedes the shorter patience replacement deadline;
       // both paths share the healthy-playback rearm, not stacked allowances.
       replacementDeadline = null;

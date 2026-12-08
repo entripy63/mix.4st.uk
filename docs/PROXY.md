@@ -16,15 +16,23 @@ The v2 transport/policy and verification are documented in
 [`tools/cloudflare-v2/README.md`](../tools/cloudflare-v2/README.md).
 
 The existing `localStorage.preferProxy` browser preference only prioritises a
-configured proxy for raw-IP streams, after reload. It does not change named-URL
-routing or provide a general override. No broader browser override is implemented.
+configured ordinary proxy for raw-IP streams, after reload. It cannot promote a
+`lastResort` proxy ahead of ordinary proxies. It does not change named-URL routing
+or provide a general override. No broader browser override is implemented.
 The `backupUrl` fields are manual recovery references, not automatic failover.
 
-Station resolution probes proxies in order. Restoring a still-configured saved
-URL initially reuses its route. If an actual playback request returns HTTP
-4xx/5xx before programme audio advances, startup fallback can try later configured
-proxies for the same upstream within one bounded budget. After established
-playback, a confirmed 502 can also advance to later proxies, spending the existing
+Home is tagged `lastResort: true`. Station resolution tries ordinary eligible
+proxies first, then last-resort proxies, regardless of their configuration position.
+New starts retain a selected ordinary route first, then try the other ordinary
+routes in configuration order, then last-resort routes. A saved home route instead
+starts with the ordinary routes again, including after pause, reload or Play History;
+this reuses the saved upstream without re-resolving its playlist. Successful
+uninterrupted home playback is not migrated or periodically probed.
+
+If an actual playback request returns HTTP 4xx/5xx before programme audio advances,
+startup fallback tries the remaining routes in that order for the same upstream
+within one bounded budget. After established playback, a confirmed 502 can also
+try the other ordinary routes before home, spending the existing
 HTTP recovery deadline and request allowance; other statuses retain same-route
 recovery. See [bounded HTTP recovery](STREAM-RECOVERY.md#bounded-http-recovery)
 and [startup HTTP fallback](STREAM-RECOVERY.md#http-failure-before-programme-playback).

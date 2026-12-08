@@ -25,6 +25,7 @@
 //   proxiesForNamed — all proxies ("all" + "named", can handle named URLs)
 let proxiesForRawIP = [];
 let proxiesForNamed = [];
+const lastResortProxies = new Set();
 
 // Normalise a proxy URL or bare hostname to just its hostname for comparison.
 function proxyHostname(s) {
@@ -41,6 +42,7 @@ async function loadProxyConfig() {
     const resp = await fetch('/streams/proxy-config.json');
     const proxies = await resp.json();
     for (const p of proxies) {
+      if (p.lastResort === true) lastResortProxies.add(p.url);
       if (p.streams === 'all') {
         proxiesForRawIP.push(p.url);
       }
@@ -50,10 +52,10 @@ async function loadProxyConfig() {
 
     // Per-browser proxy preference (opt-in, NOT shared with other users).
     // Set it once in this browser's console:
-    //   localStorage.preferProxy = 'h.proxy.4st.uk'
+    //   localStorage.preferProxy = 'us.proxy.4st.uk'
     // The matching "all" proxy is then moved to the FRONT of proxiesForRawIP so
-    // this browser prefers it first — e.g. a split-DNS LAN proxy that resolves
-    // locally. Matched by hostname, so the value may be a bare host or full URL.
+    // this browser prefers it first within its ordinary/last-resort group.
+    // Matched by hostname, so the value may be a bare host or full URL.
     // Revert at any time with:  delete localStorage.preferProxy
     // Only affects raw-IP routing; named-URL routing is left unchanged.
     const preferProxy = storage.get('preferProxy');
@@ -69,9 +71,32 @@ async function loadProxyConfig() {
   }
 }
 
-function getProxyUrls(streamUrl) {
+function getProxyUrls(streamUrl, selectedUrl = null) {
   const list = isRawIPURL(streamUrl) ? proxiesForRawIP : proxiesForNamed;
-  return list.map(proxy => `${proxy}?url=${encodeURIComponent(streamUrl)}`);
+  const proxies = [...new Set(list)];
+  const selected = selectedUrl && new URL(selectedUrl);
+  const matches = proxy => {
+    const candidate = new URL(proxy);
+    return selected && candidate.origin === selected.origin && candidate.pathname === selected.pathname;
+  };
+  const ordinary = proxies.filter(proxy => !lastResortProxies.has(proxy));
+  const preferred = ordinary.find(matches);
+  return [ ...(preferred ? [preferred] : []), ...ordinary.filter(proxy => proxy !== preferred),
+    ...proxies.filter(proxy => lastResortProxies.has(proxy)) ]
+    .map(proxy => `${proxy}?url=${encodeURIComponent(streamUrl)}`);
+}
+
+// Preserve direct/unconfigured routes. A configured saved fallback must earn
+// its place again on each new start, without re-resolving the station playlist.
+function getPlaybackProxyUrls(url) {
+  const upstream = unwrapProxiedUrl(url);
+  if (!upstream) return [url];
+  const candidates = getProxyUrls(upstream, url);
+  const current = new URL(url);
+  return candidates.some(candidate => {
+    const proxy = new URL(candidate);
+    return proxy.origin === current.origin && proxy.pathname === current.pathname;
+  }) ? candidates : [url];
 }
 
 // ========== STALE PROXY DETECTION & REPAIR ==========

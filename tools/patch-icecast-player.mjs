@@ -19,10 +19,12 @@ const completionHash = '5dc1349a008c73c12c4f27e0c388554097e6cecf5518635099404aeb
 const arrivalHash = 'b83ce13146e40b5d875cfc7400aea3cbc4db3aa77227f9f88d9f85ee27ed26f8';
 const playCancellationHash = '2620b9ae849d4c9d228e0c6221d7cbd11713ba51001d1397653c327d77fdbc79';
 const recoveryDeadlineHash = '406487b3e5abf6279fef47470758293e55f4167584a07b2fd2415fa11d92f55f';
-const patchedHash = 'b1df0e785e29f597320d002830c42e1f2bf6a78030078c430aee99a4252c2a9f';
+const reconnectHash = 'b1df0e785e29f597320d002830c42e1f2bf6a78030078c430aee99a4252c2a9f';
+const patchedHash = '3bbd124458d432d573b09c0704014a4b7ea6451729a74136256213ac901ada63';
 const hash = source => createHash('sha256').update(source).digest('hex');
 
 function patchReconnectBuffer(source) {
+  if (hash(source) === reconnectHash) return source.replace('Math.min(o.ci, 3)', 'Math.min(o.ci, 2)');
   const before = 'case k:case D:o.icecastMetadataQueue=c,o.codecUpdateQueue=l,[this.Ls,this.ge]=this.ve(t,s,e),this.Se.push(...o.syncFrames),h=setTimeout(u,Math.max(o.syncDelay,0))';
   assert.equal(source.split(before).length, 2, 'Reconnect buffer patch must match exactly once');
   // Capture the old native decoder before construction changes the shared audio
@@ -31,7 +33,7 @@ function patchReconnectBuffer(source) {
   // the instance option or the exact-frame path that retains its decoder.
   return source.replace(before, `case k:case D: {
   const bufferLength = o instanceof it && !this.oi.loop && o.currentTime > 0
-    ? Math.min(o.ci, 3) : o.ci;
+    ? Math.min(o.ci, 2) : o.ci;
   o.icecastMetadataQueue=c; o.codecUpdateQueue=l;
   [this.Ls,this.ge]=this.ve(t,s,e);
   if (this.Ls instanceof it) this.Ls.ci = bufferLength;
@@ -335,7 +337,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } else {
     assert.ok(!process.argv.includes('--check'), 'Bundle is not the reviewed patched version');
     const result = hash(source) === upstreamHash ? patchIcecastPlayer(source)
-      : hash(source) === recoveryDeadlineHash ? patchReconnectBuffer(source)
+      : [recoveryDeadlineHash, reconnectHash].includes(hash(source)) ? patchReconnectBuffer(source)
       : patchReconnectBuffer(patchRecoveryDeadline(hash(source) === playCancellationHash ? source
       : patchPlayCancellation(hash(source) === arrivalHash ? source
       : hash(source) === completionHash ? patchArrivalObservation(source) : patchArrivalObservation(patchReserveCompletion(patchReserveObservation(

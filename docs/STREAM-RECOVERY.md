@@ -113,10 +113,12 @@ Loaded pages retain their own implementation until an approved handover.
 After observed native MSE programme-clock progress, an HTTP 4xx/5xx response can
 start one bounded recovery episode for the same upstream endpoint. The wrapper
 stops the old decoder and permits at most five further starts. A confirmed 502
-tries the next later configured proxy immediately, without a separate probe;
-each later proxy is selected once, in order, without cycling back. Duplicate
+tries the next untried configured proxy immediately, without a separate probe;
+ordinary eligible proxies precede those tagged `lastResort`, including when an
+ordinary proxy precedes the selected route in configuration. Each alternative
+is selected once per episode, without cycling back. Duplicate
 configured URLs are removed. Other statuses, direct streams, unconfigured proxies
-and routes with no later proxy retain same-route retries. Those retries use the
+and routes with no untried proxy retain same-route retries. Those retries use the
 2, 5, 10, 20 and 20 second delays indexed by the shared further-start count, so
 proxy switches also spend the request allowance. A monotonic 60-second
 absolute deadline from the first HTTP failure includes teardown, backoff,
@@ -124,7 +126,9 @@ headers and buffering; the watchdog checks it before permitting another start.
 A slow or background-suspended event loop cannot promise exact wall-clock
 execution, but cannot grant a new start after observing an expired deadline.
 This recovery does not change credentials, proxy configuration or upstream
-selection. A successful route is retained for pause/resume and restoration.
+selection. A successful ordinary route is retained for pause/resume and restoration;
+a saved last-resort route retries ordinary routes on the next new start. Healthy
+uninterrupted playback is never migrated just to leave a last-resort proxy.
 Initial HTTP failures use the separate startup fallback below.
 
 The existing fetch wrapper observes real response statuses, capturing the decoder
@@ -155,12 +159,12 @@ cancellation and healthy rearming. These tests do not establish deployment state
 ### HTTP failure before programme playback
 
 For a selected, currently configured proxy URL, an HTTP 4xx/5xx response before
-qualified programme-clock progress tries each **later configured proxy once**,
-in order, for the **same upstream endpoint**. It uses the actual playback
-request, not another probe, and awaits the existing decoder teardown before
-starting the next route. Earlier proxies are not revisited; duplicate configured
-URLs are removed. Direct streams, removed/unconfigured proxies and selections
-already on the last proxy retain the immediate initial-denial stop.
+qualified programme-clock progress tries each **remaining configured proxy once**,
+ordinary routes before last-resort routes, for the **same upstream endpoint**.
+It uses the actual playback request, not another probe, and awaits the existing decoder teardown before
+starting the next route. No route is revisited within startup fallback; duplicate
+configured URLs are removed. Direct streams, removed/unconfigured proxies and
+selections with no alternative retain the immediate initial-denial stop.
 
 Fallback shares one 60-second budget measured from the original playback start
 (after previous-player teardown), not from each HTTP failure. Once fallback is
@@ -462,7 +466,7 @@ cannot resurrect it or overwrite a newer connection's message. This uses the
 existing library callbacks and does not add buffering waits or alter recovery.
 
 After established programme playback, a native-MSE replacement uses a
-three-second readiness minimum, both for app-managed recovery and internal
+two-second readiness minimum, both for app-managed recovery and internal
 failed/PCM-match handoffs. The library captures the old native decoder's
 threshold before construction changes the shared audio element, lowering it
 only after programme time has advanced (not during the looping placeholder).
@@ -668,14 +672,16 @@ SHA-256 of the main bundle:
 - Local passive-arrival observer: `b83ce13146e40b5d875cfc7400aea3cbc4db3aa77227f9f88d9f85ee27ed26f8`
 - Startup-play cancellation: `2620b9ae849d4c9d228e0c6221d7cbd11713ba51001d1397653c327d77fdbc79`
 - Pre-play recovery deadline guard: `406487b3e5abf6279fef47470758293e55f4167584a07b2fd2415fa11d92f55f`
-- Current local three-second native reconnect minimum: `b1df0e785e29f597320d002830c42e1f2bf6a78030078c430aee99a4252c2a9f`
+- Three-second native reconnect minimum: `b1df0e785e29f597320d002830c42e1f2bf6a78030078c430aee99a4252c2a9f`
+- Current local two-second native reconnect minimum: `3bbd124458d432d573b09c0704014a4b7ea6451729a74136256213ac901ada63`
 
 Verify with `node tools/patch-icecast-player.mjs --check`. To regenerate from a
 separately preserved pristine bundle, put that file at its original vendor path
 and run `node tools/patch-icecast-player.mjs`. The exact retry/handoff-only,
 sample-clock, three-second-cap, one-second-cap, pre-attribution bounded-search,
 attribution-only, pre-refill-observer, first richer-observer and startup-play
-cancellation bundles are also accepted as upgrade inputs. Existing copyright/license notices are retained. The obsolete
+cancellation bundles, plus the three-second native reconnect version, are also
+accepted as upgrade inputs. Existing copyright/license notices are retained. The obsolete
 upstream source-map reference is removed; its map does not describe the modified
 bundle. Local HTML retains the earlier cache tokens `d6ed388f20` for the vendor
 and `ba41c7f0ca` for the recorder. Richer-diagnostics preparation deliberately does

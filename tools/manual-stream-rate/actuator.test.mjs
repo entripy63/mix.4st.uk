@@ -6,6 +6,7 @@ import vm from 'node:vm';
 const source = fs.readFileSync(new URL('../../stream-player.js', import.meta.url), 'utf8');
 const analysisSource = fs.readFileSync(new URL('../../reserve-analysis.js', import.meta.url), 'utf8');
 const coreSource = fs.readFileSync(new URL('../../core.js', import.meta.url), 'utf8');
+const liveSource = fs.readFileSync(new URL('../../livedata.js', import.meta.url), 'utf8');
 function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'localhost', balancePpm = -100, proxies = [] } = {}) {
   let now = 0, serial = 0;
   const timers = new Map(), writes = [], players = [], milestones = [];
@@ -43,10 +44,7 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
       milestone(phase, details) { milestones.push({ phase, ...details }); }, problem() {},
       watchStream(url, attempt) { watchedRequests.set(url, attempt); }, watchPlayer() {},
       requestAttempt: input => watchedRequests.get(input instanceof Request ? input.url : input) },
-    unwrapProxiedUrl(url) {
-      try { return new URL(url).searchParams.get('url'); } catch { return null; }
-    }, updatePlayPauseBtn() {}, updateTimeDisplay() {},
-    getProxyUrls: upstream => proxies.map(proxy => `${proxy}?url=${encodeURIComponent(upstream)}`),
+    updatePlayPauseBtn() {}, updateTimeDisplay() {},
     storage: { set: (key, value) => stored.set(key, value), remove: key => stored.delete(key) },
     streamStartupFeedback: { show() { return {}; }, clear() {} },
     // Explicit known-balance provider isolates controller policy. Browser tests
@@ -65,6 +63,9 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
     setInterval(fn, ms) { const id = ++serial; timers.set(id, { fn, ms, at: now + ms }); return id; },
     clearInterval(id) { timers.delete(id); } });
   vm.runInContext(analysisSource, context);
+  vm.runInContext(liveSource.slice(0, liveSource.lastIndexOf('loadProxyConfig();')), context);
+  context.fixtureProxies = proxies;
+  vm.runInContext('proxiesForNamed = fixtureProxies; proxiesForRawIP = fixtureProxies; loadProxyConfig = async () => {};', context);
   vm.runInContext(source, context);
   vm.runInContext(coreSource.slice(coreSource.indexOf('function setCurrentStream('), coreSource.indexOf('\nfunction clearCurrentStream(')), context);
   const run = code => vm.runInContext(code, context);
@@ -1545,21 +1546,23 @@ test('startup HTTP failure selects the next proxy for the same upstream and reta
   h.advance(1999); assert.equal(h.players.length, 2);
   h.advance(1); assert.equal(h.players.length, 3);
   assert.equal(h.players[2].url, h.players[1].url);
-  assert.equal(h.players[2].options.bufferLength, 3, 'Established playback earns a shorter replacement wait');
+  assert.equal(h.players[2].options.bufferLength, 2, 'Established playback earns a shorter replacement wait');
   assert.equal(h.milestones.find(e => e.phase === 'http-retry-scheduled').retryDelayMs, 2000);
   await h.run('streamPlay("http://station/other", "Other station")');
   assert.equal(h.players.at(-1).options.bufferLength, 10, 'A new station starts with ten seconds again');
 });
 
-test('startup HTTP fallback never loops, skips earlier proxies and does not mistake a placeholder for programme audio', async () => {
+test('startup HTTP fallback never loops, includes earlier proxies and does not mistake a placeholder for programme audio', async () => {
   const h = harness({ proxies: ['http://c2/', 'http://us/', 'http://us/', 'http://home/'] });
   await h.run('streamPlay("http://us/?url=http%3A%2F%2Fstation%2Flive", "Station")');
   h.aud.src = h.aud.currentSrc = 'data:audio/wav';
   h.players[0].options.onPlay(); h.playFor(2000, 1);
   h.run('streamHttpFailure(401, 1)'); await h.flush();
-  assert.deepEqual(h.players.map(p => new URL(p.url).hostname), ['us', 'home']);
+  assert.deepEqual(h.players.map(p => new URL(p.url).hostname), ['us', 'c2']);
   h.run('streamHttpFailure(502, 1)'); await h.flush();
-  assert.equal(h.players.length, 2);
+  assert.deepEqual(h.players.map(p => new URL(p.url).hostname), ['us', 'c2', 'home']);
+  h.run('streamHttpFailure(502, 1)'); await h.flush();
+  assert.equal(h.players.length, 3);
   assert.equal(h.run('state.userPausedStream'), true);
   assert.equal(h.run('streamIsActive()'), false);
   assert.equal(h.milestones.findLast(e => e.phase === 'http-recovery-stopped').outcome, 'request-limit');
@@ -1619,8 +1622,7 @@ test('startup proxy fallback is cancelled by pause, station selection or page te
 });
 
 test('startup fallback leaves direct streams, unconfigured proxies and non-HTTP failures alone', async () => {
-  for (const url of ['/relative-live', 'http://station/live', 'http://other/?url=http%3A%2F%2Fstation%2Flive',
-    'http://home/?url=http%3A%2F%2Fstation%2Flive']) {
+  for (const url of ['/relative-live', 'http://station/live', 'http://other/?url=http%3A%2F%2Fstation%2Flive']) {
     const h = harness({ proxies: ['http://c2/', 'http://us/', 'http://home/'] });
     await h.run(`streamPlay(${JSON.stringify(url)}, "Station")`);
     h.run('streamHttpFailure(502, 1)'); await h.flush();

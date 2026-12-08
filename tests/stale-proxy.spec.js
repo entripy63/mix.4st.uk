@@ -9,6 +9,7 @@ import { expect, test } from '@playwright/test';
 // proxies.
 
 const PROXY_CONFIG = [
+  { url: 'https://home-proxy.example', streams: 'all', lastResort: true },
   { url: 'https://good-proxy.example', streams: 'all', note: 'test' }
 ];
 
@@ -17,7 +18,7 @@ const ENDPOINT = 'https://stream.example.com/live';
 const wrap = (proxyUrl, endpoint) => `${proxyUrl}?url=${encodeURIComponent(endpoint)}`;
 
 test.beforeEach(async ({ page }) => {
-  // Serve a deterministic proxy config containing a single known proxy host.
+  // Deliberately put last-resort first to verify the loaded tag wins over position.
   await page.route('**/streams/proxy-config.json', route => {
     route.fulfill({
       status: 200,
@@ -41,6 +42,34 @@ test('unwrapProxiedUrl extracts the inner endpoint', async ({ page }) => {
     { host: 'good-proxy.example', endpoint: ENDPOINT }
   );
   expect(result).toBe(ENDPOINT);
+});
+
+test('last-resort routing respects eligibility, deduplicates and keeps ordinary selection ahead of home', async ({ page }) => {
+  expect(await page.evaluate(() => getProxyUrls('http://192.0.2.1/live'))).toEqual([
+    wrap('https://good-proxy.example', 'http://192.0.2.1/live'),
+    wrap('https://home-proxy.example', 'http://192.0.2.1/live')
+  ]);
+  const results = await page.evaluate(() => {
+    proxiesForNamed = ['https://home.test', 'https://c2.test', 'https://named.test', 'https://us.test', 'https://us.test'];
+    proxiesForRawIP = proxiesForNamed.filter(proxy => proxy !== 'https://named.test');
+    lastResortProxies.add('https://home.test');
+    const wrap = (proxy, upstream) => `${proxy}/?url=${encodeURIComponent(upstream)}`;
+    const names = urls => urls.map(url => new URL(url).hostname);
+    return {
+      named: names(getProxyUrls('http://station.test/live')),
+      raw: names(getProxyUrls('http://192.0.2.1/live')),
+      selected: names(getPlaybackProxyUrls(wrap('https://us.test', 'http://192.0.2.1/live'))),
+      savedHome: names(getPlaybackProxyUrls(wrap('https://home.test', 'http://192.0.2.1/live'))),
+      direct: getPlaybackProxyUrls('https://station.test/direct'),
+      removed: getPlaybackProxyUrls(wrap('https://removed.test', 'http://192.0.2.1/live'))
+    };
+  });
+  expect(results.named).toEqual(['c2.test', 'named.test', 'us.test', 'home.test']);
+  expect(results.raw).toEqual(['c2.test', 'us.test', 'home.test']);
+  expect(results.selected).toEqual(['us.test', 'c2.test', 'home.test']);
+  expect(results.savedHome).toEqual(['c2.test', 'us.test', 'home.test']);
+  expect(results.direct).toEqual(['https://station.test/direct']);
+  expect(results.removed).toEqual([wrap('https://removed.test/', 'http://192.0.2.1/live')]);
 });
 
 test('isProxyCurrent flags removed proxies but spares valid and non-wrapped URLs', async ({ page }) => {
