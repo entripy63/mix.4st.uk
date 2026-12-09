@@ -263,6 +263,7 @@ test('stream playback enters live mode and supports pause/resume', async ({ page
     playStream('https://example.com/live', 'Test Stream', true);
   });
 
+  await expect(page).toHaveTitle('Test Stream');
   await expect(page.locator('#timeDisplay')).toContainText('LIVE');
 
   const start = await page.evaluate(() => aud.currentTime);
@@ -272,10 +273,38 @@ test('stream playback enters live mode and supports pause/resume', async ({ page
 
   await page.click('#playPauseBtn');
   await expect(page.locator('#timeDisplay')).toHaveText(/^PAUSED\s+0:0[12]$/);
+  await expect(page).toHaveTitle('Test Stream');
 
   await page.click('#playPauseBtn');
   await expect(page.locator('#timeDisplay')).toContainText('LIVE');
   await expect(page.locator('#playPauseBtn')).toHaveClass(/playing/);
+  await expect(page).toHaveTitle('Test Stream');
+});
+
+test('station titles follow selection and restoration rather than track metadata', async ({ page }) => {
+  await page.evaluate(() => playStream('https://example.com/first', 'Groove Salad', true));
+  await expect(page).toHaveTitle('Groove Salad');
+  await page.evaluate(() => {
+    streamPlayer.options.onMetadata({ StreamTitle: 'Artist - Track' });
+    streamPlayer.options.onRetry();
+    streamPlayer.options.onPlay();
+  });
+  await expect(page).toHaveTitle('Groove Salad');
+
+  await page.evaluate(() => playStream('https://example.com/second', 'Radio & <Friends>', true));
+  await expect(page).toHaveTitle('Radio & <Friends>');
+  await page.click('#playPauseBtn');
+  await expect(page.locator('#playPauseBtn')).toHaveClass(/paused/);
+  expect(await page.evaluate(async () => {
+    document.title = 'Player';
+    return restoreStreamPlayer();
+  })).toBe(true);
+  await expect(page).toHaveTitle('Radio & <Friends>');
+
+  await page.evaluate(() => playStream('https://example.com/unnamed', '', false));
+  await expect(page).toHaveTitle('Live');
+  await page.evaluate(() => playMix({ name: 'Recorded mix', isLocal: true, audioSrc: '/tests/fake-mix.mp3' }));
+  await expect(page).toHaveTitle('Recorded mix - Player');
 });
 
 test('console endurance protection blocks playback actions before selection changes and unlocks normally', async ({ page }) => {

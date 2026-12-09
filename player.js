@@ -183,7 +183,7 @@ function playStream(url, displayText, autoplay = false) {
     nowPlaying.innerHTML = `<h1>${escapeHtml(displayText)}</h1>`;
   }
   
-  document.title = 'Live - Player';
+  document.title = displayText || 'Live';
 
   // Clean up any prior mix visualiser/tempo state (e.g. paused mix worker)
   stopVisualiser();
