@@ -193,7 +193,15 @@ class ReserveAnalysis {
     if (!this.last || !end) return unavailable('Waiting for confirmed observations (180s lookahead).');
     if (this.last.receiptMs - end.receiptMs > 195000) {
       const published = this.pending[this.publishAt - 1];
-      return unavailable('Latest confirmed observations are no longer updating.',
+      // A confirmed <=30s returning dip can omit the whole newest fit tail.
+      // Fresh adjudication may bridge that tail, never missing or masked input.
+      // Allow at most one dip plus the accepted 15s observation spacing; keep
+      // sampleMs below stamped at the last point actually used by the fit.
+      const tail = this.pending.slice(0, this.publishAt).filter(p => p.ms > end.ms);
+      const bridged = tail.length && published.ms - end.ms <= 45000
+        && now - published.receiptMs <= 195000
+        && tail.every(p => p.omitted && !p.masked && !p.unsupported);
+      if (!bridged) return unavailable('Latest confirmed observations are no longer updating.',
         !!published && (published.omitted || published.masked && !published.unsupported));
     }
     const points = this.clean.filter(p => p.ms >= end.ms - minutes * 60000);

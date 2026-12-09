@@ -643,6 +643,15 @@ insufficient, the unsupported neighbourhood still stays out, but older confirmed
 history survives in separate sections. Estimates wait for one fresh confirmed
 minute after the boundary; genuinely sparse original observations still clear
 history, including where their masks overlap an omission-only boundary.
+When a confirmed returning dip omits the newest fitted observations, fresh
+adjudicated omissions can bridge the ordinary 195s freshness check. The entire
+published tail after the last fitted point must contain only unmasked, supported
+omissions and span at most 45s (the 30s dip limit plus 15s accepted observation
+spacing); its newest receipt must still be within 195s of now. The omitted points
+never enter the slope fit or advance its `sampleMs`. Missing input, masked edges
+and longer or stale tails still leave gaps. This avoids losing whole settling
+intervals to confirmed short dips without changing the 23-minute support rule,
+held-sample checks or the recovery-authority rule's separate fitted-sample age limit.
 Retaining history does not itself grant permission to refine; completion-time
 settling and deficit qualification still apply.
 This preserves longer evidence through bounded noise, not a guaranteed ±25ppm

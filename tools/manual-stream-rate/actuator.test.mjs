@@ -1057,6 +1057,37 @@ test('elapsed support clips its boundary anchor with uneven advancing estimates 
   assert.ok(clipped, 'At least one phase needs the preceding interval rather than the old record span');
 });
 
+test('confirmed short omissions in a real analyser preserve completion-time refinement support', async () => {
+  const h = await recoveryHarness(0);
+  h.run(`{
+    const analysis = new ReserveAnalysis();
+    let last = -Infinity;
+    reserveView.estimate = () => {
+      const now = performance.now(), t = now / 1000;
+      if (now - last >= 5000) {
+        const dip = t >= 1000 && t % 120 < 30;
+        // Independent unit-rate observations isolate analysis/qualification
+        // from the actuator fixture's separately controlled reserve level.
+        analysis.push({ ms: now, receiptMs: now, media: t,
+          reserve: 30 - t * .00026 - (dip ? 2 : 0), rate: 0, context: 1 });
+        last = now;
+      }
+      const fit = analysis.estimate(240, now);
+      return { ...fit, source: 'amber', windowMinutes: 240, correctionBaseRate: 1,
+        remainingCorrectionPpm: (fit.nominalRate - 1) * 1e6 };
+    };
+  }`);
+  h.run('streamRateControl.recovery(true, { refine: true })');
+  h.playFor(66000, 10); h.playFor(45 * 60000, 7); h.playFor(35000, 10.25);
+  const q = h.status().recovery.refinementQualification;
+  assert.equal(q.applied, true, JSON.stringify(q));
+  assert.equal(q.requestedStepPpm, 100);
+  assert.equal(q.decisionSource, 'fresh');
+  assert.equal(q.supportedGaps, 0);
+  assert.ok(q.supportedMinutes >= 23 && q.envelopeMinutes >= 29);
+  assert.ok(Math.abs(h.status().recovery.baselinePpm + 100) < 1e-6);
+});
+
 test('supported duration excludes the entire unavailable interval on both sides of the 23-minute boundary', async () => {
   for (const [gapMinutes, approved] of [[5, true], [7, false]]) {
     const h = await provisionalHarness();

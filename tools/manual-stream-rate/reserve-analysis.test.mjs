@@ -255,15 +255,17 @@ test('omission-only uncertainty retains mature history without admitting the unc
 test('confirmed returning dips preserve a growing section and affine observations without inventing samples', () => {
   for (const duration of [5, 15, 30]) for (const ppm of [-180, 0, 60]) {
     const a = new Analysis(), out = [];
-    let section, supportedGap = false;
+    let section, bridged = false;
     for (let t = 0; t <= 3000; t += 5) {
       const dip = [1000, 1260, 1940].some(start => t >= start && t < start + duration);
       const points = a.push(point(t, 32 + t * ppm / 1e6 - (dip ? 2.1 : 0)));
       out.push(...points);
       if (t === 900) section = a.estimate().section;
-      if (t > 900 && !a.estimate().available) {
-        assert.equal(a.estimate().supportedGap, true, 'Confirmed omissions must retain qualification continuity');
-        supportedGap = true;
+      if (t > 900) {
+        const fit = a.estimate();
+        assert.equal(fit.available, true, 'Confirmed short omissions must not make a mature fit unavailable');
+        assert.ok(out.some(p => p.ms === fit.sampleMs), 'Freshness must not invent a fitted observation');
+        if ((t + 4) * 1000 - (fit.sampleMs + 4000) > 195000) bridged = true;
       }
       for (const p of points) close(p.reserve, 32 + p.ms / 1000 * ppm / 1e6);
     }
@@ -273,7 +275,7 @@ test('confirmed returning dips preserve a growing section and affine observation
     close(fit.secondsPerHour, ppm * .0036);
     assert.ok(fit.observedMinutes > 40);
     assert.equal(new Set(out.map(p => p.section)).size, 1);
-    if (duration === 30) assert.ok(supportedGap, 'Exercise an actual unavailable interval, not just a continuous fit');
+    if (duration === 30) assert.ok(bridged, 'Exercise the freshness bridge, not just an already-fresh fit');
   }
   // Beyond thirty seconds, the whole dip cannot be omitted as a confirmed
   // impulse. It may survive as noisy data if flank medians establish no step.
@@ -281,6 +283,28 @@ test('confirmed returning dips preserve a growing section and affine observation
   for (let t = 0; t <= 1600; t += 5) out.push(...a.push(point(t, 32 - t * .00018 - (t >= 1000 && t < 1035 ? 2 : 0))));
   assert.ok(out.some(p => p.ms === 1000000), 'A longer dip must retain its initial observation');
   assert.ok(out.some(p => p.reserve < 32 - p.ms / 1000 * .00018 - .1));
+});
+
+test('an omission bridge expires with its confirmed evidence and never advances the fitted timestamp', () => {
+  const a = new Analysis();
+  let bridge;
+  for (let t = 0; t <= 1400; t += 5) {
+    a.push(point(t, 32 - t * .00018 - (t >= 1000 && t < 1030 ? 2 : 0)));
+    const fit = a.estimate();
+    if (fit.available && (t + 4) * 1000 - (fit.sampleMs + 4000) > 195000) {
+      // With fixed five-second input and four-second receipt age, the newest
+      // adjudicated point is exactly 180 seconds behind the current input.
+      bridge = { fit, confirmedReceipt: (t - 180 + 4) * 1000 };
+      break;
+    }
+  }
+  assert.ok(bridge, 'Reach a real confirmed omission beyond ordinary fit freshness');
+  const boundary = a.estimate(240, bridge.confirmedReceipt + 195000);
+  assert.equal(boundary.available, true);
+  assert.equal(boundary.sampleMs, bridge.fit.sampleMs);
+  const expired = a.estimate(240, bridge.confirmedReceipt + 195001);
+  assert.equal(expired.available, false, 'Stopped observations cannot keep an omitted tail fresh');
+  assert.equal(expired.reason, 'Latest confirmed observations are no longer updating.');
 });
 
 test('unequal flank noise does not restart an established estimate for a small excursion in either direction', () => {
