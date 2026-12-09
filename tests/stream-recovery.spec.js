@@ -128,9 +128,11 @@ test.beforeAll(async () => {
       sessions.set(id, session);
       session.response = res;
       const request = kind === 'http' ? session.requests : ++session.requests;
-      let cursor = 0;
+      const overlap = url.searchParams.get('overlap');
+      let cursor = request > 1 && overlap ? count(overlap === 'none' || overlap === 'frames-no-burst' ? 14 : 8) : 0;
+      const data = request > 1 && overlap === 'pcm' ? alternate : original;
       session.feed = seconds => write(Buffer.concat(Array.from({ length: count(seconds) },
-        () => original[1 + cursor++ % (original.length - 1)])));
+        () => data[1 + cursor++ % (data.length - 1)])));
       const flow = request > 1 && url.searchParams.get('flow') === 'true'
         ? setInterval(() => session.feed(1), 1000) : null;
       session.endFlow = () => clearInterval(flow);
@@ -1350,13 +1352,13 @@ test.describe('limited patience app recovery', () => {
     await page.locator('#playPauseBtn').click();
   });
 
-  async function startProxyRecovery(page, id, selected = 'a', routes = ['a', 'b', 'b', 'c'], entry = 'play') {
-    await page.evaluate(async ({ origin, id, selected, routes, entry }) => {
+  async function startProxyRecovery(page, id, selected = 'a', routes = ['a', 'b', 'b', 'c'], entry = 'play', overlap = null) {
+    await page.evaluate(async ({ origin, id, selected, routes, entry, overlap }) => {
       proxiesForNamed = routes.map(name => `${origin}/proxy-${name}`);
       proxiesForRawIP = [...proxiesForNamed];
       lastResortProxies.clear();
       lastResortProxies.add(`${origin}/proxy-home`);
-      const endpoint = `${origin}/stream?id=${id}&kind=http&flow=true&replacement=4`;
+      const endpoint = `${origin}/stream?id=${id}&kind=http&flow=true&replacement=${overlap === 'frames-no-burst' ? '0&initial=18' : 4}${overlap ? `&overlap=${overlap}` : ''}`;
       const url = selected === 'direct' ? endpoint
         : `${origin}/proxy-${selected}?url=${encodeURIComponent(endpoint)}`;
       volume.mute();
@@ -1369,7 +1371,7 @@ test.describe('limited patience app recovery', () => {
           streamM3u: 'https://station.invalid/fixture.pls', streamDisplayText: 'Proxy recovery fixture' }];
         await resumeFromHistory(0);
       } else playStream(url, 'Proxy recovery fixture', true);
-    }, { origin, id, selected, routes, entry });
+    }, { origin, id, selected, routes, entry, overlap });
     await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 15000 }).toBeGreaterThan(.5);
   }
 
@@ -1384,6 +1386,96 @@ test.describe('limited patience app recovery', () => {
     expect(await page.evaluate(() => playbackDiagnostics.report().transitions
       .some(event => event.type === 'http-proxy-start'))).toBe(false);
     await page.locator('#playPauseBtn').click();
+  });
+
+  for (const [overlap, failure] of [['frames', 502], ['frames-no-burst', 'headers'], ['pcm', 502], ['none', 502]]) {
+    test(`proxy handover retains the player and qualifies actual ${overlap} audio after ${failure}`, async ({ page }) => {
+      test.setTimeout(45000);
+      const id = `${Date.now()}-app-handover-${overlap}-${failure}`;
+      await page.evaluate(() => { aud.preservesPitch = false; streamRateControl.arm(); });
+      await startProxyRecovery(page, id, 'a', ['a', 'b', 'home'], 'play', overlap);
+      await expect.poll(() => page.evaluate(() => streamRateControl.status().phase)).toBe('active');
+      if (failure === 502) {
+        await page.evaluate(() => streamRateControl.correct(-25));
+        await expect.poll(() => page.evaluate(() => aud.playbackRate), { timeout: 8000 }).toBeCloseTo(.999975, 8);
+      }
+      // Establish the passive sampler before comparing analysis continuity.
+      await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 8000 }).toBeGreaterThan(5.1);
+      const before = await page.evaluate(() => {
+        window.handoverPlayer = streamPlayer;
+        window.programmeWaits = [];
+        return { source: aud.currentSrc, clock: aud.currentTime,
+          continuity: reserveView.estimate().continuity, rate: aud.playbackRate };
+      });
+      sessions.get(id).plan = [failure, 200];
+      await page.request.get(`${origin}/break?id=${id}`);
+      await expect.poll(() => sessions.get(id).requests, { timeout: 8000 }).toBe(3);
+      await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+        .findLast(e => e.type === 'http-resumed')?.retryCount), { timeout: 18000 }).toBe(1);
+      expect(sessions.get(id).routes).toEqual(['/proxy-a', '/proxy-a', '/proxy-b']);
+      expect(await page.evaluate(() => streamPlayer === handoverPlayer)).toBe(true);
+      await expect.poll(() => page.evaluate(() => aud.playbackRate)).toBeCloseTo(before.rate, 8);
+      const report = await page.evaluate(() => playbackDiagnostics.report());
+      expect(report.transitions.some(e => e.type === 'http-retry-scheduled')).toBe(false);
+      expect(new URL(await page.evaluate(() => storage.get('streamUrl'))).pathname).toBe('/proxy-b');
+      if (overlap.startsWith('frames')) {
+        expect(report.transitions.some(e => e.sync === 'frames')).toBe(true);
+        expect(await page.evaluate(() => aud.currentSrc)).toBe(before.source);
+        expect(await page.evaluate(() => aud.currentTime)).toBeGreaterThan(before.clock + 1);
+        expect(await page.evaluate(() => reserveView.estimate().continuity)).toBe(before.continuity);
+        expect(await page.evaluate(() => programmeWaits)).toEqual([]);
+      } else {
+        expect(await page.evaluate(() => aud.currentSrc)).not.toBe(before.source);
+        expect(report.transitions.some(e => e.sync === 'pcm' || e.sync === 'failed')).toBe(true);
+      }
+      await page.locator('#playPauseBtn').click();
+    });
+  }
+
+  test('a new endpoint body failure during matching spends the existing HTTP retry budget', async ({ page }) => {
+    test.setTimeout(30000);
+    const id = `${Date.now()}-app-handover-body-error`;
+    await startProxyRecovery(page, id, 'a', ['a', 'b', 'home'], 'play', 'frames');
+    sessions.get(id).plan = [502, 'network', 200];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(e => e.type === 'http-resumed')?.retryCount), { timeout: 15000 }).toBe(2);
+    expect(sessions.get(id).routes).toEqual(['/proxy-a', '/proxy-a', '/proxy-b', '/proxy-b']);
+    expect(sessions.get(id).requestsAt[3] - sessions.get(id).requestsAt[2]).toBeGreaterThanOrEqual(4900);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .filter(e => e.type === 'http-retry-scheduled'))).toMatchObject([{ retryCount: 2, retryDelayMs: 5000 }]);
+    await page.locator('#playPauseBtn').click();
+  });
+
+  test('old advancing audio cannot complete a pending handover or renew its deadline', async ({ page }) => {
+    const id = `${Date.now()}-app-handover-pending`;
+    await page.clock.install();
+    await startProxyRecovery(page, id, 'a', ['a', 'b']);
+    sessions.get(id).plan = [502, 'body-prefix'];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => sessions.get(id).requests).toBe(3);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .filter(e => e.type === 'fetch-headers').length)).toBe(3);
+    // Policy replay: retain the real player and pending response, but supply an
+    // advancing old media clock so a stalled handover cannot borrow its success.
+    await page.evaluate(() => {
+      const clock = aud.currentTime, at = performance.now();
+      Object.defineProperty(aud, 'currentTime', { configurable: true,
+        get: () => clock + (performance.now() - at) / 1000,
+        set: value => Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime').set.call(aud, value) });
+    });
+    await page.clock.runFor(59000);
+    expect(await page.evaluate(() => streamPlayer.state)).toBe('switching');
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .some(e => e.type === 'http-resumed'))).toBe(false);
+    await expect(page.getByRole('status').filter({ hasText: 'Reconnecting…' })).toBeVisible();
+    await page.clock.runFor(2000);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(e => e.type === 'http-recovery-stopped'))).toMatchObject({ outcome: 'deadline', retryCount: 1 });
+    expect(sessions.get(id).requests).toBe(3);
+    await expect.poll(() => sessions.get(id).closed.includes(3)).toBe(true);
+    await page.evaluate(() => { delete aud.currentTime; });
+    await expect(page.locator('#playPauseBtn')).toHaveText('▶');
   });
 
   test('startup tries all ordinary proxies before home even when home precedes them in configuration', async ({ page }) => {
@@ -1428,7 +1520,7 @@ test.describe('limited patience app recovery', () => {
     sessions.get(id).plan = [502, 502, 200];
     await page.request.get(`${origin}/break?id=${id}`);
     await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
-      .findLast(event => event.type === 'http-resumed')?.retryCount), { timeout: 10000 }).toBe(2);
+      .findLast(event => event.type === 'http-resumed')?.retryCount), { timeout: 15000 }).toBe(2);
     expect(sessions.get(id).routes).toEqual(['/proxy-b', '/proxy-b', '/proxy-a', '/proxy-home']);
     expect(await page.evaluate(() => aud.buffered.end(0) - aud.currentTime)).toBeLessThan(7);
     await page.locator('#playPauseBtn').click();
@@ -1546,7 +1638,7 @@ test.describe('limited patience app recovery', () => {
       sessions.get(id).plan = [502, 200];
       await page.request.get(`${origin}/break?id=${id}`);
       await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
-        .findLast(event => event.type === 'http-resumed')?.retryCount), { timeout: 10000 }).toBe(index === 0 ? 1 : 3);
+        .findLast(event => event.type === 'http-resumed')?.retryCount), { timeout: 15000 }).toBe(index === 0 ? 1 : 3);
       expect(await page.evaluate(() => playbackDiagnostics.report().transitions
         .findLast(event => event.type === 'http-proxy-start')?.retryCount)).toBe(index === 0 ? 1 : 3);
       expect(sessions.get(id).routes).toEqual(index === 0
@@ -1559,7 +1651,7 @@ test.describe('limited patience app recovery', () => {
       expect(new URL(resumed.url).searchParams.get('url')).toBe(`${origin}/stream?id=${id}&kind=http&flow=true&replacement=4`);
       expect(resumed.saved).toBe(resumed.url);
       expect(resumed).toMatchObject({ ...before, name: 'Proxy recovery fixture' });
-      expect(resumed.reserve).toBeLessThan(7); // Four seconds suffices, rather than ten.
+      expect(resumed.reserve).toBeGreaterThan(0); // A handover retains usable old audio without capping its reserve.
       await expect.poll(() => page.evaluate(() => aud.playbackRate)).toBeCloseTo(.999975, 8);
     }
     const transitions = await page.evaluate(() => playbackDiagnostics.report().transitions);
@@ -1605,24 +1697,18 @@ test.describe('limited patience app recovery', () => {
     test(`502 proxy recovery cancels a pending switch on ${action}`, async ({ page }) => {
       const id = `${Date.now()}-app-http-proxy-${action}`;
       await startProxyRecovery(page, id);
-      // Hold real decoder teardown settlement so cancellation lands before the
-      // alternate route starts, rather than racing a fast loopback response.
-      await page.evaluate(() => {
-        const stop = streamPlayer.stop.bind(streamPlayer);
-        const held = new Promise(resolve => { window.releaseProxyStop = resolve; });
-        streamPlayer.stop = async () => { await stop(); await held; };
-      });
-      sessions.get(id).plan = [502, 200];
+      // Hold the alternate response before headers, with the original decoder
+      // still playing. Cancellation must close that request and the handover.
+      sessions.get(id).plan = [502, 'headers'];
       await page.request.get(`${origin}/break?id=${id}`);
-      await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
-        .some(event => event.type === 'http-proxy-fallback'))).toBe(true);
+      await expect.poll(() => sessions.get(id).requests).toBe(3);
       if (action === 'pause') await page.locator('#playPauseBtn').click();
       else if (action === 'station-change') await page.evaluate(url => playStream(url, 'Next station', true),
         `${origin}/stream?id=${id}-next&kind=http`);
-      else await page.evaluate(() => window.dispatchEvent(new Event('beforeunload')));
-      await page.evaluate(() => releaseProxyStop());
+      else await page.goto('about:blank');
       await page.waitForTimeout(2300);
-      expect(sessions.get(id).routes).toEqual(['/proxy-a', '/proxy-a']);
+      expect(sessions.get(id).routes).toEqual(['/proxy-a', '/proxy-a', '/proxy-b']);
+      expect(sessions.get(id).closed).toContain(3);
       if (action === 'station-change') {
         await expect(page.locator('#nowPlaying')).toHaveText('Next station');
         await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.5);

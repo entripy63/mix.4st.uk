@@ -34,7 +34,10 @@ startup fallback tries the remaining routes in that order for the same upstream
 within one bounded budget. After established playback, a confirmed 502 can also
 try the other ordinary routes before home, spending the existing
 HTTP recovery deadline and request allowance; other statuses retain same-route
-recovery. See [bounded HTTP recovery](STREAM-RECOVERY.md#bounded-http-recovery)
+recovery. Established MSE proxy changes use endpoint switching to retain buffered
+audio and attempt the existing seamless matching. The app still selects each
+route and enforces the shared budgets; no proxy migration runs during healthy
+playback. See [bounded HTTP recovery](STREAM-RECOVERY.md#bounded-http-recovery)
 and [startup HTTP fallback](STREAM-RECOVERY.md#http-failure-before-programme-playback).
 
 ### Original production architecture and trial history

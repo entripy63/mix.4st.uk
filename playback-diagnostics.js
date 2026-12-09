@@ -202,7 +202,7 @@ const playbackDiagnostics = (() => {
     const playerId = ++playerSequence;
     // Observe public events, including playbackerror which can bypass onError
     // during retries. Never call playback methods or retain raw event messages.
-    ['loading', 'playing', 'retrying', 'stopping', 'stopped', 'retry', 'retrytimeout',
+    ['loading', 'playing', 'retrying', 'switching', 'switch', 'stopping', 'stopped', 'retry', 'retrytimeout',
       'streamstart', 'streamend', 'play', 'stop', 'error', 'playbackerror', 'warn'].forEach(type => {
       player.addEventListener(type, event => {
         const details = { attempt, playerId, libraryState: player.state, playbackMethod: player.playbackMethod };

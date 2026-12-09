@@ -20,8 +20,24 @@ const arrivalHash = 'b83ce13146e40b5d875cfc7400aea3cbc4db3aa77227f9f88d9f85ee27e
 const playCancellationHash = '2620b9ae849d4c9d228e0c6221d7cbd11713ba51001d1397653c327d77fdbc79';
 const recoveryDeadlineHash = '406487b3e5abf6279fef47470758293e55f4167584a07b2fd2415fa11d92f55f';
 const reconnectHash = 'b1df0e785e29f597320d002830c42e1f2bf6a78030078c430aee99a4252c2a9f';
-const patchedHash = '3bbd124458d432d573b09c0704014a4b7ea6451729a74136256213ac901ada63';
+const reconnectTwoHash = '3bbd124458d432d573b09c0704014a4b7ea6451729a74136256213ac901ada63';
+const patchedHash = 'dfccdd9f5115f9e45521664d87eed8895f36f872304becafb80fc669221eb9e9';
 const hash = source => createHash('sha256').update(source).digest('hex');
+
+function patchEndpointSwitch(source) {
+  for (const [before, after] of [
+    ['async playStream(){return this.fetchStream()',
+      'async playStream(){const requestSignal = s.get(this.Es)[R].signal;return this.fetchStream()'],
+    ['if(this.Es.state!==i.SWITCHING)throw t',
+      'if(this.Es.state!==i.SWITCHING || !requestSignal.aborted)throw t']
+  ]) {
+    assert.equal(source.split(before).length, 2, 'Endpoint cancellation patch must match once');
+    source = source.replace(before, after);
+  }
+  // A switch aborts the old request. A failure from its new request must still
+  // reach the app's bounded recovery, even while audio matching is in progress.
+  return source;
+}
 
 function patchReconnectBuffer(source) {
   if (hash(source) === reconnectHash) return source.replace('Math.min(o.ci, 3)', 'Math.min(o.ci, 2)');
@@ -326,7 +342,7 @@ export function patchIcecastPlayer(source) {
 })(),s.get(this)[pt]=0`);
   // The upstream mapping no longer describes this modified file.
   source = source.replace(/\/\/# sourceMappingURL=icecast-metadata-player-1\.17\.13\.main\.min\.js\.map\s*$/, '');
-  return patchReconnectBuffer(patchRecoveryDeadline(patchPlayCancellation(patchArrivalObservation(patchReserveCompletion(patchReserveObservation(patchCrcAttribution(patchCrcSearch(patchBufferRetention(patchTiming('// Local recovery patch: see tools/patch-icecast-player.mjs and docs/STREAM-RECOVERY.md\n' + source))))))))));
+  return patchEndpointSwitch(patchReconnectBuffer(patchRecoveryDeadline(patchPlayCancellation(patchArrivalObservation(patchReserveCompletion(patchReserveObservation(patchCrcAttribution(patchCrcSearch(patchBufferRetention(patchTiming('// Local recovery patch: see tools/patch-icecast-player.mjs and docs/STREAM-RECOVERY.md\n' + source)))))))))));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -336,7 +352,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log('Icecast recovery patch verified; no changes');
   } else {
     assert.ok(!process.argv.includes('--check'), 'Bundle is not the reviewed patched version');
-    const result = hash(source) === upstreamHash ? patchIcecastPlayer(source)
+    const result = hash(source) === upstreamHash ? patchIcecastPlayer(source) : patchEndpointSwitch(hash(source) === reconnectTwoHash ? source
       : [recoveryDeadlineHash, reconnectHash].includes(hash(source)) ? patchReconnectBuffer(source)
       : patchReconnectBuffer(patchRecoveryDeadline(hash(source) === playCancellationHash ? source
       : patchPlayCancellation(hash(source) === arrivalHash ? source
@@ -346,7 +362,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         : hash(source) === cleanupHash ? patchCrcAttribution(patchCrcSearch(source))
         : [timingHash, retentionHash].includes(hash(source)) ? patchCrcAttribution(patchCrcSearch(patchBufferRetention(source)))
         : hash(source) === recoveryHash ? patchCrcAttribution(patchCrcSearch(patchBufferRetention(patchTiming(source))))
-        : assert.fail('Unrecognised vendor bundle')))))));
+        : assert.fail('Unrecognised vendor bundle'))))))));
     assert.equal(hash(result), patchedHash, 'Generated patch must match the reviewed bundle');
     await writeFile(file, result);
     console.log(`Patched IcecastMetadataPlayer: ${hash(result)}`);

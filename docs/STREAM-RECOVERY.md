@@ -112,7 +112,7 @@ Loaded pages retain their own implementation until an approved handover.
 
 After observed native MSE programme-clock progress, an HTTP 4xx/5xx response can
 start one bounded recovery episode for the same upstream endpoint. The wrapper
-stops the old decoder and permits at most five further starts. A confirmed 502
+permits at most five further requests. A confirmed 502
 tries the next untried configured proxy immediately, without a separate probe;
 ordinary eligible proxies precede those tagged `lastResort`, including when an
 ordinary proxy precedes the selected route in configuration. Each alternative
@@ -142,11 +142,32 @@ deadline cancel the timer; subsequent body stalls use existing recovery. Pause,
 station changes and teardown cancel pending header waits. The Worker retains its
 own fifteen-second upstream-header deadline; no Worker change accompanies this.
 
+For established MSE playback, these alternate-proxy requests use the current
+player's `switchEndpoint` API. Old buffered programme audio remains available
+while the new route connects and the existing CRC/PCM matching runs. An exact
+frame match retains the decoder, correction and reserve-analysis continuity;
+PCM or unsuccessful matching can replace the decoder, using the existing
+two-second reconnect buffer and correction-restoration path. Matching does not
+guarantee seamless playback, particularly with low PCM confidence or exhausted
+reserve. No matching thresholds change with this integration.
+
+The app still selects one route at a time, keeps home last, and owns the original
+request allowance and deadlines. Returning from `switchEndpoint` is not recovery
+success: the library must complete its handover and native programme time must
+advance. Playing old buffered audio while switching does not rearm recovery or
+clear its pending deadline. Initial startup, same-route HTTP retries and decoder
+error restarts retain stop-and-replace behaviour; unsupported backends also use
+that fallback. Pause, station change and navigation cancel the handover.
+
 The existing fetch wrapper observes real response statuses, capturing the decoder
-owner at request start. This is essential because the library can suppress its
-HTTP error callback while already retrying a network error. Its internal retry
-loop is aborted; network/decoder failures during this bounded episode also spend
-the remaining spaced attempts rather than start another uncontrolled loop.
+owner and abort signal at request start. A cancelled request cannot act on a
+later request within the same retained player. This is essential because the
+library can suppress its HTTP error callback while already retrying a network
+error. The reproducible vendor patch suppresses switching errors only for an
+aborted old request, not a genuine failure of the new route. Network/decoder
+failures during this bounded episode still spend the remaining spaced attempts
+rather than start another uncontrolled loop. Diagnostics retain the player ID
+across endpoint switches and record switching, matching and resumed playback.
 Ordinary network recovery outside an HTTP episode remains unchanged. Pause,
 station selection and page teardown invalidate pending retries and late replies.
 Reconnecting/Buffering feedback remains cancellable with Pause between decoders;

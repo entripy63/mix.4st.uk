@@ -17,8 +17,9 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
   let rate = 1;
   Object.defineProperty(aud, 'playbackRate', { get: () => rate,
     set(value) { rate = value; writes.push({ now, rate }); } });
-  class Player {
+  class Player extends EventTarget {
     constructor(url, options) {
+      super();
       this.url = url; this.options = options; players.push(this);
       this.playbackMethod = backend; this.state = 'stopped';
     }

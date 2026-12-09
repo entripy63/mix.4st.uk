@@ -13,12 +13,13 @@ let streamHttpRecovering = false;
 playbackDiagnostics.arrivalProducer?.('fetch', 1);
 window.fetch = async function(...args) {
   const attempt = playbackDiagnostics.requestAttempt(args[0]);
+  const requestSignal = args[1]?.signal ?? (args[0] instanceof Request ? args[0].signal : null);
   // Capture the owner at request start: a late response must not act on a
   // replacement decoder, even when it belongs to the same listening attempt.
   const httpFailure = streamHttpFailure;
   const recoveryAllowed = attempt !== undefined && attempt === playbackDiagnostics.attempt ? streamRecoveryAllowed : null;
   const checkRecovery = () => {
-    if (recoveryAllowed && !recoveryAllowed()) throw new DOMException('Recovery expired or cancelled', 'AbortError');
+    if (requestSignal?.aborted || recoveryAllowed && !recoveryAllowed()) throw new DOMException('Recovery expired or cancelled', 'AbortError');
   };
   checkRecovery();
   if (attempt !== undefined) playbackDiagnostics.milestone('fetch-start', { attempt });
@@ -752,6 +753,7 @@ async function streamPlay(url, displayText) {
     setCurrentStream(url, displayText, state.streamM3u);
   }
   let started = false, played = false, usedRestart = false, replacing = false;
+  let handover = null;
   // Initial HTTP fallback shares the original startup's budget across proxies,
   // including teardown and buffering; established playback has its own episode.
   const startupAt = performance.now();
@@ -805,10 +807,11 @@ async function streamPlay(url, displayText) {
         reserve = aud.buffered.end(i) - clock; break;
       }
     }
-    const programme = !replacing && ['playing', 'retrying'].includes(streamPlayer?.state)
+    const programme = !replacing && ['playing', 'retrying', 'switching'].includes(streamPlayer?.state)
       && streamPlayer.playbackMethod === 'mediasource' && source.startsWith('blob:')
       && source === aud.src && !aud.paused && !aud.seeking && !aud.error;
-    return { clock, source, reserve, programme, eligible: programme && streamPlayer.state === 'playing' };
+    return { clock, source, reserve, programme,
+      eligible: programme && streamPlayer.state === 'playing' && (!handover || handover.ready) };
   };
 
   // Enable ICY metadata support on the proxy
@@ -833,7 +836,6 @@ async function streamPlay(url, displayText) {
     streamRateControl.prepare();
     playbackToast = streamStartupFeedback.show(reconnecting ? 'Reconnecting…' : 'Connecting to stream…');
     let playerStopped = false;
-    const playerUrl = url;
     const player = streamPlayer = new IcecastMetadataPlayer(icyUrl, {
       audioElement: aud,
       metadataTypes: ['icy'],
@@ -894,7 +896,7 @@ async function streamPlay(url, displayText) {
             category: isHttpError ? 'http' : isNetworkError ? 'network' : error?.name === 'NotAllowedError' ? 'autoplay' : 'decoder',
             priority: isNetworkError ? 0 : 1,
             attempt, errorName: error?.name || null, httpStatus,
-            source: playerUrl
+            source: url
           });
           // Preserve old diagnostic evidence without changing the current owner.
           if (playerStopped || streamPlayer !== player || !ownsPlayback()) return;
@@ -929,6 +931,11 @@ async function streamPlay(url, displayText) {
           console.error('streamPlay: onError handler failed:', handlerError);
         }
       },
+    });
+    player.addEventListener('playing', () => {
+      // State events precede the getter update. The watchdog also requires
+      // progressing native programme audio before completing this handover.
+      if (handover?.player === player) handover.ready = true;
     });
 
     streamHttpFailure = (status, requestAttempt) => {
@@ -1016,7 +1023,7 @@ async function streamPlay(url, displayText) {
         retryCount: httpRecovery.count, recoveryMs: now - httpRecovery.start,
         ...episodeDetails()
       });
-      replacePlayer(player, true, false, nextUrl);
+      switchProxy(player, nextUrl);
       return;
     }
     const delay = httpRetryDelays[httpRecovery.count++];
@@ -1030,10 +1037,37 @@ async function streamPlay(url, displayText) {
     // The existing watchdog owns the delay, cancellation and absolute deadline.
     replacePlayer(player, true, true);
   };
+  const switchProxy = async (player, nextUrl) => {
+    if (!ownsPlayback() || streamPlayer !== player || !allowRecovery(true)) return;
+    if (player.playbackMethod !== 'mediasource' || typeof player.switchEndpoint !== 'function') {
+      replacePlayer(player, true, false, nextUrl);
+      return;
+    }
+    const pending = handover = { player, ready: false };
+    healthyAt = starvationAt = null;
+    resetShortWaits();
+    streamRateControl.interrupt('retry');
+    playbackToast = streamStartupFeedback.show('Reconnecting…');
+    url = nextUrl;
+    icyUrl = url.includes('?') ? url + '&icy=1' : url + '?icy=1';
+    setCurrentStream(url, displayText, state.streamM3u);
+    playbackDiagnostics.watchStream(icyUrl, attempt);
+    playbackDiagnostics.milestone('http-proxy-start', { attempt, retryCount: httpRecovery.count });
+    try {
+      // This resolves when switching starts, not when matching has completed.
+      // Retain the old decoder; the watchdog owns completion and all deadlines.
+      await player.switchEndpoint(icyUrl, {});
+    } catch (_) {
+      if (handover === pending && ownsPlayback() && streamPlayer === player && allowRecovery(true)) {
+        replacePlayer(player, true);
+      }
+    }
+  };
   const replacePlayer = async (player, reconnecting = false, waitForHttp = false, replacementUrl = null) => {
     if (replacing || !ownsPlayback() || streamPlayer !== player) return;
     if (!allowRecovery(true)) return;
     replacing = true;
+    handover = null;
     playbackToast = streamStartupFeedback.show('Reconnecting…');
     resetShortWaits();
     if (typeof reserveView !== 'undefined') reserveView.interrupt('buffer-reset');
@@ -1150,7 +1184,7 @@ async function streamPlay(url, displayText) {
       && (waitingAt === null || clock - shortWaits[shortWaits.length - 1].clock > 0.02);
     if (source !== lastSource) resetShortWaits();
     lastClock = clock; lastSource = source;
-    if (elapsed <= 1500 && advanced && programme && aud.readyState >= 3) {
+    if (elapsed <= 1500 && advanced && programme && (!handover || handover.ready) && aud.readyState >= 3) {
       libraryRecovery = false;
       streamStartupFeedback.clear(playbackToast);
     }
@@ -1168,6 +1202,7 @@ async function streamPlay(url, displayText) {
       }
       if (aud.readyState >= 3) {
         started = played = true;
+        handover = null;
         if (startupFallback) {
           playbackDiagnostics.milestone('startup-proxy-resumed', {
             attempt, retryCount: startupFallback.count, recoveryMs: now - startupAt, bufferSeconds: reserve
