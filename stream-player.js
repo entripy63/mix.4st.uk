@@ -161,6 +161,7 @@ const streamRateControl = (() => {
         initialBaselinePpm: (recovery.initialBaseline - 1) * 1e6,
         refinementEnabled: recovery.refine, refinementPending: recovery.refinementPending,
         authority: recovery.authority ?? null,
+        building: recovery.building ? { ...recovery.building } : { enabled: false, active: false },
         surplus: recovery.surplus?.qualification ?? { reason: !recovery.enabled ? 'recovery-disabled'
           : !recovery.refine ? 'refinement-disabled' : 'collecting-support' },
         lastSurplusRelease: recovery.lastSurplusRelease ?? null,
@@ -198,6 +199,9 @@ const streamRateControl = (() => {
   }
   function resetRecoveryObservation(why, retain = false) {
     if (!recovery) return;
+    if (recovery.building) {
+      recovery.building.active = false; recovery.building.reason = why;
+    }
     clearRecoverySamples(why); recovery.previous = null;
     recovery.lastSample = null; recovery.reason = why;
     if (!retain) { recovery.estimates = []; recovery.estimate = null; recovery.surplus = null; clearProvisional(why); }
@@ -308,12 +312,41 @@ const streamRateControl = (() => {
     result.requestedStepPpm = deficit > 150 ? 100 : deficit > 75 ? 50 : deficit > 25 ? 25 : 0;
     return { ...result, reason: result.requestedStepPpm ? 'settled-deficit' : 'within-deadband-or-not-depleting' };
   }
+  function sampleBuilding(now, reserve, allowStart = false) {
+    const b = recovery.building;
+    if (!b) return;
+    let why = !b.enabled ? 'disabled' : !recovery.refine ? 'refinement-disabled'
+      : recovery.mode !== 'baseline' ? 'reserve-recovery' : null;
+    if (reserve >= 20) { b.reachedTarget = true; why ||= 'target-reached'; }
+    if (recovery.reference === null || recovery.referenceSource !== source) why ||= 'acquiring-reference';
+    if (reserve < entryThreshold(recovery.reference)
+      || recovery.low.reserve !== null && recovery.low.reserve < entryThreshold(recovery.low.reference)) {
+      why ||= 'low-reserve';
+    }
+    const basis = recovery.estimate;
+    const qualification = qualifyRefinement(now);
+    if (!['settled-deficit', 'within-deadband-or-not-depleting'].includes(qualification.reason)
+      || !Number.isFinite(basis?.nominalRate) || !Number.isFinite(basis?.sampleMs)
+      || !Number.isFinite(basis?.remainingCorrectionPpm)
+      || basis.sampleMs > now || now - basis.sampleMs > 195000) why ||= 'estimate-unqualified';
+    if (why) { b.active = false; b.reason = why; return; }
+    if (!b.active && b.reachedTarget && reserve >= 18) { b.reason = 'within-band'; return; }
+    // Evidence loss and the upper threshold can cancel a ramp. Starting or
+    // resizing a build waits for the existing slew to settle.
+    if (!allowStart || aud.playbackRate !== target) return;
+    const next = Math.max(recovery.baseline - 200 / 1e6,
+      Math.min(recovery.baseline, basis.nominalRate - 150 / 1e6));
+    b.active = next < recovery.baseline;
+    b.reason = b.active ? 'building' : 'baseline-growth-sufficient';
+    b.targetRate = next;
+    if (b.active) b.reachedTarget = false;
+  }
   function sampleSurplus(now) {
     if (!recovery.refine) return;
     const basis = recovery.estimate;
     const s = recovery.surplus ||= { records: [], nextSample: now,
       nextCheck: null, lastStamp: -Infinity, gap: true };
-    if (recovery.mode !== 'baseline' || recovery.baseline >= 1 || !basis?.available
+    if (recovery.mode !== 'baseline' || recovery.building?.active || recovery.baseline >= 1 || !basis?.available
       || !Number.isFinite(basis.remainingCorrectionPpm) || !Number.isFinite(basis.sampleMs) || basis.sampleMs > now) {
       s.gap = true; s.qualification = { reason: 'baseline-or-estimate-unavailable' }; return;
     }
@@ -420,14 +453,16 @@ const streamRateControl = (() => {
     if (!previous || now - previous.now > 15000 || now <= previous.now || clock <= previous.clock) {
       clearRecoverySamples('qualifying-playback'); return;
     }
-    if (aud.playbackRate !== target) {
-      clearRecoverySamples('rate-ramping'); return;
-    }
+    sampleBuilding(now, reserve);
     // Resume the current mode before qualifying a fresh decoder's reserve.
-    const desired = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6 : recovery.baseline;
+    const desired = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6
+      : recovery.building?.active ? recovery.building.targetRate : recovery.baseline;
     if (target !== desired) {
       clearRecoverySamples('rate-ramping');
-      apply({ targetRate: desired, reserveMode: recovery.mode }, true); return;
+      apply({ targetRate: desired, reserveMode: recovery.building?.active ? 'building' : recovery.mode }, true); return;
+    }
+    if (aud.playbackRate !== target) {
+      clearRecoverySamples('rate-ramping'); return;
     }
     recovery.low.reserve = low && now - low.ms <= 15000 ? low.reserve : null;
     recovery.low.sampleMs = recovery.low.reserve === null ? null : low.ms;
@@ -437,8 +472,17 @@ const streamRateControl = (() => {
     // interval. Returning low cancels it even when low itself is below reference.
     const currentPass = qualifyReserve(recovery, reserve, now, previous.rate, 'current',
       recovery.mode === 'baseline' || !lowUsable);
-    if (!lowPass && !currentPass) { sampleSurplus(now); return; }
+    if (!lowPass && !currentPass) {
+      sampleBuilding(now, reserve, true);
+      const next = recovery.building?.active ? recovery.building.targetRate : recovery.baseline;
+      if (recovery.mode === 'baseline' && next !== target) {
+        apply({ targetRate: next, reserveMode: recovery.building?.active ? 'building' : 'baseline',
+          reason: recovery.building?.reason }, true);
+      }
+      sampleSurplus(now); return;
+    }
     // Reserve recovery always wins, and its temporary slowdown earns no surplus support.
+    if (recovery.building) { recovery.building.active = false; recovery.building.reason = 'reserve-recovery'; }
     if (recovery.surplus) recovery.surplus.gap = true;
     const reserveSource = lowPass ? 'low' : recovery.mode === 'baseline' ? 'current-guard' : 'current-fallback';
     const qualifiedSeconds = (now - (lowPass ? recovery.low.pending : recovery.pending)) / 1000;
@@ -611,10 +655,10 @@ const streamRateControl = (() => {
   function apply(command, automated = false) {
     requireActive();
     if (!healthy()) throw new Error('Correction requires healthy native MSE playback.');
-    if (aud.playbackRate !== target) throw new Error('A rate correction is still being applied; wait for the ramp to finish.');
+    if (!automated && aud.playbackRate !== target) throw new Error('A rate correction is still being applied; wait for the ramp to finish.');
     if (!automated) { automatic = false; suspendRecovery('manual-correction'); }
     const requested = command.targetRate ?? aud.playbackRate + command.deltaPpm / 1e6;
-    const limit = automated && command.reserveMode === 'recovery' ? RECOVERY_LIMIT : LIMIT;
+    const limit = automated && ['recovery', 'building'].includes(command.reserveMode) ? RECOVERY_LIMIT : LIMIT;
     target = Math.max(1 - limit, Math.min(1 + LIMIT, requested));
     log('correct', { ...command, requestedRate: requested, limited: target !== requested });
     return { ...status(), limited: target !== requested };
@@ -695,6 +739,17 @@ const streamRateControl = (() => {
       recovery.enabled = true; recovery.mode = 'baseline'; resetRecoveryObservation('acquiring-reference');
       if (recovery.reference !== null) recovery.reason = 'qualifying-playback';
       log('reserve-enabled', { baseline: recovery.baseline, reference: recovery.reference });
+      return status();
+    },
+    reserveBuilding(enabled = true) {
+      if (typeof enabled !== 'boolean') throw new Error('Choose true or false for gradual reserve building.');
+      requireActive();
+      if (!recovery?.enabled || !recovery.refine) throw new Error('Gradual building requires reserve recovery with refinement enabled.');
+      recovery.building ||= { active: false, reachedTarget: false, targetRate: recovery.baseline };
+      recovery.building.enabled = enabled;
+      if (!enabled) recovery.building.active = false;
+      recovery.building.reason = enabled ? 'awaiting-qualified-playback' : 'disabled';
+      log('reserve-building-enabled', { enabled });
       return status();
     },
     estimate,

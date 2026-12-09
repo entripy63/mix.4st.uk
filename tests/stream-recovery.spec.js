@@ -1229,7 +1229,7 @@ test.describe('limited patience app recovery', () => {
     await expect(page.getByRole('status').filter({ hasText: /Playback issues|Reconnecting|Buffering/ })).toHaveCount(0);
   });
 
-  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'provisional-retry']) test(`reserve refinement uses settled normalized completion evidence: ${kind}`, async ({ page }) => {
+  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'provisional-retry', 'building']) test(`reserve refinement uses settled normalized completion evidence: ${kind}`, async ({ page }) => {
     test.setTimeout(90000);
     // Accelerate only the two reserve owners, as in the native recovery fixture
     // above. Running every app/vendor timer for an hour is needlessly expensive.
@@ -1274,14 +1274,16 @@ test.describe('limited patience app recovery', () => {
       const clock = reserveClock.performance;
       const media = aud.currentTime;
       Object.defineProperty(aud, 'currentTime', { configurable: true, get: () => media + clock.now() / 1000 });
+      let amber = kind === 'building' ? 16 : 7.5;
+      reserveClock.setReserve = value => { amber = value; };
       Object.defineProperty(aud, 'buffered', { configurable: true, get: () => ({ length: 1,
-        start: () => 0, end: () => aud.currentTime + (clock.now() < 70000 ? 8.25 : clock.now() >= 4200000 ? 12.25 : 5) }) });
+        start: () => 0, end: () => aud.currentTime + (kind === 'building' ? amber
+          : clock.now() < 70000 ? 8.25 : clock.now() >= 4200000 ? 12.25 : 5) }) });
       // Leave enough headroom below 10s for the rising control to remain in
       // recovery until the explicit replenishment near the end of this replay.
-      let amber = 7.5;
       reserveClock.beforeTick = () => {
         const ms = clock.now(), t = ms / 1000;
-        const balance = kind === 'near-balanced' ? 0 : kind === 'rising' ? 50
+        const balance = ['near-balanced', 'building'].includes(kind) ? 0 : kind === 'rising' ? 50
           : kind === 'unstable' ? (t < 2500 ? -600 : 600) : -200;
         // The replay's media clock advances at 1x. Produce a reserve slope
         // whose independently specified nominal balance is correct at any rate.
@@ -1289,12 +1291,15 @@ test.describe('limited patience app recovery', () => {
         if (kind === 'boundary' && ms === 4100000 || kind === 'supported-step' && ms === 3900000) amber -= 3;
         // Finish with a real low-reserve crossing too, not only a high current
         // reading. The 10s completion floor applies even to the 8s startup.
-        if (ms === 4200000) amber += 5;
+        if (kind !== 'building' && ms === 4200000) amber += 5;
         if (kind === 'provisional-retry' && ms === 4100000) {
           streamRateControl.interrupt('retry'); amber += 3;
         }
+        // This synthetic append precedes the actuator's write in the same
+        // simulated millisecond. Preserve that order for ramp normalization.
+        const beforeWrite = kind === 'building' ? .01 : 0;
         aud.dispatchEvent(new CustomEvent('reserveappend', { detail: { source: aud.currentSrc,
-          ms, media: aud.currentTime, rate: aud.playbackRate, completionMs: 1,
+          ms: ms - beforeWrite, media: aud.currentTime - beforeWrite / 1000, rate: aud.playbackRate, completionMs: 1,
           // Five-second minimum aggregation can extend an excursion's observed
           // return interval; leave one sampling interval inside the 30s limit.
           reserve: amber - (kind === 'returning-dip' && t >= 3900 && t < 3925 ? 2 : 0) } }));
@@ -1304,7 +1309,25 @@ test.describe('limited patience app recovery', () => {
       document.getElementById('reserveHistory').value = '0.25';
       document.querySelector('[data-reserve-trace="correction"]').checked = false;
       streamRateControl.arm(); streamRateControl.recovery(true, { refine: true });
+      if (kind === 'building') streamRateControl.reserveBuilding(true);
     }, kind);
+    if (kind === 'building') {
+      await page.evaluate(() => reserveClock.advance(7200000));
+      const built = await page.evaluate(() => ({ status: streamRateControl.status(), estimate: reserveView.estimate('amber') }));
+      expect(built.status.recovery.building.active, JSON.stringify(built)).toBe(true);
+      expect(built.status.actual).toBeCloseTo(.99985, 7);
+      expect(built.status.recovery.baselinePpm).toBe(0);
+      expect(built.status.recovery.refinementPending).toBe(false);
+      expect(built.estimate.available, JSON.stringify(built.estimate)).toBe(true);
+      expect(built.estimate.remainingCorrectionPpm).toBeCloseTo(0, 1);
+      await page.evaluate(() => { reserveClock.setReserve(20.1); reserveClock.advance(120000); });
+      const completed = await page.evaluate(() => streamRateControl.status());
+      expect(completed.recovery.building.active).toBe(false);
+      expect(completed.actual).toBe(1);
+      expect(completed.recovery.baselinePpm).toBe(0);
+      await page.evaluate(() => streamStop());
+      return;
+    }
     // Yield after the entry ramp so native ratechange events are delivered at
     // that boundary, rather than being queued until after the hour-long replay.
     await page.evaluate(() => reserveClock.advance(500000));
@@ -1335,7 +1358,10 @@ test.describe('limited patience app recovery', () => {
     expect(completed.refinementQualification.applied).toBe(applied);
     expect(completed.refinementQualification.reason).toBe(applied ? 'applied'
       : kind === 'unstable' ? 'estimate-unstable' : 'within-deadband-or-not-depleting');
-    if (applied && ['supported-step', 'returning-dip'].includes(kind)) expect(completed.refinementQualification.supportedGaps).toBeGreaterThan(0);
+    if (kind === 'supported-step') expect(completed.refinementQualification.supportedGaps).toBeGreaterThan(0);
+    // Confirmed short dips now bridge fit freshness without interrupting
+    // settling support. A lasting step still exercises supported-gap handling.
+    if (kind === 'returning-dip') expect(completed.refinementQualification.supportedGaps).toBe(0);
     if (['boundary', 'provisional-retry'].includes(kind)) {
       expect(completed.refinementQualification.decisionSource).toBe('provisional');
       expect(completed.refinementQualification.ms).toBe(pending.provisionalQualification.ms);

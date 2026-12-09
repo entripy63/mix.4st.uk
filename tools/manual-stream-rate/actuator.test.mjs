@@ -116,6 +116,97 @@ async function surplusHarness(remaining = 175, baseline = -400, refine = true) {
   return h;
 }
 
+test('gradual building is opt-in, uses a separate rate and holds the 18–20 second band', async () => {
+  const h = await surplusHarness(0, -250);
+  h.playFor(31 * 60000, 16, 16);
+  assert.equal(h.status().recovery.building.enabled, false);
+  assert.ok(Math.abs(h.status().target - .99975) < 1e-12);
+  assert.throws(() => h.run('streamRateControl.reserveBuilding(1)'), /true or false/);
+  h.run('streamRateControl.reserveBuilding()');
+  h.playFor(60000, 16, 16);
+  assert.equal(h.status().recovery.building.active, true);
+  assert.ok(Math.abs(h.status().actual - .9996) < 1e-12);
+  assert.ok(Math.abs(h.status().recovery.baselinePpm + 250) < 1e-6);
+  assert.equal(h.status().recovery.refinementQualification, null);
+  h.playFor(60000, 20, 20);
+  assert.equal(h.status().recovery.building.active, false);
+  assert.ok(Math.abs(h.status().actual - .99975) < 1e-12);
+  h.playFor(60000, 18, 18);
+  assert.equal(h.status().recovery.building.active, false);
+  h.playFor(60000, 17.99, 17.99);
+  assert.equal(h.status().recovery.building.active, true);
+  h.run('streamRateControl.reserveBuilding(false)');
+  h.playFor(60000, 17, 17);
+  assert.equal(h.status().recovery.building.enabled, false);
+  assert.ok(Math.abs(h.status().actual - .99975) < 1e-12);
+  h.run('streamRateControl.selectStation("https://example.test/another-station")');
+  assert.equal(h.status().recovery, null);
+});
+
+test('gradual building caps extra slowdown, follows daily estimates and leaves natural bursts alone', async () => {
+  for (const [remaining, baseline, expected] of [[-260, 0, -200], [-150, -400, -600], [200, -200, -200]]) {
+    const h = await surplusHarness(remaining, baseline);
+    h.run('streamRateControl.reserveBuilding()');
+    h.playFor(5 * 60000, 16, 16);
+    assert.equal(h.status().recovery.building.active, false, 'No build before settling support');
+    h.playFor(27 * 60000, 16, 16);
+    assert.ok(Math.abs((h.status().target - 1) * 1e6 - expected) < 1e-6);
+    assert.ok(Math.abs(h.status().recovery.baselinePpm - baseline) < 1e-6);
+    h.playFor(60000, 30, 30);
+    assert.equal(h.status().recovery.building.active, false);
+    assert.ok(Math.abs((h.status().actual - 1) * 1e6 - baseline) < 1e-6);
+  }
+  const h = await surplusHarness(0, -250);
+  h.run('streamRateControl.reserveBuilding()');
+  h.playFor(32 * 60000, 16, 16);
+  h.run(`window.savedEstimate = reserveView.estimate;
+    reserveView.estimate = () => ({ ...window.savedEstimate('amber'), nominalRate: .9997, remainingCorrectionPpm: -50 })`);
+  h.playFor(32 * 60000, 16, 16);
+  assert.ok(Math.abs(h.status().actual - .99955) < 1e-12);
+});
+
+test('gradual building yields to failed estimates, interrupted playback and manual opt-out even during ramps', async () => {
+  for (const fault of ['unavailable', 'stale', 'future', 'unstable', 'disable', 'refine-off', 'waiting']) {
+    const h = await surplusHarness(0, -250);
+    h.playFor(31 * 60000, 10, 10);
+    h.run('streamRateControl.reserveBuilding()');
+    h.playFor(10000, 10, 10); // Still ramping down: cancellation must not require a settled rate.
+    assert.equal(h.status().recovery.building.active, true);
+    h.run("window.savedEstimate = reserveView.estimate");
+    if (fault === 'unavailable') h.run('reserveView.estimate = () => ({ available: false })');
+    if (fault === 'stale') h.run(`reserveView.estimate = () => ({ ...window.savedEstimate('amber'), sampleMs: performance.now() - 196000 })`);
+    if (fault === 'future') h.run(`reserveView.estimate = () => ({ ...window.savedEstimate('amber'), sampleMs: performance.now() + 1 })`);
+    if (fault === 'unstable') h.run(`reserveView.estimate = () => ({ ...window.savedEstimate('amber'), remainingCorrectionPpm: 80 })`);
+    if (fault === 'disable') h.run('streamRateControl.reserveBuilding(false)');
+    if (fault === 'refine-off') {
+      h.playFor(60000, 10, 10); // Existing refinement controls require a settled rate.
+      h.run('streamRateControl.recovery(true, { refine: false })');
+    }
+    if (fault === 'waiting') { h.aud.readyState = 2; h.event('waiting'); }
+    h.playFor(60000, 10, 10);
+    assert.equal(h.status().recovery.building.active, false, fault);
+    if (fault !== 'waiting') assert.ok(Math.abs(h.status().actual - .99975) < 1e-12, fault);
+    assert.ok(Math.abs(h.status().recovery.baselinePpm + 250) < 1e-6);
+  }
+});
+
+test('ordinary recovery and refinement still finish near ten seconds with gradual building enabled', async () => {
+  const h = await surplusHarness(-100, -200);
+  h.run('streamRateControl.reserveBuilding()');
+  h.playFor(32 * 60000, 10, 10);
+  assert.equal(h.status().recovery.building.active, true);
+  h.playFor(7 * 60000, 7, 7);
+  assert.equal(h.status().recovery.mode, 'recovery');
+  assert.equal(h.status().recovery.building.active, false);
+  h.playFor(32 * 60000, 9, 9);
+  h.playFor(150000, 10, 10);
+  assert.equal(h.status().recovery.mode, 'baseline');
+  assert.equal(h.status().recovery.refinementQualification.applied, true);
+  assert.ok(Math.abs(h.status().recovery.baselinePpm + 250) < 1e-6);
+  assert.equal(h.status().recovery.completionThreshold, 10);
+  assert.equal(h.status().recovery.lastSurplusRelease, null);
+});
+
 test('surplus release earns 48h support, respects graduated tiers and never speeds above normal', async () => {
   for (const [remaining, baseline, expected] of [
     [5, -400, 0], [5.01, -400, 25], [49.99, -400, 25], [80, -400, 25],

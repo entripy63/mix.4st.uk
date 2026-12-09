@@ -36,6 +36,42 @@ The universal ten-second startup request is independent of rate control.
 > control commands. Paused, starved, seeking, incompatible or non-unit playback
 > is refused; do not bypass the guard or change pitch mode during playback.
 
+## Optional gradual reserve building
+
+This local candidate is **off by default**, including on the test sites. During
+active playback with recovery and refinement enabled, the console controls are:
+
+```js copy Copy Reserve Building Controls
+streamRateControl.reserveBuilding(true)
+streamRateControl.status().recovery.building
+// Opt out without stopping playback:
+streamRateControl.reserveBuilding(false)
+```
+
+The builder initially aims for 20 seconds, then waits until reserve falls below
+18 seconds before building again. It uses the existing thirty-minute settling
+qualification and requires a finite nominal balance with a non-future sample
+no older than 195 seconds. Its temporary target is nominal balance minus 150ppm,
+bounded between the learned baseline minus 200ppm and the learned baseline.
+The cap can prevent positive growth on a substantially under-corrected system;
+the builder does not promise 150ppm growth or replace normal recovery.
+
+The adjustment uses the existing slew, never changes the learned baseline and
+adds no startup wait, fetch, decoder replacement or playback command. Ordinary
+low-reserve recovery takes precedence and still completes/refines at its usual
+threshold, not 20 seconds. Unsupported, stale or unstable evidence cancels
+building and healthy playback slews back to baseline, even during an unfinished
+building ramp. Interruptions cancel the build; resumption needs current-source
+reserve qualification and qualified evidence again. Natural reserves at or above
+20 seconds receive no building adjustment. Repeated enable calls retain the band;
+another station or reload discards the opt-in.
+
+The analyser continues normalizing actual rate history against the learned
+baseline. Building earns no surplus-release support. Controller status includes
+the builder's enabled/active state, reason, band latch and temporary target rate;
+existing bounded correction events record target changes. These offline and
+disposable-browser checks do not establish audible acceptance or deployment.
+
 ## Reserve-only recovery
 
 For manual operation, explicitly opt in with `streamRateControl.recovery()` during healthy
