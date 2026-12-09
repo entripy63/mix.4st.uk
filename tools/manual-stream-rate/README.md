@@ -24,7 +24,7 @@ targets are not treated as applied. There is no `halve()`, `double()`, `slower()
 `faster()`, `auto()`, `rebuild()` or `cancel()` API, nudge queue or five-minute
 manual-correction schedule.
 
-The actuator in `stream-player.js` supports automatic test-site startup and explicit manual operation elsewhere. The passive reserve visualiser supplies a slope/nominal-balance estimate for manual compensation. Reserve recovery uses reserve level, not that estimate.
+The actuator in `stream-player.js` supports automatic test-site startup and explicit manual operation elsewhere. The passive reserve visualiser supplies a slope/nominal-balance estimate for manual compensation. Reserve recovery uses reserve level for entry/exit; a qualified balance estimate can size its temporary slowdown.
 There is no command queue, silence detector, metadata rescheduling, extra stream
 request, persistence or listener settings UI.
 The universal ten-second startup request is independent of rate control.
@@ -49,9 +49,21 @@ output device or start automation merely because manual rate control is armed.
 | Condition | Action |
 | --- | --- |
 | First continuous healthy minute for each measurement after enabling, or after fresh native-MSE buffering, at the settled mode target | Independently capture current-reserve and Reserve-low medians as their own S; full 60s span, at least ten readings, gaps no larger than 15s and advancing native playhead. Acquisition earns no entry/exit credit. |
-| Either measurement below its own max(5s, S − 2s, 0.75S) continuously for five minutes | Slew to −500ppm total once. Reserve low is the routine input; current reserve retains an independent entry guard. |
+| Either measurement below its own max(5s, S − 2s, 0.75S) continuously for five minutes | Choose one bounded recovery target and slew towards it. Reserve low is the routine input; current reserve retains an independent entry guard. |
 | Usable Reserve low at or above its own max(10s, S) continuously for 30s | Slew back to the captured baseline. High current reserve cannot override a usable low that has not qualified. |
 | Low unavailable or its reference not acquired, with current reserve at or above its own max(10s, S) continuously for 30s throughout that interval | Return to baseline through current-only fallback. A usable low returning cancels fallback credit, even below its completion threshold. |
+
+With refinement enabled, entry sizing reuses its existing thirty-minute settling
+qualification and requires finite balance/remaining estimates and a non-future
+sample no older than 195 seconds. Choose full nominal balance minus 300ppm,
+bounded between −750 and −500ppm total correction. For example, a −260ppm
+nominal balance selects total −560ppm regardless of the learned baseline.
+Unqualified evidence or refinement opt-out selects −500ppm immediately; it
+never delays recovery. An episode keeps its selected target across interruptions
+and decoder replacements; later estimates cannot resize it. The next episode
+chooses afresh. Sizing grants no baseline refinement, which still occurs only
+at completion. A settled estimate can be wrong, and the −750ppm cap cannot
+rebuild reserve against an equally large or larger actual depletion rate.
 
 The 5s entry and 10s completion floors prevent a low startup reference becoming
 the normal recovery destination. After successful completion and its refinement
@@ -65,7 +77,11 @@ Acquisition and qualification times remain
 unchanged, with no immediate trigger, forced restart or extra permission to refine.
 
 Sampling is every five seconds on the existing one-second actuator timer. Both
-targets use the existing 4.9ppm/s slew and ±500ppm bound. The controller consumes
+targets use the existing 4.9ppm/s slew. Only automatic recovery can reach −750ppm;
+manual corrections remain bounded to ±500ppm, with the existing baseline
+eligibility, 300ppm refinement budget and −475ppm learning floor unchanged.
+Actual-rate health checks accept the wider recovery range through resumption
+and return ramps, including manual normal/disable. The controller consumes
 its own bounded minimum of fresh verified pre-append observations, independently
 of graph sampling, visibility, history and scale. Missing, stale, reused or
 wrong-source/rate lows cannot earn credit; no held value or fixed offset from
@@ -83,7 +99,7 @@ or downward steps. All interruptions still clear observation/persistence credit;
 incomplete acquisition restarts on interruption.
 
 A fresh source during recovery retains the recovery mode and pending refinement.
-The actuator resumes that mode's target (−500ppm during recovery, otherwise the
+The actuator resumes that mode's target (the retained episode target during recovery, otherwise the
 accepted baseline) before collecting the new reference. Until acquisition
 finishes for a channel, its old S remains visible with reason
 `acquiring-reference`, but earns no entry/exit credit. After replacement, each
@@ -110,6 +126,12 @@ retains its original measured median separately from the potentially promoted
 control `reference`; `acquiredAt` is not renewed by promotion. Low availability requires an acquired
 reference for the current source as well as a fresh observation.
 `lastDecisionSource` names `low`, `current-guard` or `current-fallback`.
+`authority` retains the latest episode's target/requested ppm, sizing reason,
+estimate age, cap status and settling qualification. The corresponding
+`reserve-recovery-authority` event is emitted once at entry, separately from
+completion-time refinement. Before the first episode, `authority` is null.
+Wider-rate browser/audio qualification remains separate from the offline tests;
+this guide does not assert deployment or a change to an already loaded page.
 `report()` includes that status and bounded reference/target-transition events;
 transitions record `reserveSource`, `qualifiedSeconds`, both measurements and
 references, and `lowAgeSeconds`. Existing raw-reference fields remain compatible.

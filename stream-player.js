@@ -118,6 +118,8 @@ let streamPageUnloading = false;
 // Other sites retain opt-in console control. See tools/manual-stream-rate/.
 const streamRateControl = (() => {
   const LIMIT = 500 / 1e6;
+  const RECOVERY_LIMIT = 750 / 1e6;
+  const RECOVERY_MARGIN_PPM = 300;
   const SLEW = 4.9 / 1e6;
   let phase = 'off', reason = null;
   let player = null, source = null, timer = null;
@@ -158,6 +160,7 @@ const streamRateControl = (() => {
         baselinePpm: (recovery.baseline - 1) * 1e6,
         initialBaselinePpm: (recovery.initialBaseline - 1) * 1e6,
         refinementEnabled: recovery.refine, refinementPending: recovery.refinementPending,
+        authority: recovery.authority ?? null,
         surplus: recovery.surplus?.qualification ?? { reason: !recovery.enabled ? 'recovery-disabled'
           : !recovery.refine ? 'refinement-disabled' : 'collecting-support' },
         lastSurplusRelease: recovery.lastSurplusRelease ?? null,
@@ -421,7 +424,7 @@ const streamRateControl = (() => {
       clearRecoverySamples('rate-ramping'); return;
     }
     // Resume the current mode before qualifying a fresh decoder's reserve.
-    const desired = recovery.mode === 'recovery' ? 1 - LIMIT : recovery.baseline;
+    const desired = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6 : recovery.baseline;
     if (target !== desired) {
       clearRecoverySamples('rate-ramping');
       apply({ targetRate: desired, reserveMode: recovery.mode }, true); return;
@@ -441,6 +444,22 @@ const streamRateControl = (() => {
     const qualifiedSeconds = (now - (lowPass ? recovery.low.pending : recovery.pending)) / 1000;
     let refined = false;
     if (recovery.mode === 'baseline') {
+      // Size this episode from full nominal balance, never baseline-relative
+      // remaining correction. Sizing cannot delay entry or grant refinement.
+      const qualification = qualifyRefinement(now), basis = recovery.estimate;
+      const ageSeconds = Number.isFinite(basis?.sampleMs) ? (now - basis.sampleMs) / 1000 : null;
+      let reason = qualification.reason;
+      if (!recovery.refine) reason = 'refinement-disabled';
+      else if (basis?.available && (!Number.isFinite(basis.nominalRate)
+        || !Number.isFinite(basis.remainingCorrectionPpm) || ageSeconds === null)) reason = 'estimate-invalid';
+      else if (['settled-deficit', 'within-deadband-or-not-depleting'].includes(reason)) {
+        reason = ageSeconds < 0 ? 'estimate-future' : ageSeconds > 195 ? 'estimate-stale' : 'qualified';
+      }
+      const requestedPpm = reason === 'qualified' ? (basis.nominalRate - 1) * 1e6 - RECOVERY_MARGIN_PPM : -500;
+      const targetPpm = Math.max(-RECOVERY_LIMIT * 1e6, Math.min(-LIMIT * 1e6, requestedPpm));
+      recovery.authority = { targetPpm, requestedPpm, reason, ageSeconds,
+        capped: requestedPpm < -RECOVERY_LIMIT * 1e6, qualification };
+      log('reserve-recovery-authority', recovery.authority);
       recovery.refinementPending = recovery.refine;
       recovery.qualification = recovery.refine ? { reason: 'recovery-in-progress', applied: false } : null;
       recovery.provisional = null; recovery.provisionalReason = null;
@@ -485,7 +504,7 @@ const streamRateControl = (() => {
     recovery.mode = recovery.mode === 'baseline' ? 'recovery' : 'baseline';
     recovery.lastDecisionSource = reserveSource;
     recovery.pending = recovery.low.pending = null;
-    apply({ targetRate: recovery.mode === 'recovery' ? 1 - LIMIT : recovery.baseline,
+    apply({ targetRate: recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6 : recovery.baseline,
       reserveMode: recovery.mode, reference: recovery.reference, reserve, reserveSource, qualifiedSeconds,
       lowReserve: recovery.low.reserve, lowReference: recovery.low.reference,
       lowAgeSeconds: recovery.low.sampleMs === null ? null : (now - recovery.low.sampleMs) / 1000 }, true);
@@ -525,12 +544,17 @@ const streamRateControl = (() => {
     }
     station = selected;
   }
+  function validRate(rate) {
+    // Wider recovery rates remain legal through interruption and release,
+    // including after recovery has been explicitly disabled.
+    return Number.isFinite(rate) && rate >= 1 - RECOVERY_LIMIT - 1e-12 && rate <= 1 + LIMIT + 1e-12;
+  }
   function healthy() {
     return streamPlayer?.state === 'playing' && streamPlayer.playbackMethod === 'mediasource'
       && !aud.srcObject && aud.src.startsWith('blob:') && aud.currentSrc === aud.src
       && !aud.paused && !aud.ended && !aud.seeking && !aud.error && aud.readyState >= 3
       && !aud.preservesPitch && aud.defaultPlaybackRate === 1
-      && Number.isFinite(aud.playbackRate) && Math.abs(aud.playbackRate - 1) <= LIMIT + 1e-12;
+      && validRate(aud.playbackRate);
   }
   function suspend(why, resetRate = false) {
     resetRecoveryObservation(why, true);
@@ -562,7 +586,7 @@ const streamRateControl = (() => {
     if (!['active', 'releasing'].includes(phase)) return;
     if (!valid() || !healthy()) {
       const resetRate = !valid() || aud.preservesPitch || aud.defaultPlaybackRate !== 1
-        || !Number.isFinite(aud.playbackRate) || Math.abs(aud.playbackRate - 1) > LIMIT + 1e-12 || !!aud.error;
+        || !validRate(aud.playbackRate) || !!aud.error;
       suspend('media-state-changed', resetRate); return;
     }
     // Visibility is diagnostic context, not a control interlock. Late callbacks
@@ -590,7 +614,8 @@ const streamRateControl = (() => {
     if (aud.playbackRate !== target) throw new Error('A rate correction is still being applied; wait for the ramp to finish.');
     if (!automated) { automatic = false; suspendRecovery('manual-correction'); }
     const requested = command.targetRate ?? aud.playbackRate + command.deltaPpm / 1e6;
-    target = Math.max(1 - LIMIT, Math.min(1 + LIMIT, requested));
+    const limit = automated && command.reserveMode === 'recovery' ? RECOVERY_LIMIT : LIMIT;
+    target = Math.max(1 - limit, Math.min(1 + LIMIT, requested));
     log('correct', { ...command, requestedRate: requested, limited: target !== requested });
     return { ...status(), limited: target !== requested };
   }

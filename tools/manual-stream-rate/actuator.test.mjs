@@ -639,6 +639,142 @@ async function recoveryHarness(baseline = -200, options = {}) {
   h.run('streamRateControl.recovery()'); return h;
 }
 
+test('recovery authority uses settled full balance, bounded independently of the learned baseline', async () => {
+  for (const [balancePpm, baseline, expected] of [
+    [-190, 0, -500], [-199.999, 0, -500], [-200, 0, -500], [-200.001, 0, -500.001],
+    [-260, 0, -560], [-260, -100, -560], [-260, -200, -560],
+    [-449.999, 0, -749.999], [-450, 0, -750], [-450.001, 0, -750], [-600, 0, -750]
+  ]) {
+    const h = await recoveryHarness(baseline, { balancePpm });
+    h.run('streamRateControl.recovery(true, { refine: true })');
+    h.playFor(31 * 60000, 10, 10);
+    assert.equal(h.status().recovery.authority, null);
+    h.playFor(300000, 7, 7);
+    assert.equal(h.status().recovery.mode, 'baseline');
+    h.playFor(5000, 7, 7);
+    const r = h.status().recovery;
+    assert.equal(r.mode, 'recovery');
+    assert(Math.abs(r.baselinePpm - baseline) < 1e-6, 'Sizing cannot refine the baseline');
+    assert(Math.abs(r.authority.targetPpm - expected) < 1e-6);
+    assert.equal(r.authority.reason, 'qualified');
+    assert.equal(r.authority.capped, balancePpm < -450);
+    assert(Math.abs(h.status().target - (1 + expected / 1e6)) < 1e-12);
+    h.playFor(160000, 7, 7);
+    assert.equal(h.status().phase, 'active');
+    assert(Math.abs(h.aud.playbackRate - (1 + expected / 1e6)) < 1e-12);
+    const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
+    const choice = report.events.find(e => e.type === 'reserve-recovery-authority');
+    assert.equal(choice.targetPpm, r.authority.targetPpm);
+    assert.equal(choice.reason, 'qualified');
+  }
+});
+
+test('recovery authority falls back without delaying entry when evidence cannot size it', async () => {
+  for (const [fault, reason] of [
+    ['unavailable', 'estimate-unavailable'], ['early', 'insufficient-settling-support'],
+    ['support', 'insufficient-settling-support'], ['held', 'insufficient-settling-support'],
+    ['unstable', 'estimate-unstable'], ['stale', 'estimate-stale'],
+    ['future', 'estimate-future'], ['invalid', 'estimate-invalid'], ['invalid-remaining', 'estimate-invalid'],
+    ['invalid-time', 'estimate-invalid'], ['disabled', 'refinement-disabled'], ['fresh-boundary', 'qualified']
+  ]) {
+    const h = await recoveryHarness(0, { balancePpm: -260 });
+    h.run(`{
+      const provider = reserveView.estimate, held = performance.now();
+      reserveView.estimate = (...args) => {
+        const basis = { ...provider(...args) };
+        switch (${JSON.stringify(fault)}) {
+          case 'unavailable': basis.available = false; break;
+          case 'support': basis.observedMinutes = 29.999; break;
+          case 'held': basis.sampleMs = held; break;
+          case 'unstable': basis.remainingCorrectionPpm += Math.floor(performance.now() / 60000) % 2 ? 51 : -51; break;
+          case 'stale': basis.sampleMs = performance.now() - 195001; break;
+          case 'fresh-boundary': basis.sampleMs = performance.now() - 195000; break;
+          case 'future': basis.sampleMs = performance.now() + 1; break;
+          case 'invalid': basis.nominalRate = NaN; break;
+          case 'invalid-remaining': basis.remainingCorrectionPpm = NaN; break;
+          case 'invalid-time': basis.sampleMs = NaN; break;
+        }
+        return basis;
+      };
+    }`);
+    if (fault !== 'disabled') h.run('streamRateControl.recovery(true, { refine: true })');
+    h.playFor(fault === 'early' ? 70000 : 31 * 60000, 10, 10);
+    h.playFor(305000, 7, 7);
+    assert.equal(h.status().recovery.mode, 'recovery', fault);
+    assert.equal(h.status().recovery.authority.reason, reason, fault);
+    const expected = fault === 'fresh-boundary' ? .99944 : .9995;
+    assert(Math.abs(h.status().target - expected) < 1e-12, fault);
+    assert.equal(h.status().recovery.baselinePpm, 0, fault);
+  }
+});
+
+test('recovery retains episode authority through interrupted ramps and new decoders, then chooses afresh', async () => {
+  const h = await recoveryHarness(0, { balancePpm: -600 });
+  h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(31 * 60000, 10, 10);
+  h.playFor(305000, 7, 7); h.playFor(40000, 7, 7);
+  const interrupted = h.aud.playbackRate;
+  assert(interrupted > .99925 && interrupted < 1);
+  h.aud.readyState = 2; h.event('waiting'); h.advance(20000);
+  assert.equal(h.status().phase, 'suspended');
+  assert.equal(h.aud.playbackRate, interrupted);
+  h.run(`{
+    const provider = reserveView.estimate;
+    reserveView.estimate = (...args) => ({ ...provider(...args), nominalRate: .99981,
+      remainingCorrectionPpm: -190 - streamRateControl.status().recovery.baselinePpm });
+  }`);
+  h.aud.src = h.aud.currentSrc = 'blob:replacement'; h.event('emptied');
+  assert.equal(h.aud.playbackRate, 1);
+  h.aud.readyState = 4; h.playFor(1000, 7, 7);
+  assert.equal(h.aud.playbackRate, interrupted, 'Resume the applied rate, not the unfinished target');
+  h.playFor(200000, 7, 7);
+  assert.equal(h.aud.playbackRate, .99925);
+  assert.equal(h.status().recovery.authority.targetPpm, -750);
+  h.aud.readyState = 2; h.event('waiting'); h.advance(20000);
+  h.aud.readyState = 4; h.playFor(2000, 7, 7);
+  assert.equal(h.aud.playbackRate, .99925);
+  await h.stop(); await h.run('streamPlay("http://localhost/stream", "same")');
+  h.playFor(70000, 7, 7);
+  assert.equal(h.aud.playbackRate, .99925);
+  assert.equal(h.status().recovery.authority.targetPpm, -750);
+  h.playFor(35000, 10.25, 10.25); h.playFor(160000, 10.25, 10.25);
+  assert.equal(h.status().recovery.mode, 'baseline');
+  assert.equal(h.aud.playbackRate, 1);
+  h.playFor(31 * 60000, 10, 10); h.playFor(305000, 7, 7);
+  assert.equal(h.status().target, .9995);
+  assert.equal(h.status().recovery.authority.reason, 'qualified');
+  h.run('streamRateControl.selectStation("http://localhost/another")');
+  assert.equal(h.status().recovery, null);
+});
+
+test('wider automatic recovery preserves manual limits and smooth normal or disabled release', async () => {
+  for (const action of ['normal', 'disable', 'correct']) {
+    const h = await recoveryHarness(0, { balancePpm: -600 });
+    h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(31 * 60000, 10, 10);
+    h.playFor(305000, 7, 7); h.playFor(160000, 7, 7);
+    assert.equal(h.aud.playbackRate, .99925);
+    const start = h.writes.length;
+    h.run(action === 'correct' ? 'streamRateControl.correct(-1000)' : `streamRateControl.${action}()`);
+    assert.equal(h.status().target, action === 'correct' ? .9995 : 1);
+    assert.equal(h.aud.playbackRate, .99925, 'Release must not jump to the old legal range');
+    h.playFor(160000, 10, 10);
+    assert.equal(h.aud.playbackRate, action === 'correct' ? .9995 : 1);
+    assert.equal(h.status().phase, action === 'disable' ? 'off' : 'active');
+    for (let i = start; i < h.writes.length; i++) {
+      assert(Math.abs(h.writes[i].rate - h.writes[i - 1].rate) <= 4.9e-6 + 1e-12);
+    }
+    assert.equal(h.aud.defaultPlaybackRate, 1); assert.equal(h.aud.preservesPitch, false);
+    if (action === 'correct') {
+      assert.throws(() => h.run('streamRateControl.recovery()'), /captured baseline/);
+      h.run('streamRateControl.correct(2000)'); h.playFor(210000, 10);
+      assert.equal(h.aud.playbackRate, 1.0005);
+    }
+  }
+  for (const invalid of [.999249, 1.000501]) {
+    const h = harness(); await h.start(); h.aud.playbackRate = invalid; h.advance(1000);
+    assert.equal(h.status().phase, 'suspended'); assert.equal(h.aud.playbackRate, 1);
+  }
+});
+
 test('hybrid recovery owns independent references and either channel can earn one entry', async () => {
   for (const entry of ['low', 'current-guard', 'both']) {
     const h = await recoveryHarness(0);
@@ -1106,14 +1242,15 @@ test('graduated refinement applies only at completion and caps the session offse
   const refinements = new Set();
   for (const expected of [-100, -200, -300, -300]) {
     const before = h.status().recovery.baselinePpm;
-    h.playFor(305000, 7); h.playFor(110000, 7);
-    assert.equal(h.aud.playbackRate, .9995);
+    h.playFor(31 * 60000, 10);
+    h.playFor(305000, 7); h.playFor(160000, 7);
+    assert.equal(h.aud.playbackRate, .99925);
     assert.equal(h.status().recovery.baselinePpm, before); // Never learn at entry.
     h.playFor(1860000, 7);
     h.playFor(30000, 10.25); assert.equal(h.status().recovery.baselinePpm, before);
     h.playFor(5000, 10.25);
     assert(Math.abs(h.status().recovery.baselinePpm - expected) < 1e-6);
-    h.playFor(110000, 10.25);
+    h.playFor(160000, 10.25);
     assert(Math.abs(h.aud.playbackRate - (1 + expected / 1e6)) < 1e-12);
     assert.equal(h.status().recovery.reference, 10);
     const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
@@ -1234,6 +1371,7 @@ test('refinement truncates at the absolute floor and never speeds up a baseline 
     const h = await recoveryHarness(baseline, { balancePpm: -1000 });
     h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(66000, 10);
     for (let i = 0; i < 2; i++) {
+      h.playFor(31 * 60000, 10);
       h.playFor(305000, 7); h.playFor(2000000, 7); h.playFor(50000, 10);
       const expected = baseline < -475 ? baseline : -475;
       assert(Math.abs(h.status().recovery.baselinePpm - expected) < 1e-6);
