@@ -86,7 +86,7 @@ test('retained history uses independent clocks and levels, not outage time or un
           'Do not count outage, quarantine or pending observations as fitted support');
       }
     }
-    assert.ok(first >= 300 && first <= 330, `Fresh evidence gate returned after ${first}s`);
+    assert.ok(first >= 390 && first <= 420, `Fresh evidence gate returned after ${first}s`);
     assert.equal(a.estimate(360).sectionCount, 2);
     a.interrupt(4110000, 'retry');
     const expired = a.estimate(360, 4110000 + 7 * 3600000);
@@ -123,7 +123,7 @@ test('uneven observations preserve affine gain, confirmation delay and signed co
       const outputs = a.push(point(t, 31.7 + t * ppm / 1e6));
       for (const out of outputs) {
         close(out.reserve, 31.7 + out.ms / 1000 * ppm / 1e6);
-        assert.ok((t + 4) * 1000 - out.receiptMs >= 180000); last = out;
+        assert.ok((t + 4) * 1000 - out.receiptMs >= 270000); last = out;
       }
     }
     const fit = a.estimate(15);
@@ -168,13 +168,13 @@ test('insufficient history, missing/repeated input, gaps, clocks and context bou
     p => ({ ...p, context: 'retry' }), p => ({ ...p, rate: -225 }),
     p => ({ ...p, ms: p.ms + 20000, receiptMs: p.receiptMs + 20000 })]) {
     const a = new Analysis();
-    for (let t = 0; t <= 900; t += 5) a.push(point(t, 30 - t * .00018));
+    for (let t = 0; t <= 1000; t += 5) a.push(point(t, 30 - t * .00018));
     assert.equal(a.estimate().available, true);
-    a.push(mutate(point(905, 29.8)));
+    a.push(mutate(point(1005, 29.8)));
     assert.equal(a.estimate().available, false);
-    for (let t = 930; t <= 1500; t += 5) a.push(point(t, 30 - t * .00018));
+    for (let t = 1030; t <= 1600; t += 5) a.push(point(t, 30 - t * .00018));
     assert.equal(a.estimate().available, false);
-    for (let t = 1505; t <= 1800; t += 5) a.push(point(t, 30 - t * .00018));
+    for (let t = 1605; t <= 2000; t += 5) a.push(point(t, 30 - t * .00018));
     assert.equal(a.estimate().available, true);
     close(a.estimate().secondsPerHour, -.648);
   }
@@ -208,20 +208,20 @@ test('omission-only uncertainty retains mature history without admitting the unc
   for (const ppm of [-180, -15, 0, 15]) for (const later of ['steady', 'sparse', 'context', 'overlap']) {
     const a = new Analysis(), published = [];
     let before, first, withheld = false;
-    const input = later === 'overlap' ? observations.filter(([t]) => t < 3650 || t > 3900) : observations;
+    const input = later === 'overlap' ? observations.filter(([t]) => t < 3650 || t > 3990) : observations;
     if (later === 'overlap') {
       // Still within the legal <=15s cadence, but too sparse to prove continuity.
       // Its quarantine overlaps the omission-only neighbourhood.
-      for (let t = 3650; t <= 3900; t += 10) input.push([t, null]);
+      for (let t = 3650; t <= 3990; t += 10) input.push([t, null]);
       input.sort((a, b) => a[0] - b[0]);
     }
     for (const [t, noise] of input) {
-      if (later === 'sparse' && t >= 3900 && t < 4200 && t % 10 !== 0) continue;
+      if (later === 'sparse' && t >= 3990 && t < 4290 && t % 10 !== 0) continue;
       const reserve = noise === null ? 32 + t * ppm / 1e6 : 32 + 3600 * ppm / 1e6 + noise;
-      published.push(...a.push(point(t, reserve, { context: later === 'context' && t >= 3900 ? 'changed' : 'first' })));
+      published.push(...a.push(point(t, reserve, { context: later === 'context' && t >= 3990 ? 'changed' : 'first' })));
       const fit = a.estimate(360);
       if (t === 3300) before = fit;
-      if (t >= 3750 && t < 3900) {
+      if (t >= 3840 && t < 3990) {
         if (later !== 'overlap') assert.equal(fit.continuity, before.continuity, 'Rejected fresh evidence must not erase older support');
         if (!fit.available) withheld = true;
         else if (withheld && !first) {
@@ -232,7 +232,7 @@ test('omission-only uncertainty retains mature history without admitting the unc
           assert.ok(fit.sectionCount > 1, 'Do not join levels across the uncertain boundary');
         }
       }
-      if (t >= 3750 && t <= 3820) assert.equal(fit.available, false, 'Unreliable fresh evidence stays unavailable');
+      if (t >= 3840 && t <= 3910) assert.equal(fit.available, false, 'Unreliable fresh evidence stays unavailable');
     }
     assert.ok(withheld, 'Exercise rejection of fresh evidence');
     if (later === 'overlap') assert.equal(first, undefined, 'Genuine overlapping sparsity must require a new fit');
@@ -252,37 +252,70 @@ test('omission-only uncertainty retains mature history without admitting the unc
   }
 });
 
-test('confirmed returning dips preserve a growing section and affine observations without inventing samples', () => {
-  for (const duration of [5, 15, 30]) for (const ppm of [-180, 0, 60]) {
+test('confirmed returning dips preserve mature affine history without inventing samples', () => {
+  for (const duration of [5, 15, 30, 70, 120]) for (const ppm of [-180, 0, 60]) {
     const a = new Analysis(), out = [];
-    let section, bridged = false;
+    let section, continuity, bridged = false;
     for (let t = 0; t <= 3000; t += 5) {
       const dip = [1000, 1260, 1940].some(start => t >= start && t < start + duration);
       const points = a.push(point(t, 32 + t * ppm / 1e6 - (dip ? 2.1 : 0)));
       out.push(...points);
-      if (t === 900) section = a.estimate().section;
-      if (t > 900) {
+      if (t === 990) { section = a.estimate().section; continuity = a.estimate().continuity; }
+      if (t > 990) {
         const fit = a.estimate();
-        assert.equal(fit.available, true, 'Confirmed short omissions must not make a mature fit unavailable');
-        assert.ok(out.some(p => p.ms === fit.sampleMs), 'Freshness must not invent a fitted observation');
-        if ((t + 4) * 1000 - (fit.sampleMs + 4000) > 195000) bridged = true;
+        assert.equal(fit.continuity, continuity, 'Confirmed omissions must retain earlier evidence');
+        if (duration <= 30) assert.equal(fit.available, true, 'Short omissions retain continuous support');
+        else if (!fit.available) assert.equal(fit.supportedGap, true);
+        if (fit.available) {
+          assert.ok(out.some(p => p.ms === fit.sampleMs), 'Freshness must not invent a fitted observation');
+          if ((t + 4) * 1000 - (fit.sampleMs + 4000) > 285000) bridged = true;
+          close(fit.secondsPerHour, ppm * .0036);
+        }
       }
       for (const p of points) close(p.reserve, 32 + p.ms / 1000 * ppm / 1e6);
     }
     const fit = a.estimate(360);
     assert.equal(fit.available, true);
-    assert.equal(fit.section, section);
+    if (duration <= 30) assert.equal(fit.section, section);
     close(fit.secondsPerHour, ppm * .0036);
-    assert.ok(fit.observedMinutes > 40);
-    assert.equal(new Set(out.map(p => p.section)).size, 1);
+    assert.ok(fit.observedMinutes > 30, 'Retain mature history across repeated confirmed dips');
+    if (duration <= 30) assert.equal(new Set(out.map(p => p.section)).size, 1);
     if (duration === 30) assert.ok(bridged, 'Exercise the freshness bridge, not just an already-fresh fit');
   }
-  // Beyond thirty seconds, the whole dip cannot be omitted as a confirmed
-  // impulse. It may survive as noisy data if flank medians establish no step.
+  // Beyond two minutes, do not treat the entire event as a returning impulse.
+  // The lasting edges must still interrupt the fitted section.
   const a = new Analysis(), out = [];
-  for (let t = 0; t <= 1600; t += 5) out.push(...a.push(point(t, 32 - t * .00018 - (t >= 1000 && t < 1035 ? 2 : 0))));
-  assert.ok(out.some(p => p.ms === 1000000), 'A longer dip must retain its initial observation');
-  assert.ok(out.some(p => p.reserve < 32 - p.ms / 1000 * .00018 - .1));
+  for (let t = 0; t <= 2000; t += 5) out.push(...a.push(point(t, 32 - t * .00018 - (t >= 1000 && t < 1125 ? 2 : 0))));
+  assert.ok(new Set(out.map(p => p.section)).size > 1, 'A longer event must not bridge as one continuous section');
+  assert.ok(out.some(p => p.ms >= 1000000 && p.ms < 1125000), 'Do not omit a longer event by restarting inside it');
+});
+
+test('long-dip omission requires a supported stable return without an overshoot', () => {
+  for (const kind of ['false-return', 'incomplete', 'overshoot', 'positive', 'missing', 'context', 'rate']) {
+    const a = new Analysis(), out = [];
+    let continuity;
+    for (let t = 0; t <= 2400; t += 5) {
+      if (kind === 'missing' && t >= 1030 && t < 1055) continue;
+      let delta = t >= 1000 && t < 1070 ? -2 : 0;
+      if (kind === 'false-return' && t >= 1075 && t < 1230) delta = -2;
+      if (kind === 'incomplete' && t >= 1070) delta = -1;
+      if (kind === 'overshoot') delta = t === 1005 ? 1 : t >= 1000 && t < 1025 ? -2 : 0;
+      if (kind === 'positive') delta = t >= 1000 && t < 1125 ? 2 : 0;
+      out.push(...a.push(point(t, 32 - t * .00018 + delta, {
+        context: kind === 'context' && t >= 1030 ? 'other' : 'first',
+        rate: kind === 'rate' && t >= 1030 ? -225 : -200
+      })));
+      if (t === 990) continuity = a.estimate().continuity;
+    }
+    if (['missing', 'context', 'rate'].includes(kind)) {
+      assert.ok(a.estimate().continuity > continuity, 'A dip cannot bridge missing input or unowned changes');
+    } else if (kind === 'incomplete') {
+      assert.ok(new Set(out.map(p => p.section)).size > 1, 'A lasting loss still splits levels');
+    } else {
+      assert.ok(out.some(p => Math.abs(p.reserve - (32 - p.ms / 1000 * .00018)) > .1),
+        `${kind}: do not discard all non-returning observations as an impulse`);
+    }
+  }
 });
 
 test('an omission bridge expires with its confirmed evidence and never advances the fitted timestamp', () => {
@@ -291,18 +324,18 @@ test('an omission bridge expires with its confirmed evidence and never advances 
   for (let t = 0; t <= 1400; t += 5) {
     a.push(point(t, 32 - t * .00018 - (t >= 1000 && t < 1030 ? 2 : 0)));
     const fit = a.estimate();
-    if (fit.available && (t + 4) * 1000 - (fit.sampleMs + 4000) > 195000) {
+    if (fit.available && (t + 4) * 1000 - (fit.sampleMs + 4000) > 285000) {
       // With fixed five-second input and four-second receipt age, the newest
-      // adjudicated point is exactly 180 seconds behind the current input.
-      bridge = { fit, confirmedReceipt: (t - 180 + 4) * 1000 };
+      // adjudicated point is exactly 270 seconds behind the current input.
+      bridge = { fit, confirmedReceipt: (t - 270 + 4) * 1000 };
       break;
     }
   }
   assert.ok(bridge, 'Reach a real confirmed omission beyond ordinary fit freshness');
-  const boundary = a.estimate(240, bridge.confirmedReceipt + 195000);
+  const boundary = a.estimate(240, bridge.confirmedReceipt + 285000);
   assert.equal(boundary.available, true);
   assert.equal(boundary.sampleMs, bridge.fit.sampleMs);
-  const expired = a.estimate(240, bridge.confirmedReceipt + 195001);
+  const expired = a.estimate(240, bridge.confirmedReceipt + 285001);
   assert.equal(expired.available, false, 'Stopped observations cannot keep an omitted tail fresh');
   assert.equal(expired.reason, 'Latest confirmed observations are no longer updating.');
 });
@@ -319,14 +352,14 @@ test('unequal flank noise does not restart an established estimate for a small e
         ? [0, .1, -.1, 0, .1, -.1][(t - noiseStart) / 5 % 6] : 0;
       const out = a.push(point(t, 32 + t * ppm / 1e6 + noise + (t === 1200 ? sign * .4 : 0)));
       for (const p of out) sections.add(p.section);
-      if (t === 900) originalSection = a.estimate().section;
+      if (t === 990) originalSection = a.estimate().section;
       if (t === 1500) {
         assert.equal(a.estimate(360).available, true, 'An established estimate must not restart');
       }
     }
     assert.deepEqual([...sections], [originalSection]);
     const fit = a.estimate(360);
-    assert.ok(fit.observedMinutes > 35);
+    assert.ok(fit.observedMinutes > 33.5);
     // The joint fit uses the middle observations too. These few bounded noisy
     // samples must perturb the known underlying slope by less than 1ppm.
     close(fit.secondsPerHour / .0036, ppm, 1);
@@ -343,7 +376,7 @@ test('isolated excursions retain sections while lasting changes in noisy flanks 
       const noise = t >= 1140 && t < 1200 ? [0, .1, -.1, 0, .1, -.1][(t - 1140) / 5 % 6] : 0;
       const delta = Math.abs(change) === 2 ? (t >= 1200 ? change : 0) : (t === 1200 ? change : 0);
       a.push(point(t, 32 + noise + delta));
-      if (t === 900) originalSection = a.estimate().section;
+      if (t === 990) originalSection = a.estimate().section;
     }
     const fit = a.estimate(360);
     assert.equal(fit.available, true);
@@ -364,7 +397,7 @@ test('bounded phase noise preserves a patient estimate, which can lag a recent d
       const noise = [0, 0, 1, 0, 0, -1, -1, 0, 0, 0, 0, 0][t / 5 % 12] * amplitude;
       const reserve = 32 - Math.min(t, 7200) * .00018 + Math.max(0, t - 7200) * recentPpm / 1e6;
       for (const p of a.push(point(t, reserve + noise))) sections.add(p.section);
-      if (t === 900) established = a.estimate(360).section;
+      if (t === 990) established = a.estimate(360).section;
       if (t >= 3600 && t <= 7200 && t % 60 === 0) {
         const fit = a.estimate(360);
         assert.equal(fit.available, true, 'Noise must not restart a supported section');
@@ -378,28 +411,33 @@ test('bounded phase noise preserves a patient estimate, which can lag a recent d
   }
 });
 
-test('publication is causal under changing append ages and cannot be rewritten by a late return', () => {
+for (const duration of [25, 70, 115]) test(`publication is causal under changing append ages and a ${duration}s return`, () => {
   const short = new Analysis(), lasting = new Analysis();
-  const earlyShort = [], earlyLasting = [], allShort = [];
+  const earlyShort = [], earlyLasting = [], allShort = [], snapshots = [];
   for (let receipt = 0; receipt <= 2000; receipt += 5) {
     // Monotonic observation clock with continuously varying <=15s append age.
+    // The longest dip leaves one variable observation interval inside 120s.
     const age = 7 + 6 * Math.sin(receipt / 100), t = receipt - age;
     const base = point(t, 31 - t * .0002, { receiptMs: receipt * 1000 });
     for (const [a, ends] of [[short, true], [lasting, false]]) {
-      const dip = t >= 1000 && (!ends || t < 1025);
+      const dip = t >= 1000 && (!ends || t < 1000 + duration);
       const out = a.push({ ...base, reserve: base.reserve - (dip ? 3 : 0) });
       for (const p of out) {
-        assert.ok(p.ms < (receipt - 180) * 1000);
-        if (ends) { close(p.reserve, 31 - p.ms / 1000 * .0002); allShort.push(p); }
+        assert.ok(p.ms < (receipt - 270) * 1000);
+        if (ends) {
+          close(p.reserve, 31 - p.ms / 1000 * .0002);
+          allShort.push(p); snapshots.push({ ...p });
+        }
       }
-      if (t < 1025) (ends ? earlyShort : earlyLasting).push(...out);
+      if (t < 1000 + duration) (ends ? earlyShort : earlyLasting).push(...out);
     }
   }
   assert.deepEqual(earlyShort, earlyLasting); // Same available past, different future.
-  assert.equal(new Set(allShort.map(p => p.section)).size, 1);
+  assert.deepEqual(allShort.map(p => ({ ...p })), snapshots, 'Later confirmation cannot rewrite published observations');
+  if (duration === 25) assert.equal(new Set(allShort.map(p => p.section)).size, 1);
   close(short.estimate(360).secondsPerHour, -.72);
   assert.equal(lasting.estimate().available, true);
-  assert.notEqual(short.estimate().section, lasting.estimate().section);
+  if (duration === 25) assert.notEqual(short.estimate().section, lasting.estimate().section);
 });
 
 test('a flat noisy level followed by a step does not manufacture depletion; storage remains bounded', () => {

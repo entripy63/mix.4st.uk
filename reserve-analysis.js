@@ -1,6 +1,11 @@
 // Passive, fixed-lag reserve analysis. Observation and receipt clocks are ms;
 // reserve/media are seconds. No playback, DOM, timers, storage or network access.
 class ReserveAnalysis {
+  static dipMs = 120000;
+  // Dip + following flank + edge's right flank + quarantine radius.
+  static confirmationMs = ReserveAnalysis.dipMs + 60000 + 60000 + 30000;
+  static freshnessMs = ReserveAnalysis.confirmationMs + 15000;
+
   constructor() { this.maxMinutes = 240; this.reset(); }
 
   reset(retain = false, reason = 'reset') {
@@ -90,15 +95,17 @@ class ReserveAnalysis {
     this.firstMs ??= point.ms;
     this.pending.push({ ...point, masked: false });
     const pending = this.pending;
-    // First settle every possible <=30s negative excursion and its following
+    // First settle every possible <=120s negative excursion and its following
     // 60s flank. Later edge decisions must not see a dip we can still omit.
-    while (this.impulseAt < pending.length && pending[this.impulseAt].ms + 90000 <= point.ms) {
+    while (this.impulseAt < pending.length && pending[this.impulseAt].ms + ReserveAnalysis.dipMs + 60000 <= point.ms) {
       const start = this.impulseAt++, centre = pending[start];
       const left = pending.filter(p => !p.omitted && p.ms >= centre.ms - 60000 && p.ms < centre.ms);
       if (left.length < 8 || centre.ms - left[0].ms < 45000) continue;
       const level = ReserveAnalysis.level(left), threshold = Math.max(.25, 4 * level.noise);
       if (centre.reserve >= level.median - threshold) continue;
-      for (let j = start + 1; j < pending.length && pending[j].ms - centre.ms <= 30000; j++) {
+      // Do not retry from inside an unconfirmed dip and shorten its duration.
+      if (left.at(-1).reserve < level.median - threshold) continue;
+      for (let j = start + 1; j < pending.length && pending[j].ms - centre.ms <= ReserveAnalysis.dipMs; j++) {
         const returned = pending[j];
         if (Math.abs(returned.reserve - level.median) > Math.max(.1, 3 * level.noise)) continue;
         const right = pending.filter(p => p.ms >= returned.ms && p.ms < returned.ms + 60000);
@@ -144,10 +151,10 @@ class ReserveAnalysis {
       }
     }
     const output = [];
-    // Nominal 180s receipt hold, plus an explicit dependency barrier: no centre
+    // Nominal 270s receipt hold, plus an explicit dependency barrier: no centre
     // still able to quarantine this point may have an undecided omission flank.
     // Variable append ages/cadences may delay publication, never revise it.
-    while (this.publishAt < pending.length && pending[this.publishAt].receiptMs + 180000 <= point.receiptMs) {
+    while (this.publishAt < pending.length && pending[this.publishAt].receiptMs + ReserveAnalysis.confirmationMs <= point.receiptMs) {
       if (pending[this.detectAt]?.ms <= pending[this.publishAt].ms + 30000) break;
       const p = pending[this.publishAt++];
       if (p.omitted) continue;
@@ -186,20 +193,22 @@ class ReserveAnalysis {
     if (this.retained && (!this.last || end?.section < this.retained.section)) {
       return unavailable('Retained history; waiting for confirmed resumption.', !!end);
     }
-    if (this.pending.some(p => p.unsupported && (!end || p.ms > end.ms))) return unavailable('Unsupported discontinuity neighbourhood.');
+    const unsupported = this.pending.filter(p => p.unsupported && (!end || p.ms > end.ms));
+    if (unsupported.length) return unavailable('Unsupported discontinuity neighbourhood.',
+      !!end && unsupported.every(p => p.unsupported === 'omission'));
     if (this.edgeMs !== null && (!end || this.edgeMs > end.ms)) {
       return unavailable('Discontinuity detected; confirming a new section.', !!end);
     }
-    if (!this.last || !end) return unavailable('Waiting for confirmed observations (180s lookahead).');
-    if (this.last.receiptMs - end.receiptMs > 195000) {
+    if (!this.last || !end) return unavailable('Waiting for confirmed observations (270s lookahead).');
+    if (this.last.receiptMs - end.receiptMs > ReserveAnalysis.freshnessMs) {
       const published = this.pending[this.publishAt - 1];
-      // A confirmed <=30s returning dip can omit the whole newest fit tail.
+      // A confirmed <=120s returning dip can omit the whole newest fit tail.
       // Fresh adjudication may bridge that tail, never missing or masked input.
       // Allow at most one dip plus the accepted 15s observation spacing; keep
       // sampleMs below stamped at the last point actually used by the fit.
       const tail = this.pending.slice(0, this.publishAt).filter(p => p.ms > end.ms);
-      const bridged = tail.length && published.ms - end.ms <= 45000
-        && now - published.receiptMs <= 195000
+      const bridged = tail.length && published.ms - end.ms <= ReserveAnalysis.dipMs + 15000
+        && now - published.receiptMs <= ReserveAnalysis.freshnessMs
         && tail.every(p => p.omitted && !p.masked && !p.unsupported);
       if (!bridged) return unavailable('Latest confirmed observations are no longer updating.',
         !!published && (published.omitted || published.masked && !published.unsupported));

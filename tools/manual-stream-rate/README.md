@@ -62,7 +62,7 @@ Full-range withdrawal and application each take five minutes, at approximately
 33.33ppm per second. Smaller excursions take proportionately less time. Late
 callbacks get at most one second of slew credit. With qualified thirty-minute
 settling evidence and a finite nominal balance from a non-future sample no older
-than 195 seconds, the builder predicts withdrawal gain and returns when reserve
+than 285 seconds, the builder predicts withdrawal gain and returns when reserve
 plus that gain reaches 30 seconds (with low reserve at least 28 seconds if usable).
 Without qualified evidence it waits for **measured 30 seconds**, accepting modest
 overshoot rather than assuming balance. No buffered audio is discarded. With
@@ -129,7 +129,7 @@ output device or start automation merely because manual rate control is armed.
 
 With refinement enabled, entry sizing reuses its existing thirty-minute settling
 qualification and requires finite balance/remaining estimates and a non-future
-sample no older than 195 seconds. Choose full nominal balance minus 300ppm,
+sample no older than 285 seconds. Choose full nominal balance minus 300ppm,
 bounded between −750 and −500ppm total correction. For example, a −260ppm
 nominal balance selects total −560ppm regardless of the learned baseline.
 Unqualified evidence or refinement opt-out selects −500ppm immediately; it
@@ -286,8 +286,8 @@ candidate observations during that 60s readiness check, overlapping the analyser
 existing first-minute exclusion instead of running the two minutes consecutively.
 The gap remains unavailable and retains replacement permissions until readiness
 finishes. Failed readiness or a repeated named interruption discards only the
-candidate tail, without extending the original missing-input deadline. The 180s
-publication hold and fresh confirmed minute remain unchanged.
+candidate tail, without extending the original missing-input deadline. The 270s
+publication hold and fresh confirmed minute still apply.
 Outage, startup placeholder and refill data contribute no fitted support. No gap
 interpolation is used. Old evidence expires after six real hours, including while
 input is missing. Deliberate pause/stop, unrelated source/player changes,
@@ -326,8 +326,7 @@ Inter-update holes over ninety seconds are allowed only when explicitly supporte
 by the analyser's confirmation/section-boundary or validated interruption handling.
 The latest update must still be within ninety seconds of qualification, the estimate
 must currently be available, and raw input must remain fresh within fifteen
-seconds. The normal
-180s confirmation hold remains. Repeated or prolonged gaps can still fail the
+seconds. The normal 270s confirmation hold applies. Repeated or prolonged gaps can still fail the
 supported-duration/envelope requirements; unsupported interruptions and baseline changes clear
 support.
 Completion diagnostics now include continuity, section count and supported-gap
@@ -696,7 +695,7 @@ no fallback to current reserve or held amber measurement. The estimate uses the
 experimental joint slope/free-section-level fit, ten-minute supported minimum,
 shared averaging cap and playback-continuity guards. A one-minute two-sided
 median/MAD level/impulse gate (factor four, 0.25s floor) quarantines ±30s, with a
-180s receipt hold before publishing, with an explicit unpublished-dependency barrier.
+270s receipt hold before publishing, with an explicit unpublished-dependency barrier.
 Missing data and interruptions discard pending tails; only supported same-station
 gaps retain older confirmed evidence under the admission rules above. Frozen or
 unexplained clocks, unowned source/player changes and unknown rate writes remain
@@ -704,11 +703,12 @@ hard faults. Known actuator rate writes retain history through media-clock
 normalization, including suspend/reset/resume writes. A tab visibility change alone
 does not invalidate it. The estimator fits accepted observations directly,
 without display averaging.
-Before edge detection, a negative excursion returning within at most thirty
+Before edge detection, a negative excursion returning within at most 120
 seconds may be omitted after a one-minute confirmation flank. Flank medians must
 agree within max(0.1s, three robust noise scales), with 80% returning-flank support;
-the departure must exceed max(0.25s, four preceding-flank noise scales). Each flank
-requires eight original observations spanning at least forty-five seconds. No
+the departure must exceed max(0.25s, four preceding-flank noise scales). Detection
+cannot restart inside a still-unconfirmed dip to shorten its measured duration.
+Each flank requires eight original observations spanning at least forty-five seconds. No
 positive-excursion omission or interpolation is added. Confirmed omissions retain
 section history. Isolated excursions no longer split a section on their own;
 unless omitted by the negative-impulse rule, they remain noisy observations in
@@ -717,13 +717,14 @@ direction. Contrast windows retain original coverage requirements and at least
 four non-omitted readings per flank. If only omission makes that neighbour count
 insufficient, the unsupported neighbourhood still stays out, but older confirmed
 history survives in separate sections. Estimates wait for one fresh confirmed
-minute after the boundary; genuinely sparse original observations still clear
-history, including where their masks overlap an omission-only boundary.
+minute after the boundary. An omission-only gap is marked supported from its first
+withheld estimate, but earns no fitted or settling time. Genuinely sparse original
+observations still clear history, including where their masks overlap an omission-only boundary.
 When a confirmed returning dip omits the newest fitted observations, fresh
-adjudicated omissions can bridge the ordinary 195s freshness check. The entire
+adjudicated omissions can bridge the ordinary 285s freshness check. The entire
 published tail after the last fitted point must contain only unmasked, supported
-omissions and span at most 45s (the 30s dip limit plus 15s accepted observation
-spacing); its newest receipt must still be within 195s of now. The omitted points
+omissions and span at most 135s (the 120s dip limit plus 15s accepted observation
+spacing); its newest receipt must still be within 285s of now. The omitted points
 never enter the slope fit or advance its `sampleMs`. Missing input, masked edges
 and longer or stale tails still leave gaps. This avoids losing whole settling
 intervals to confirmed short dips without changing the 23-minute support rule,
@@ -734,8 +735,10 @@ This preserves longer evidence through bounded noise, not a guaranteed ±25ppm
 error bound: large retained outliers, small missed steps and changing noise
 occupancy can still bias an estimate, especially over short durations.
 Unsupported observations still leave estimate gaps. Publishing never revises
-previously released points. A three-minute nominal hold can lengthen if a dependent
-decision is not ready; stale estimates are withheld rather than force-published.
+previously released points. The four-and-a-half-minute nominal hold covers the
+120s dip, its 60s returning flank, the edge detector's 60s right flank and 30s
+quarantine radius. It can lengthen if a dependent decision is not ready;
+stale estimates are withheld rather than force-published.
 Detection can miss small/noisy edges. Display and completion-time refinement
 use the same amber/growing estimate. Trace visibility changes drawing only,
 never collection, estimation or playback.
@@ -750,7 +753,7 @@ sample count and restart reason/age during fresh confirmation. `invalidation`
 names the most recent hard-clear cause, not a current health assessment.
 Old endpoint-delta
 and minute-median count/scatter fields are removed. Delay is explicit: an available
-estimate describes confirmed evidence, not the still-unconfirmed last three minutes.
+estimate describes confirmed evidence, not the still-unconfirmed last four and a half minutes.
 The default four-hour cap offers patient growing history across accepted sections.
 For extended testing, `reserveView.averagingHours()` reads the current hours;
 `reserveView.averagingHours(6)` selects a numeric 2, 3, 4 or 6 hours for this tab.

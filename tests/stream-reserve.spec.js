@@ -51,7 +51,7 @@ test('passive rate reporting receives the existing sample and shared estimate wi
     Object.defineProperty(fixture, 'time', { get: () => 100 + performance.now() / 1000 * fixture.rate });
     Object.defineProperty(fixture, 'ranges', { get: () => [[0, fixture.time + 23]] });
   });
-  await page.clock.runFor(900000);
+  await page.clock.runFor(990000);
   const reported = await page.evaluate(() => fixture.report);
   expect(reported.station).toBe('https://example.invalid/radio');
   expect(reported.row.reserve).toBeCloseTo(23, 6);
@@ -483,7 +483,7 @@ for (const direction of [1, -1]) test(`ppm scale caps ${direction > 0 ? 'positiv
     Object.defineProperty(fixture, 'time', { get: () => 100 + performance.now() / 1000 * .9994 });
     Object.defineProperty(fixture, 'ranges', { get: () => [[0, 200 + performance.now() / 1000 * (.9994 + direction * .0528)]] });
   }, direction);
-  await page.clock.runFor(865000); // Ten clean minutes after startup exclusion and the three-minute hold.
+  await page.clock.runFor(955000); // Ten clean minutes after startup exclusion and the 270s hold.
   const estimate = await page.evaluate(() => reserveView.estimate());
   expect((estimate.nominalRate - estimate.baseRate) * 1e6).toBeCloseTo(direction * 52800, 4);
   const axis = page.locator('.reserve-rate-axis');
@@ -1003,19 +1003,19 @@ test('steady deficit/gain estimates use the current non-unit rate, not a unit-ra
   });
   await page.clock.runFor(600000);
   await expect(page.locator('#reserveSlope')).toHaveText('—');
-  await page.clock.runFor(265000);
+  await page.clock.runFor(355000);
   await expect(page.locator('#reserveSlope')).toHaveText('−0.432 s/h');
   await expect(page.locator('#reserveBalance')).toHaveText('−120.0 ppm');
   await expect(page.locator('#reserveEstimateStatus')).toContainText('Balance target −270.0 ppm');
   const deficit = await page.evaluate(() => reserveView.estimate());
   expect(deficit.nominalRate).toBeCloseTo(.99973, 9);
-  expect(deficit.delaySeconds).toBeGreaterThanOrEqual(180);
+  expect(deficit.delaySeconds).toBeGreaterThanOrEqual(270);
   await page.evaluate(() => {
     state.streamUrl = 'https://example.invalid/gaining'; fixture.rate = 1.0001;
     Object.defineProperty(fixture, 'time', { configurable: true, get: () => 100 + performance.now() / 1000 * 1.0001 });
     Object.defineProperty(fixture, 'ranges', { configurable: true, get: () => [[0, 110 + performance.now() / 1000 * 1.00027]] });
   });
-  await page.clock.runFor(865000);
+  await page.clock.runFor(955000);
   await expect(page.locator('#reserveSlope')).toHaveText('+0.612 s/h');
   await expect(page.locator('#reserveBalance')).toHaveText('+170.0 ppm');
   await expect(page.locator('#reserveEstimateStatus')).toContainText('Balance target +270.0 ppm');
@@ -1029,7 +1029,7 @@ test('steady deficit/gain estimates use the current non-unit rate, not a unit-ra
       Object.defineProperty(fixture, 'time', { configurable: true, get: () => 100 + performance.now() / 1000 * .9998 });
       Object.defineProperty(fixture, 'ranges', { configurable: true, get: () => [[0, 110 + performance.now() / 1000 * supply]] });
     }, supply);
-    await page.clock.runFor(865000);
+    await page.clock.runFor(955000);
     await expect(page.locator('#reserveBalance')).toHaveText(correction);
     await expect(page.locator('#reserveEstimateStatus')).toContainText('Balance target ' + balance);
     expect((await page.evaluate(() => reserveView.estimate())).nominalRate).toBeCloseTo(supply, 9);
@@ -1099,7 +1099,7 @@ test('Reserve low is the only plotted and estimated reserve, with no current-res
   await page.evaluate(() => { fixture.appends = true; });
   await page.clock.runFor(60000);
   expect(await page.evaluate(() => reserveView.estimate().available)).toBe(false); // Do not bridge the missing interval.
-  await page.clock.runFor(865000);
+  await page.clock.runFor(955000);
   expect(await page.evaluate(() => reserveView.estimate().available)).toBe(true);
   expect(await page.evaluate(() => fixture.recovery)).toEqual(recovery);
   expect(await page.evaluate(() => ({ rate: aud.playbackRate, paused: aud.paused })))
@@ -1161,7 +1161,7 @@ test('correction history records shared four-hour estimates while hidden and pre
   await expect(page.locator('#reserveInspect')).toContainText('imbalance unavailable');
   await expect(page.locator('.reserve-correction')).toHaveAttribute('d', /L/);
   await expect(page.locator('.reserve-imbalance')).toHaveAttribute('d', /L/);
-  await page.clock.runFor(800000);
+  await page.clock.runFor(890000);
   const settling = await page.evaluate(() => reserveView.estimate());
   expect(settling.available).toBe(true);
   await page.clock.runFor(65000); // Named Waiting adds a fresh resumption quarantine.
@@ -1200,7 +1200,7 @@ test('previous estimates remain visibly stale during relearning without becoming
     Object.defineProperty(fixture, 'time', { get: () => fixture.modelMedia + (performance.now() - fixture.modelAt) / 1000 * fixture.rate });
     Object.defineProperty(fixture, 'ranges', { get: () => [[0, 110 + performance.now() / 1000 * .9998]] });
   });
-  await page.clock.runFor(865000);
+  await page.clock.runFor(955000);
   await expect(page.locator('#reserveBalance')).toHaveText('−200.0 ppm');
   await expect(page.locator('#reserveBalance')).not.toHaveClass(/reserve-estimate-stale/);
   await page.locator('#reserveTestFrame').screenshot({ path: testInfo.outputPath('current.png') });
@@ -1216,13 +1216,13 @@ test('previous estimates remain visibly stale during relearning without becoming
   await expect(page.locator('#reserveBalance')).toHaveAttribute('title', /at element rate \+0.0 ppm; not updating/);
   expect(await page.evaluate(() => reserveView.estimate().available)).toBe(false);
   await page.clock.runFor(60000);
-  await expect(page.locator('#reserveEstimateStatus')).toContainText('Previous estimate from 4.0m ago');
+  await expect(page.locator('#reserveEstimateStatus')).toContainText('Previous estimate from 5.5m ago');
   await page.locator('#reserveTestFrame').screenshot({ path: testInfo.outputPath('previous.png') });
   await page.setViewportSize({ width: 390, height: 700 });
   await page.locator('#reserveTestFrame').screenshot({ path: testInfo.outputPath('previous-narrow.png') });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.setViewportSize({ width: 1280, height: 720 });
-  await page.clock.runFor(805000);
+  await page.clock.runFor(895000);
   await expect(page.locator('#reserveBalance')).toHaveText('−100.0 ppm');
   await expect(page.locator('#reserveBalance')).not.toHaveClass(/reserve-estimate-stale/);
   await expect(page.locator('#reserveBalance')).toHaveAttribute('title', '');
@@ -1233,7 +1233,7 @@ test('previous estimates remain visibly stale during relearning without becoming
   await expect(page.locator('#reserveBalance')).toHaveText('−100.0 ppm (previous)');
   await page.selectOption('#reserveHistory', '3');
   await expect(page.locator('#reserveBalance')).toHaveText('−100.0 ppm (previous)');
-  await page.clock.runFor(865000);
+  await page.clock.runFor(955000);
   const settling = await page.evaluate(() => reserveView.estimate());
   expect(settling.available).toBe(true);
   await page.clock.runFor(60000); // Include the named interruption's quarantine.
@@ -1257,7 +1257,7 @@ test('recovery keeps correction history enabled while respecting the ppm cap and
     Object.defineProperty(fixture, 'time', { get: () => 100 + performance.now() / 1000 * .9995 });
     Object.defineProperty(fixture, 'ranges', { get: () => [[0, 200 + performance.now() / 1000 * 1.0523]] });
   });
-  await page.clock.runFor(865000);
+  await page.clock.runFor(955000);
   const before = await page.locator('.reserve-correction').getAttribute('d');
   expect(before).toContain('L');
   await expect(page.locator('.reserve-rate-axis')).toContainText(['Rate (ppm)', '-900', '-600', '-300', '0', '+300', '+600', '+900']);
@@ -1327,7 +1327,7 @@ for (const [recoveryPpm, baselinePpm, balancePpm, expected] of [
     const frame = document.createElement('div'); frame.id = 'normalizedFrame'; frame.style.padding = '12px';
     const panel = document.getElementById('reserveView'); panel.before(frame); frame.append(panel);
   }, { recoveryPpm, baselinePpm, balancePpm });
-  await page.clock.runFor(865000);
+  await page.clock.runFor(955000);
   await expect(page.locator('#reserveBalance')).toHaveText(`${expected} ppm`);
   const fit = await page.evaluate(() => reserveView.estimate());
   expect(fit.available).toBe(true);
@@ -1491,7 +1491,7 @@ test('balance hint clamps the absolute target, not the remaining correction', as
       fixture.supply = 1 + ppm / 1e6;
       state.streamUrl = 'https://example.invalid/balance-' + ppm;
     }, { ppm, applied });
-    await page.clock.runFor(865000);
+    await page.clock.runFor(955000);
     const remaining = ppm - applied;
     await expect(page.locator('#reserveBalance')).toHaveText((remaining < 0 ? '−' : '+') + Math.abs(remaining).toFixed(1) + ' ppm');
     await expect(page.locator('#reserveEstimateStatus')).toContainText('Balance target ' + (ppm < 0 ? '−' : '+') + Math.abs(ppm).toFixed(1) + ' ppm');
@@ -1526,7 +1526,7 @@ test('bursty supply and brief outliers do not become endpoint slopes; disruption
     }, type);
     expect(await page.evaluate(() => reserveView.estimate().available)).toBe(false);
     // Recognized interruptions exclude an extra real minute of transition data.
-    await page.clock.runFor(['waiting', 'loadstart'].includes(type) ? 925000 : 865000);
+    await page.clock.runFor(['waiting', 'loadstart'].includes(type) ? 1015000 : 955000);
     const resumed = await page.evaluate(() => reserveView.estimate());
     expect(resumed.available, `${type}: ${JSON.stringify(resumed)}`).toBe(true);
   }
@@ -1554,7 +1554,7 @@ for (const mode of ['compensate', 'correct']) test(`actual estimator and actuato
     streamPlayer = { playbackMethod: 'mediasource', state: 'playing' };
     fixture.paused = false; streamRateControl.watch(streamPlayer);
   });
-  await page.clock.runFor(866000);
+  await page.clock.runFor(956000);
   const before = await page.evaluate(() => streamRateControl.estimate());
   expect(before.available).toBe(true);
   expect(before.secondsPerHour).toBeCloseTo(-.72, 6);
@@ -1657,9 +1657,9 @@ for (const nominal of [-200, 0]) for (const kind of ['buffered', 'reset', 'loadi
     const quarantine = await page.evaluate(() => reserveView.estimate('amber'));
     expect(quarantine.available).toBe(false); expect(quarantine.supportedGap).toBe(true);
     expect(quarantine.continuity).toBe(before.continuity);
-    // Five and a half minutes from resumption: the former serial readiness /
-    // startup minutes still withheld this estimate until after six minutes.
-    await page.clock.runFor(270000);
+    // Seven minutes from resumption includes overlapping readiness/startup,
+    // the 270s confirmation hold and one fresh confirmed minute.
+    await page.clock.runFor(360000);
     const resumed = await page.evaluate(() => reserveView.estimate('amber'));
     expect(resumed.available).toBe(true); expect(resumed.continuity).toBe(before.continuity);
     expect(resumed.observedMinutes).toBeGreaterThan(before.observedMinutes);
@@ -1728,7 +1728,7 @@ for (const fault of ['missing', 'frozen', 'retry', 'replacement', 'loading repla
     await page.clock.runFor(240000);
     // Failed priming cannot turn into confirmed fresh support four minutes later.
     expect((await page.evaluate(() => reserveView.estimate())).available).toBe(false);
-    await page.clock.runFor(90000);
+    await page.clock.runFor(180000);
     const resumed = await page.evaluate(() => reserveView.estimate());
     expect(resumed.available).toBe(true);
     expect(resumed.continuity).toBe(before.continuity);
@@ -1827,7 +1827,7 @@ test('joint history preserves a mature estimate through a level step and a known
   expect(Math.abs((before.nominalRate - 1) * 1e6 + 200)).toBeLessThan(25);
   await page.locator('#jointFrame').screenshot({ path: testInfo.outputPath('joint-baseline.png') });
   await page.evaluate(() => { fixture.level -= 2; });
-  await page.clock.runFor(180000);
+  await page.clock.runFor(270000);
   const gap = await page.evaluate(() => reserveView.estimate());
   expect(gap.available).toBe(false); expect(gap.supportedGap).toBe(true);
   expect(gap.continuity).toBe(before.continuity);
@@ -1886,7 +1886,7 @@ test('amber estimates retain step and impulse safeguards without a filtered disp
       } }));
     }, 1000);
   });
-  await page.clock.runFor(1200000);
+  await page.clock.runFor(1290000);
   await expect(page.locator('#reserveSlope')).toHaveText('−0.648 s/h');
   await expect(page.locator('#reserveBalance')).toHaveText('−180.0 ppm');
   await expect(page.locator('.reserve-legend input[type="checkbox"]')).toHaveCount(4);

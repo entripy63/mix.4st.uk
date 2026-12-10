@@ -1229,7 +1229,7 @@ test.describe('limited patience app recovery', () => {
     await expect(page.getByRole('status').filter({ hasText: /Playback issues|Reconnecting|Buffering/ })).toHaveCount(0);
   });
 
-  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'provisional-retry', 'building']) test(`reserve refinement uses settled normalized completion evidence: ${kind}`, async ({ page }) => {
+  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'provisional-retry', 'building']) test(`reserve refinement uses settled normalized completion evidence: ${kind}`, async ({ page }) => {
     test.setTimeout(90000);
     // Accelerate only the two reserve owners, as in the native recovery fixture
     // above. Running every app/vendor timer for an hour is needlessly expensive.
@@ -1288,7 +1288,9 @@ test.describe('limited patience app recovery', () => {
         // The replay's media clock advances at 1x. Produce a reserve slope
         // whose independently specified nominal balance is correct at any rate.
         amber += (1 + balance / 1e6) / aud.playbackRate - 1;
-        if (kind === 'boundary' && ms === 4100000 || kind === 'supported-step' && ms === 3900000) amber -= 3;
+        // Move these edges 90s earlier with the longer confirmation lag: one
+        // remains unavailable at completion; the other has confirmed resumption.
+        if (kind === 'boundary' && ms === 4010000 || kind === 'supported-step' && ms === 3810000) amber -= 3;
         // Finish with a real low-reserve crossing too, not only a high current
         // reading. The 10s completion floor applies even to the 8s startup.
         if (kind !== 'building' && ms === 4200000) amber += 5;
@@ -1300,9 +1302,10 @@ test.describe('limited patience app recovery', () => {
         const beforeWrite = kind === 'building' ? .01 : 0;
         aud.dispatchEvent(new CustomEvent('reserveappend', { detail: { source: aud.currentSrc,
           ms: ms - beforeWrite, media: aud.currentTime - beforeWrite / 1000, rate: aud.playbackRate, completionMs: 1,
-          // Five-second minimum aggregation can extend an excursion's observed
-          // return interval; leave one sampling interval inside the 30s limit.
-          reserve: amber - (kind === 'returning-dip' && t >= 3900 && t < 3925 ? 2 : 0) } }));
+          // Retain the short-dip regression and a longer delivery dip. Five-second
+          // minimum aggregation can extend the observed return by one interval.
+          reserve: amber - (kind === 'returning-dip' && t >= 3900 && t < 3925
+            || kind === 'long-returning-dip' && t >= 3600 && t < 3670 ? 2 : 0) } }));
       };
       // History and visibility cannot alter the shared six-hour estimate.
       reserveView.show(false);
@@ -1378,7 +1381,7 @@ test.describe('limited patience app recovery', () => {
     }
     await page.evaluate(() => reserveClock.advance(200000));
     const completed = await page.evaluate(() => streamRateControl.status().recovery);
-    const applied = ['falling', 'boundary', 'supported-step', 'returning-dip', 'provisional-retry'].includes(kind);
+    const applied = ['falling', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'provisional-retry'].includes(kind);
     expect(completed.mode).toBe('baseline');
     expect(completed.baselinePpm).toBeCloseTo(applied ? -100 : 0, 6);
     expect(completed.refinementQualification.applied).toBe(applied);
@@ -1388,6 +1391,7 @@ test.describe('limited patience app recovery', () => {
     // Confirmed short dips now bridge fit freshness without interrupting
     // settling support. A lasting step still exercises supported-gap handling.
     if (kind === 'returning-dip') expect(completed.refinementQualification.supportedGaps).toBe(0);
+    if (kind === 'long-returning-dip') expect(completed.refinementQualification.supportedGaps).toBeGreaterThan(0);
     if (['boundary', 'provisional-retry'].includes(kind)) {
       expect(completed.refinementQualification.decisionSource).toBe('provisional');
       expect(completed.refinementQualification.ms).toBe(pending.provisionalQualification.ms);

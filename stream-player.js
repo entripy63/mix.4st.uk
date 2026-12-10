@@ -355,7 +355,7 @@ const streamRateControl = (() => {
     const qualified = ['settled-deficit', 'within-deadband-or-not-depleting'].includes(qualification.reason)
       && Number.isFinite(basis?.nominalRate) && Number.isFinite(basis?.sampleMs)
       && Number.isFinite(basis?.remainingCorrectionPpm)
-      && basis.sampleMs <= now && now - basis.sampleMs <= 195000;
+      && basis.sampleMs <= now && now - basis.sampleMs <= ReserveAnalysis.freshnessMs;
     const observedLow = recovery.low.reserve;
     const acquired = recovery.reference !== null && recovery.referenceSource === source;
     const emergency = reserve < 20 || observedLow !== null && observedLow < 20;
@@ -579,7 +579,7 @@ const streamRateControl = (() => {
       else if (basis?.available && (!Number.isFinite(basis.nominalRate)
         || !Number.isFinite(basis.remainingCorrectionPpm) || ageSeconds === null)) reason = 'estimate-invalid';
       else if (['settled-deficit', 'within-deadband-or-not-depleting'].includes(reason)) {
-        reason = ageSeconds < 0 ? 'estimate-future' : ageSeconds > 195 ? 'estimate-stale' : 'qualified';
+        reason = ageSeconds < 0 ? 'estimate-future' : ageSeconds > ReserveAnalysis.freshnessMs / 1000 ? 'estimate-stale' : 'qualified';
       }
       const requestedPpm = reason === 'qualified' ? (basis.nominalRate - 1) * 1e6 - RECOVERY_MARGIN_PPM : -500;
       const targetPpm = Math.max(-RECOVERY_LIMIT * 1e6, Math.min(-LIMIT * 1e6, requestedPpm));

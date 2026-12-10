@@ -57,7 +57,7 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
       const baseline = run('streamRateControl.status().recovery.baselinePpm');
       return { available: true, source, windowMinutes: 360, observedMinutes: 45,
         continuity: aud.currentSrc,
-        sampleMs: now - 180000, section: aud.playbackRate, segment: aud.currentSrc, epoch: 1,
+        sampleMs: now - 270000, section: aud.playbackRate, segment: aud.currentSrc, epoch: 1,
         nominalRate: 1 + balancePpm / 1e6, baseRate: aud.playbackRate,
         correctionBaseRate: 1 + baseline / 1e6, remainingCorrectionPpm: balancePpm - baseline };
     } },
@@ -184,7 +184,7 @@ test('gradual building uses measured reserve through estimate failures and yield
     assert.equal(h.status().recovery.building.active, true);
     h.run("window.savedEstimate = reserveView.estimate");
     if (fault === 'unavailable') h.run('reserveView.estimate = () => ({ available: false })');
-    if (fault === 'stale') h.run(`reserveView.estimate = () => ({ ...window.savedEstimate('amber'), sampleMs: performance.now() - 196000 })`);
+    if (fault === 'stale') h.run(`reserveView.estimate = () => ({ ...window.savedEstimate('amber'), sampleMs: performance.now() - 286000 })`);
     if (fault === 'future') h.run(`reserveView.estimate = () => ({ ...window.savedEstimate('amber'), sampleMs: performance.now() + 1 })`);
     if (fault === 'unstable') h.run(`reserveView.estimate = () => ({ ...window.savedEstimate('amber'), remainingCorrectionPpm: 80 })`);
     if (fault === 'disable') h.run('streamRateControl.reserveBuilding(false)');
@@ -1065,8 +1065,8 @@ test('recovery authority falls back without delaying entry when evidence cannot 
           case 'support': basis.observedMinutes = 29.999; break;
           case 'held': basis.sampleMs = held; break;
           case 'unstable': basis.remainingCorrectionPpm += Math.floor(performance.now() / 60000) % 2 ? 51 : -51; break;
-          case 'stale': basis.sampleMs = performance.now() - 195001; break;
-          case 'fresh-boundary': basis.sampleMs = performance.now() - 195000; break;
+          case 'stale': basis.sampleMs = performance.now() - 285001; break;
+          case 'fresh-boundary': basis.sampleMs = performance.now() - 285000; break;
           case 'future': basis.sampleMs = performance.now() + 1; break;
           case 'invalid': basis.nominalRate = NaN; break;
           case 'invalid-remaining': basis.remainingCorrectionPpm = NaN; break;

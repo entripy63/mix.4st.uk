@@ -62,7 +62,7 @@ Display and refinement share one growing estimate capped at **six hours**;
 there is no Trend window selection. History and scale controls affect drawing,
 not learning. Confirmed steps, known rate ramps and validated same-station
 interruptions retain supported history. Missing/refill data earn no support.
-The three-minute confirmation hold remains, so a fresh-start estimate takes
+The four-and-a-half-minute confirmation hold applies, so a fresh-start estimate takes
 longer than its minimum ten minutes of within-section observations.
 
 Refinement normally decides once at recovery completion from fresh normalized
