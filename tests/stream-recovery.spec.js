@@ -1617,6 +1617,88 @@ test.describe('limited patience app recovery', () => {
     await page.locator('#playPauseBtn').click();
   });
 
+  test('header wait chooses bounded timeouts from current reserve', async ({ page }) => {
+    test.setTimeout(90000);
+    for (const [reserve, expected] of [[20, 5000], [25, 7500], [30, 10000],
+      [40, 10000], [null, 5000], [Infinity, 5000]]) {
+      const id = `${Date.now()}-app-header-boundary`;
+      await startProxyRecovery(page, id);
+      // Native MSE startup and requests stay real; only this observation is
+      // controlled to cover exact boundaries and unusable reserve readings.
+      await page.evaluate(reserve => {
+        Object.defineProperty(aud, 'buffered', { configurable: true, get: () => ({
+          length: reserve === null ? 0 : 1, start: () => 0, end: () => aud.currentTime + reserve
+        }) });
+      }, reserve);
+      sessions.get(id).plan = ['headers'];
+      await page.request.get(`${origin}/break?id=${id}`);
+      await expect.poll(() => sessions.get(id).requests).toBe(2);
+      await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+        .findLast(event => event.type === 'reconnect-header-wait')?.timeoutMs)).toBeCloseTo(expected, 5);
+      await page.evaluate(async () => { await streamStop(); delete aud.buffered; });
+    }
+  });
+
+  for (const highReserve of [false, true]) test(`six-second reconnect headers ${highReserve ? 'succeed with high reserve' : 'time out with low reserve'}`, async ({ page }) => {
+    test.setTimeout(30000);
+    const id = `${Date.now()}-app-header-six-seconds`;
+    await startProxyRecovery(page, id, 'a', ['a', 'b', 'home']);
+    if (highReserve) {
+      await page.request.get(`${origin}/feed?id=${id}&seconds=30`);
+      await expect.poll(() => page.evaluate(() => aud.buffered.end(0) - aud.currentTime)).toBeGreaterThan(35);
+    }
+    await page.route(url => url.origin === origin && url.pathname === '/proxy-a', async route => {
+      await new Promise(resolve => setTimeout(resolve, 6200));
+      await route.continue();
+    }, { times: 1 });
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(event => event.type === 'reconnect-header-wait')?.timeoutMs)).toBe(highReserve ? 10000 : 5000);
+    if (highReserve) {
+      await expect.poll(() => sessions.get(id).requests, { timeout: 9000 }).toBe(2);
+      await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+        .filter(event => event.type === 'fetch-headers').length)).toBe(2);
+      expect(sessions.get(id).routes).toEqual(['/proxy-a', '/proxy-a']);
+      expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+        .some(event => event.type === 'reconnect-header-timeout'))).toBe(false);
+    } else {
+      await expect.poll(() => sessions.get(id).routes.at(-1), { timeout: 8000 }).toBe('/proxy-b');
+      expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+        .findLast(event => event.type === 'reconnect-header-timeout')?.timeoutMs)).toBe(5000);
+    }
+    await page.evaluate(() => streamStop());
+  });
+
+  test('header waits resample reserve between proxies without retiming an outstanding request', async ({ page }) => {
+    test.setTimeout(40000);
+    const id = `${Date.now()}-app-header-resample`;
+    await startProxyRecovery(page, id, 'a', ['a', 'b', 'home']);
+    await page.evaluate(() => {
+      window.waitReserve = 30;
+      Object.defineProperty(aud, 'buffered', { configurable: true, get: () => ({
+        length: 1, start: () => 0, end: () => aud.currentTime + waitReserve
+      }) });
+    });
+    sessions.get(id).plan = ['headers', 'headers', 200];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => sessions.get(id).requests).toBe(2);
+    await page.evaluate(() => { waitReserve = 20; });
+    await expect.poll(() => sessions.get(id).requests, { timeout: 13000 }).toBe(3);
+    await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(event => event.type === 'reconnect-header-wait')?.timeoutMs)).toBe(5000);
+    await page.evaluate(() => { waitReserve = 40; });
+    await expect.poll(() => sessions.get(id).requests, { timeout: 8000 }).toBe(4);
+    const session = sessions.get(id);
+    expect(session.routes).toEqual(['/proxy-a', '/proxy-a', '/proxy-b', '/proxy-home']);
+    expect(session.requestsAt[2] - session.requestsAt[1]).toBeGreaterThanOrEqual(9800);
+    expect(session.requestsAt[2] - session.requestsAt[1]).toBeLessThan(12000);
+    expect(session.requestsAt[3] - session.requestsAt[2]).toBeGreaterThanOrEqual(4900);
+    expect(session.requestsAt[3] - session.requestsAt[2]).toBeLessThan(7000);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .filter(event => event.type === 'reconnect-header-timeout').map(event => event.timeoutMs))).toEqual([10000, 5000]);
+    await page.evaluate(() => streamStop());
+  });
+
   test('header timeout recovery tries ordinary proxies then home and retains correction', async ({ page }) => {
     test.setTimeout(45000);
     const id = `${Date.now()}-app-header-timeout`;

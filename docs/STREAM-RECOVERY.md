@@ -132,10 +132,22 @@ uninterrupted playback is never migrated just to leave a last-resort proxy.
 Initial HTTP failures use the separate startup fallback below.
 
 An established-playback reconnection through a configured proxy also has a
-five-second response-header deadline when an untried alternative remains.
+reserve-dependent response-header deadline when an untried alternative remains.
+Each request reads the current native MSE buffer, subtracts ten seconds for
+delivery/matching overhead, and allocates half the remainder to waiting, bounded
+to **5–10 seconds**. Reserve at or below 20 seconds gets five seconds; 25 seconds
+gets 7.5 seconds; 30 seconds or more gets ten seconds. Missing, non-finite or
+unusable observations retain five seconds. The configured building target and
+analysis estimates are not inputs. This is a waiting policy, not a guarantee of
+seamless recovery: headers do not establish timely audio or successful matching.
+The allowance is fixed when that request starts, with a fresh reading for each
+subsequent request; buffer changes never extend an outstanding wait. Existing
+absolute recovery deadlines and request limits remain authoritative.
 Expiry cancels that request and tries the next proxy through the same bounded
-recovery episode and further-start allowance. Diagnostics record
-`reconnect-header-timeout` and a `header-timeout` fallback trigger, not a synthetic
+recovery episode and further-start allowance. Diagnostics record reserve and the
+chosen allowance in `reconnect-header-wait`, including requests whose headers
+arrive successfully, and in `reconnect-header-timeout` on expiry. Fallback uses
+a `header-timeout` trigger, not a synthetic
 HTTP status. Initial startup, direct/unconfigured routes, and the final route
 without alternatives retain their existing policy. Headers arriving within the
 deadline cancel the timer; subsequent body stalls use existing recovery. Pause,

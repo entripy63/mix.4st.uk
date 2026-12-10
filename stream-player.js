@@ -1165,14 +1165,21 @@ async function streamPlay(url, displayText) {
     streamHeaderWait = (controller, signal, requestAttempt) => {
       if (requestAttempt !== attempt || !played || playerStopped || streamPlayer !== player || !ownsPlayback()
           || signal.aborted || !(httpRecovery ? httpRecovery.urls.length : remainingProxyUrls().length)) return;
+      const snapshot = recoverySnapshot();
+      const bufferSeconds = snapshot.programme && Number.isFinite(snapshot.clock) && Number.isFinite(snapshot.reserve)
+        ? snapshot.reserve : null;
+      // Leave ten seconds for delivery/matching, then share the remainder
+      // between two waits. Each request fixes its own bounded allowance.
+      const timeoutMs = bufferSeconds === null ? 5000 : Math.max(5000, Math.min(10000, (bufferSeconds - 10) * 500));
+      playbackDiagnostics.milestone('reconnect-header-wait', { attempt, timeoutMs, bufferSeconds, ...episodeDetails() });
       const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); };
       const timer = setTimeout(() => {
         finish();
         if (playerStopped || streamPlayer !== player || !ownsPlayback() || signal.aborted || !allowRecovery(true)) return;
-        playbackDiagnostics.milestone('reconnect-header-timeout', { attempt, timeoutMs: 5000, ...episodeDetails() });
+        playbackDiagnostics.milestone('reconnect-header-timeout', { attempt, timeoutMs, bufferSeconds, ...episodeDetails() });
         controller.abort(new DOMException('Reconnection response headers timed out', 'AbortError'));
         recoverHttp(player, undefined, true);
-      }, 5000);
+      }, timeoutMs);
       signal.addEventListener('abort', finish, { once: true });
       return finish;
     };
