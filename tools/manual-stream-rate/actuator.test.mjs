@@ -159,6 +159,134 @@ test('gradual building is opt-in, ramps for five minutes and protects a thirty-s
   assert.equal(h.status().recovery, null);
 });
 
+test('gradual building validates settings atomically and retains configured defaults across toggles', async () => {
+  const h = await surplusHarness(0, 0);
+  h.run('streamRateControl.reserveBuilding()');
+  assert.equal(h.status().recovery.building.targetSeconds, 30);
+  assert.equal(h.status().recovery.building.emergencyBelowSeconds, 20);
+  for (const args of ['true, null', 'true, []', 'true, "40"', 'false, {}', 'true, { target: 40 }',
+    'true, { targetSeconds: 9.999, emergencyBelowSeconds: 5 }',
+    'true, { targetSeconds: 60.001 }', 'true, { targetSeconds: "40" }',
+    'true, { targetSeconds: NaN }', 'true, { targetSeconds: Infinity }',
+    'true, { emergencyBelowSeconds: 4.999 }', 'true, { emergencyBelowSeconds: 28 }',
+    'true, { emergencyBelowSeconds: 29 }', 'true, { emergencyBelowSeconds: null }',
+    'true, { emergencyBelowSeconds: -Infinity }']) {
+    const before = h.status(), events = h.run('JSON.stringify(streamRateControl.report().events)');
+    assert.throws(() => h.run(`streamRateControl.reserveBuilding(${args})`), /options|target/);
+    assert.deepEqual(h.status(), before, args);
+    assert.equal(h.run('JSON.stringify(streamRateControl.report().events)'), events);
+  }
+  for (const [targetSeconds, emergencyBelowSeconds] of [[10, 5], [60, 57.999], [40.5, 25.25]]) {
+    h.run(`streamRateControl.reserveBuilding(true, { targetSeconds: ${targetSeconds}, emergencyBelowSeconds: ${emergencyBelowSeconds} })`);
+    assert.equal(h.status().recovery.building.targetSeconds, targetSeconds);
+    assert.equal(h.status().recovery.building.emergencyBelowSeconds, emergencyBelowSeconds);
+  }
+  h.run('streamRateControl.reserveBuilding(true, { targetSeconds: 45 })');
+  h.run('streamRateControl.reserveBuilding(true, { emergencyBelowSeconds: 26 })');
+  h.run('streamRateControl.reserveBuilding(false)'); h.run('streamRateControl.reserveBuilding()');
+  assert.equal(h.status().recovery.building.targetSeconds, 45);
+  assert.equal(h.status().recovery.building.emergencyBelowSeconds, 26);
+  assert.equal(h.players.length, 1);
+});
+
+test('gradual building refuses changed settings during recovery, unhealthy playback and active ramps', async () => {
+  for (const kind of ['recovery', 'unhealthy', 'building']) {
+    const h = await surplusHarness(0, 0);
+    h.run('streamRateControl.reserveBuilding()');
+    if (kind === 'building') h.playFor(150000, 10, 10);
+    if (kind === 'recovery') {
+      h.run('streamRateControl.reserveBuilding(false)'); h.playFor(310000, 7, 7);
+      assert.equal(h.status().recovery.mode, 'recovery');
+    }
+    if (kind === 'unhealthy') h.aud.paused = true;
+    const before = h.status();
+    assert.throws(() => h.run('streamRateControl.reserveBuilding(true, { targetSeconds: 40 })'), /settled baseline/);
+    assert.deepEqual(h.status(), before);
+    if (kind === 'building') {
+      h.run('streamRateControl.reserveBuilding(true, { targetSeconds: 30, emergencyBelowSeconds: 20 })');
+      assert.equal(h.status().recovery.building.startedAt, before.recovery.building.startedAt);
+      assert.equal(h.status().actual, before.actual);
+      h.run('streamRateControl.reserveBuilding(false)');
+      assert.equal(h.status().actual, before.actual, 'Disable still uses controlled handback');
+    }
+  }
+});
+
+test('gradual building retargets between episodes, maintains the configured band and preserves natural reserve', async () => {
+  const h = await surplusHarness(0, 0);
+  h.run('streamRateControl.reserveBuilding(true, { targetSeconds: 40, emergencyBelowSeconds: 25 })');
+  h.playFor(305000, 10, 10);
+  h.playFor(350000, 30, 30);
+  assert.equal(h.status().recovery.building.active, true, 'The old 30s destination must not finish a 40s build');
+  h.playFor(350000, 40, 40);
+  assert.equal(h.status().recovery.building.active, false);
+  assert.equal(h.status().actual, 1);
+  assert.equal(h.status().recovery.reference, 40);
+  assert.equal(h.status().recovery.low.reference, 40);
+  assert.equal(h.status().recovery.entryThreshold, 38);
+  assert.equal(h.status().recovery.completionThreshold, 40);
+  const writes = h.writes.length, media = h.aud.currentTime;
+  h.run('streamRateControl.reserveBuilding(true, { targetSeconds: 20, emergencyBelowSeconds: 12 })');
+  assert.equal(h.writes.length, writes);
+  assert.equal(h.aud.currentTime, media);
+  assert.equal(h.status().recovery.reference, 20);
+  assert.equal(h.status().recovery.low.reference, 20);
+  assert.equal(h.status().recovery.acquiredReference, 10);
+  h.playFor(35000, 40, 40);
+  h.run('streamRateControl.reserveBuilding(true, { targetSeconds: 45, emergencyBelowSeconds: 25 })');
+  assert.equal(h.status().recovery.reference, 20, 'Raising the target cannot grant an unearned reference');
+  h.playFor(5000, 40, 40);
+  assert.equal(h.status().recovery.building.active, true, 'Reconsider building even above the emergency threshold');
+  h.playFor(350000, 45, 45);
+  assert.equal(h.status().recovery.reference, 45);
+  h.playFor(65000, 25, 25);
+  assert.equal(h.status().recovery.building.active, false, 'Exactly the threshold is not an emergency');
+  h.playFor(55000, 24.9, 24.9);
+  assert.equal(h.status().recovery.building.active, false);
+  h.playFor(15000, 24.9, 24.9);
+  assert.equal(h.status().recovery.building.active, true);
+  assert.equal(h.players.length, 1);
+  assert.ok(h.writes.every(p => p.rate <= 1));
+
+  const natural = harness({ balancePpm: 0 }); await natural.start();
+  natural.run('streamRateControl.recovery(true, { refine: true })'); natural.playFor(70000, 50, 50);
+  natural.run('streamRateControl.reserveBuilding(true, { targetSeconds: 40, emergencyBelowSeconds: 25 })');
+  natural.playFor(35000, 50, 50);
+  natural.run('streamRateControl.reserveBuilding(true, { targetSeconds: 20, emergencyBelowSeconds: 12 })');
+  assert.equal(natural.status().recovery.reference, 50);
+  assert.equal(natural.status().recovery.low.reference, 50);
+  natural.run('streamRateControl.reserveBuilding(true, { targetSeconds: 60 })');
+  natural.playFor(350000, 60, 60);
+  await natural.stop();
+  await natural.run('streamPlay("http://localhost/stream", "synthetic")'); natural.advance(1000);
+  natural.playFor(70000, 55, 55);
+  assert.equal(natural.status().recovery.reference, 60);
+  natural.run('streamRateControl.reserveBuilding(true, { targetSeconds: 20 })');
+  assert.equal(natural.status().recovery.reference, 55, 'Retain natural reserve reacquired beneath the old protected floor');
+  assert.equal(natural.status().recovery.low.reference, 55);
+  assert.equal(natural.status().recovery.acquiredReference, 50);
+});
+
+test('gradual building clears old threshold credit and retains the episode limit with a high target', async () => {
+  const h = await surplusHarness(0, 0);
+  h.run('streamRateControl.reserveBuilding()'); h.playFor(35000, 30, 30);
+  h.playFor(55000, 19, 19);
+  assert.equal(h.status().recovery.building.active, false);
+  h.run('streamRateControl.reserveBuilding(true, { emergencyBelowSeconds: 18 })');
+  h.playFor(5000, 30, 30); // Reconsider the unchanged destination without building.
+  h.playFor(55000, 17, 17);
+  assert.equal(h.status().recovery.building.active, false);
+  h.playFor(15000, 17, 17);
+  assert.equal(h.status().recovery.building.active, true);
+  h.playFor(350000, 30, 30);
+  h.run('streamRateControl.reserveBuilding(true, { targetSeconds: 60 })');
+  h.playFor(66 * 60000, 30, 30); // One-hour episode plus controlled withdrawal and sampling boundaries.
+  assert.equal(h.status().recovery.building.enabled, false);
+  assert.equal(h.status().recovery.building.reason, 'episode-limit');
+  assert.equal(h.status().actual, 1);
+  assert.equal(h.status().recovery.baselinePpm, 0);
+});
+
 test('gradual building caps extra slowdown relative to baseline and leaves natural bursts alone', async () => {
   for (const [remaining, baseline] of [[-260, 0], [-150, -400], [200, -200]]) {
     const h = await surplusHarness(remaining, baseline);

@@ -48,11 +48,37 @@ streamRateControl.status().recovery.building
 streamRateControl.reserveBuilding(false)
 ```
 
-The builder aims for **30 seconds**. Early building starts after the existing
+The defaults are **30 seconds** for the destination and **20 seconds** for the
+emergency threshold. To configure them together, or update either setting between
+episodes:
+
+```js copy Copy Configurable Reserve Building
+streamRateControl.reserveBuilding(true, { targetSeconds: 40, emergencyBelowSeconds: 25 })
+streamRateControl.status().recovery.building
+```
+
+Both settings must be finite numbers. The target accepts **10–60 seconds**,
+including fractions; the emergency threshold must be **at least 5 seconds and
+strictly below target minus 2 seconds**. Partial updates retain the other setting,
+so lowering a target may require lowering the threshold in the same call.
+Unknown options, invalid values and options supplied with `false` are rejected
+without changing settings or recording an event. No-options calls retain the
+current settings, including across disable/enable calls.
+
+Changed settings require healthy playback at the settled baseline, with neither
+building nor ordinary recovery active. Identical settings remain harmless during
+ramps. Raising the destination reconsiders early building but cannot grant an
+unearned maintenance reference. Lowering removes the old builder floor while
+preserving naturally higher references, including those reacquired after a
+same-station replacement; it discards no audio and causes no rate jump. A settings
+change clears pending threshold and promotion timers, not analysis history or
+learned correction. Settings are tab-local and reset on station change or reload.
+
+Early building starts after the existing
 first healthy minute/reference acquisition, without waiting for balance evidence.
-Startup reserve already at or above 30 seconds skips the early build. Afterward,
-either current or low reserve below **20 seconds for one healthy minute** starts
-emergency rebuilding, including during ordinary recovery. Exactly 20 seconds
+Startup reserve already at or above the destination skips the early build. Afterward,
+either current or low reserve below the emergency threshold **for one healthy minute** starts
+emergency rebuilding, including during ordinary recovery. Exactly the threshold
 does not qualify. Successful handback clears entry credit, so another emergency
 requires a new sustained crossing. Each episode freezes the accepted baseline and allows
 up to **10000ppm extra slowdown** below it: a −260ppm baseline gives a −10260ppm
@@ -63,25 +89,27 @@ Full-range withdrawal and application each take five minutes, at approximately
 callbacks get at most one second of slew credit. With qualified thirty-minute
 settling evidence and a finite nominal balance from a non-future sample no older
 than 285 seconds, the builder predicts withdrawal gain and returns when reserve
-plus that gain reaches 30 seconds (with low reserve at least 28 seconds if usable).
-Without qualified evidence it waits for **measured 30 seconds**, accepting modest
+plus that gain reaches the destination (with low reserve at least target minus 2 seconds if usable).
+Without qualified evidence it waits for the **measured target**, accepting modest
 overshoot rather than assuming balance. No buffered audio is discarded. With
 qualified balance, a balanced 10-to-30-second build takes about 38m20s including
 both ramps; starting at two seconds takes about 52 minutes. Underlying depletion
-and delayed callbacks extend these times. Thirty seconds is a destination, not a cap.
+and delayed callbacks extend these times. The target is a destination, not a cap.
+Higher targets can exceed the unchanged one-hour episode budget.
 
 The adjustment never changes the learned baseline and adds no startup wait,
 fetch, decoder replacement or playback command. Low-reserve monitoring continues
 through known ramps. Below the ordinary entry threshold, withdrawal pauses
 speed-up; sustained emergency reserve can resume building within the same episode
 budget. Ordinary recovery continues monitoring, but cannot cancel an enabled fast
-builder or complete below 30 seconds while it owns the rate. Emergency takeover
+builder or complete below its configured target while it owns the rate. Emergency takeover
 starts from the actual applied rate and cancels unfinished refinement approval.
 
 After returning to baseline, both fresh current and low reserve must remain at
-least 28 seconds for thirty healthy seconds before their operational references
-are promoted to **at least 30 seconds**. This gives ordinary maintenance its
-28-second/five-minute entry and 30-second/thirty-second completion band. Original
+least target minus 2 seconds for thirty healthy seconds before their operational
+references are promoted to **at least the target**. At the defaults, this gives
+ordinary maintenance its 28-second/five-minute entry and 30-second/thirty-second
+completion band; a 40-second target gives a 38/40-second band instead. Original
 acquired values remain in diagnostics; higher natural references stay higher.
 Protected references survive recognized same-station replacements: fresh decoder
 observations and persistence must still qualify, but a two-second replacement

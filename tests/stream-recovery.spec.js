@@ -1229,8 +1229,10 @@ test.describe('limited patience app recovery', () => {
     await expect(page.getByRole('status').filter({ hasText: /Playback issues|Reconnecting|Buffering/ })).toHaveCount(0);
   });
 
-  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'provisional-retry', 'building']) test(`reserve refinement uses settled normalized completion evidence: ${kind}`, async ({ page }) => {
+  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'provisional-retry', 'building', 'configured-building']) test(`reserve refinement uses settled normalized completion evidence: ${kind}`, async ({ page }) => {
     test.setTimeout(90000);
+    const building = ['building', 'configured-building'].includes(kind);
+    const targetSeconds = kind === 'configured-building' ? 40 : 30;
     // Accelerate only the two reserve owners, as in the native recovery fixture
     // above. Running every app/vendor timer for an hour is needlessly expensive.
     await page.addInitScript(() => {
@@ -1262,6 +1264,7 @@ test.describe('limited patience app recovery', () => {
       `${origin}/stream?id=${Date.now()}-app-completion-${kind}&kind=patience&initial=12&replacement=0&flow=true`);
     await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.5);
     await page.evaluate(kind => {
+      const building = ['building', 'configured-building'].includes(kind);
       // Native startup is real. The following hour is an observation replay,
       // not an hour of decoded programme; isolate unrelated real media faults.
       window.requestAnimationFrame = () => 0;
@@ -1274,16 +1277,16 @@ test.describe('limited patience app recovery', () => {
       const clock = reserveClock.performance;
       const media = aud.currentTime;
       Object.defineProperty(aud, 'currentTime', { configurable: true, get: () => media + clock.now() / 1000 });
-      let amber = kind === 'building' ? 16 : 7.5;
+      let amber = building ? 16 : 7.5;
       reserveClock.setReserve = value => { amber = value; };
       Object.defineProperty(aud, 'buffered', { configurable: true, get: () => ({ length: 1,
-        start: () => 0, end: () => aud.currentTime + (kind === 'building' ? amber
+        start: () => 0, end: () => aud.currentTime + (building ? amber
           : clock.now() < 70000 ? 8.25 : clock.now() >= 4200000 ? 12.25 : 5) }) });
       // Leave enough headroom below 10s for the rising control to remain in
       // recovery until the explicit replenishment near the end of this replay.
       reserveClock.beforeTick = () => {
         const ms = clock.now(), t = ms / 1000;
-        const balance = ['near-balanced', 'building'].includes(kind) ? 0 : kind === 'rising' ? 50
+        const balance = building || kind === 'near-balanced' ? 0 : kind === 'rising' ? 50
           : kind === 'unstable' ? (t < 2500 ? -600 : 600) : -200;
         // The replay's media clock advances at 1x. Produce a reserve slope
         // whose independently specified nominal balance is correct at any rate.
@@ -1293,13 +1296,13 @@ test.describe('limited patience app recovery', () => {
         if (kind === 'boundary' && ms === 4010000 || kind === 'supported-step' && ms === 3810000) amber -= 3;
         // Finish with a real low-reserve crossing too, not only a high current
         // reading. The 10s completion floor applies even to the 8s startup.
-        if (kind !== 'building' && ms === 4200000) amber += 5;
+        if (!building && ms === 4200000) amber += 5;
         if (kind === 'provisional-retry' && ms === 4100000) {
           streamRateControl.interrupt('retry'); amber += 3;
         }
         // This synthetic append precedes the actuator's write in the same
         // simulated millisecond. Preserve that order for ramp normalization.
-        const beforeWrite = kind === 'building' ? .01 : 0;
+        const beforeWrite = building ? .01 : 0;
         aud.dispatchEvent(new CustomEvent('reserveappend', { detail: { source: aud.currentSrc,
           ms: ms - beforeWrite, media: aud.currentTime - beforeWrite / 1000, rate: aud.playbackRate, completionMs: 1,
           // Retain the short-dip regression and a longer delivery dip. Five-second
@@ -1312,9 +1315,12 @@ test.describe('limited patience app recovery', () => {
       document.getElementById('reserveHistory').value = '0.25';
       document.querySelector('[data-reserve-trace="correction"]').checked = false;
       streamRateControl.arm(); streamRateControl.recovery(true, { refine: true });
-      if (kind === 'building') streamRateControl.reserveBuilding(true);
+      if (kind === 'configured-building') {
+        window.buildingPlayer = streamPlayer; window.buildingSource = aud.currentSrc;
+        streamRateControl.reserveBuilding(true, { targetSeconds: 40, emergencyBelowSeconds: 25 });
+      } else if (building) streamRateControl.reserveBuilding(true);
     }, kind);
-    if (kind === 'building') {
+    if (building) {
       await page.evaluate(() => {
         for (let ms = 0; ms < 3600000 && !streamRateControl.status().recovery.building.active; ms += 1000) reserveClock.advance(1000);
         reserveClock.advance(150000);
@@ -1326,18 +1332,47 @@ test.describe('limited patience app recovery', () => {
       expect(built.status.recovery.baselinePpm).toBe(0);
       expect(built.status.recovery.refinementPending).toBe(false);
       expect(built.estimate.available, JSON.stringify(built.estimate)).toBe(false);
-      await page.evaluate(() => reserveClock.advance(2000000));
+      await page.evaluate(ms => reserveClock.advance(ms), kind === 'configured-building' ? 3000000 : 2000000);
       const completed = await page.evaluate(() => streamRateControl.status());
       expect(completed.recovery.building.active).toBe(false);
       expect(completed.actual).toBe(1);
       expect(completed.recovery.baselinePpm).toBe(0);
-      expect(completed.recovery.currentReserve).toBeGreaterThanOrEqual(30);
-      expect(completed.recovery.currentReserve).toBeLessThan(31.6);
-      expect(completed.recovery.reference).toBe(30);
+      expect(completed.recovery.currentReserve).toBeGreaterThanOrEqual(targetSeconds);
+      expect(completed.recovery.currentReserve).toBeLessThan(targetSeconds + 1.6);
+      expect(completed.recovery.reference).toBe(targetSeconds);
       expect(completed.recovery.acquiredReference).toBeCloseTo(16, 1);
       expect(completed.recovery.refinementQualification).toMatchObject({ reason: 'building-handback', applied: false });
       const phases = await page.evaluate(() => streamRateControl.report().events.filter(e => e.type === 'reserve-building-phase'));
       expect(phases.some(e => e.phase === 'returning' && e.reason === 'target-approach')).toBe(true);
+      if (kind === 'configured-building') {
+        const lowered = await page.evaluate(() => {
+          const before = { time: aud.currentTime, reserve: streamRateControl.status().recovery.currentReserve };
+          streamRateControl.reserveBuilding(true, { targetSeconds: 30, emergencyBelowSeconds: 20 });
+          return { before, time: aud.currentTime, status: streamRateControl.status() };
+        });
+        expect(lowered.status.recovery.reference).toBe(30);
+        expect(lowered.status.actual).toBe(1);
+        expect(lowered.time).toBe(lowered.before.time);
+        expect(lowered.status.recovery.currentReserve).toBe(lowered.before.reserve);
+        await page.evaluate(() => {
+          streamRateControl.reserveBuilding(true, { targetSeconds: 45, emergencyBelowSeconds: 25 });
+          reserveClock.advance(5000);
+        });
+        expect((await page.evaluate(() => streamRateControl.status())).recovery.building.active).toBe(true);
+        await page.evaluate(() => reserveClock.advance(1500000));
+        const raised = await page.evaluate(() => ({ status: streamRateControl.status(),
+          samePlayer: streamPlayer === buildingPlayer, sameSource: aud.currentSrc === buildingSource }));
+        expect(raised.samePlayer).toBe(true); expect(raised.sameSource).toBe(true);
+        expect(raised.status.recovery.building.active).toBe(false);
+        expect(raised.status.recovery.reference).toBe(45);
+        expect(raised.status.recovery.low.reference).toBe(45);
+        expect(raised.status.actual).toBe(1);
+        expect(raised.status.recovery.baselinePpm).toBe(0);
+        expect(raised.status.recovery.currentReserve).toBeGreaterThanOrEqual(45);
+        expect(raised.status.recovery.currentReserve).toBeLessThan(46.6);
+        await page.evaluate(() => streamStop());
+        return;
+      }
       await page.evaluate(() => { reserveClock.setReserve(19); reserveClock.advance(55000); });
       expect((await page.evaluate(() => streamRateControl.status())).recovery.building.active).toBe(false);
       await page.evaluate(() => reserveClock.advance(15000));
