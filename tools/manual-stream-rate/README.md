@@ -97,7 +97,7 @@ both ramps; starting at two seconds takes about 52 minutes. Underlying depletion
 and delayed callbacks extend these times. The target is a destination, not a cap.
 Higher targets can exceed the unchanged one-hour episode budget.
 
-The adjustment never changes the learned baseline and adds no startup wait,
+Building and withdrawal keep the learned baseline fixed and add no startup wait,
 fetch, decoder replacement or playback command. Low-reserve monitoring continues
 through known ramps. Below the ordinary entry threshold, withdrawal pauses
 speed-up; sustained emergency reserve can resume building within the same episode
@@ -105,8 +105,9 @@ budget. Ordinary recovery continues monitoring, but cannot cancel an enabled fas
 builder or complete below its configured target while it owns the rate. Emergency takeover
 starts from the actual applied rate and cancels unfinished refinement approval.
 
-After returning to baseline, both fresh current and low reserve must remain at
-least target minus 2 seconds for thirty healthy seconds before their operational
+After settling at baseline, including any refinement accepted at handback, both
+fresh current and low reserve must remain at least target minus 2 seconds for
+thirty healthy seconds before their operational
 references are promoted to **at least the target**. At the defaults, this gives
 ordinary maintenance its 28-second/five-minute entry and 30-second/thirty-second
 completion band; a 40-second target gives a 38/40-second band instead. Original
@@ -129,9 +130,30 @@ Repeated enable calls retain the band; re-enabling a cancelled episode waits for
 station or reload discards the opt-in.
 
 The analyser continues normalizing actual rate history against the learned
-baseline. Building, return and assisted recovery cannot earn refinement or
-surplus-release support. Handback clears unfinished learning evidence; later
-ordinary recovery needs fresh settling support. Controller status includes the
+baseline. A successful enabled build can earn one refinement at handback, after
+withdrawal reaches its frozen baseline and ordinary recovery no longer needs
+the rate. It uses the existing thirty-minute observation/settling qualification
+and 200/100/50/25ppm graduation for remaining-correction magnitudes strictly above
+300/150/75/25ppm. Negative estimates add slowdown within the shared session/headroom
+limits. Positive estimates can remove existing slowdown, capped at normal speed;
+they cannot authorize faster-than-normal playback or move the initially captured
+negative-learning floor. Ordinary recovery refinement remains depletion-only.
+The normalized estimate excludes deliberate building growth. Builder completion
+also requires finite balance/remaining estimates and a non-future sample no more
+than 285 seconds old; it never borrows ordinary recovery's provisional-gap pass.
+Rejected evidence does not delay handback. Cancellation, episode expiry, opt-out
+and manual intervention grant no builder refinement. Assisted ordinary recovery
+does not apply another decision before builder handback.
+
+An accepted correction uses normal slew, not a rate jump. The existing refinement
+notification follows installation of the new target, and diagnostics distinguish
+`completionSource: "building"` from `"recovery"`, with `direction`, requested/applied
+step magnitudes, signed `baselineDeltaPpm` for accepted changes, resulting baseline
+and `normalSpeedLimited`. Accepted changes clear old surplus-release evidence;
+the patient growth safeguard still needs fresh support and retains its existing
+48-hour/300-second rules. Handback then clears unfinished learning evidence;
+later episodes need fresh settling support. Building, return
+and assisted recovery still earn no surplus-release support. Controller status includes the
 builder's waiting/building/returning/handover/suspended phase, frozen baseline,
 episode start, predicted return gain, band latch and target rate. Phase and rate
 changes use the existing bounded event log. These offline and disposable-browser
@@ -290,8 +312,8 @@ has settled. Plain `recovery()` starts without refinement on a new session;
 repeated calls preserve the existing refinement choice. This does not update
 running pages or enable learning merely because recovery is already enabled.
 
-Decide once at successful recovery
-completion using fresh, settled **normalized Remaining correction**, replacing the
+Decide once at successful recovery completion, or successful builder handback,
+using fresh, settled **normalized Remaining correction**, replacing the
 separate pre-entry direction snapshot/veto. The automatic estimate uses amber
 pre-append low and growing history capped at four hours by default, through the shared
 `reserveView.estimate('amber')` calculation. The display uses the same
@@ -366,9 +388,12 @@ more than 300ppm requests −200ppm; more than 150ppm requests −100ppm; more t
 Exact 300/150/75/25ppm belong to the smaller step, with sub-microppm roundoff
 removed before comparison. Compare against the
 baseline being returned to, not the temporarily slowed recovery rate or a
-second fixed 500ppm subtraction. Near-balanced/rising or unsettled evidence
-withholds refinement without delaying exit or scheduling catch-up. An unavailable
-completion can use only the bounded provisional exception above.
+second fixed 500ppm subtraction. At builder handback only, positive Remaining
+correction mirrors these steps to remove slowdown, capped at normal speed as
+described above. Near-balanced or unsettled evidence withholds refinement;
+ordinary recovery also withholds it for rising evidence. Rejection never delays
+exit or schedules catch-up. An unavailable ordinary-recovery completion can use
+only the bounded provisional exception above; builder handback cannot.
 The first recovery may qualify after earning sufficient support.
 
 `status().recovery.provisionalQualification` exposes the remembered check,
@@ -391,8 +416,9 @@ Learning stops at 300ppm below the initially captured baseline, or −475ppm
 absolute, whichever is reached first. The latter retains at least 25ppm of
 additional slowing authority for recovery; a final step can therefore be smaller
 than 25ppm. Negative refinement leaves an initial baseline below −475ppm unchanged.
-The patient surplus safeguard below can release slowdown separately. There is
-no localStorage persistence.
+Successful builder handback can release slowdown earlier; the patient surplus
+safeguard below can release it separately. Neither moves the initially captured
+negative-learning floor. There is no localStorage persistence.
 
 The refinement opportunity is armed at recovery
 entry and retained across same-station waits, pauses, retries/reconnections,

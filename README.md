@@ -168,13 +168,20 @@ At least ten minutes of within-section support are required from a fresh start.
 The shared estimate caps retained history at the selected averaging window. Reserve low collection
 continues while hidden; graph controls do not change the estimate.
 
-Refinement decides once at successful recovery
-completion from settled, baseline-normalized Remaining correction. It requests
+Refinement decides once at successful recovery completion or builder handback
+from settled, baseline-normalized Remaining correction. Building keeps its frozen
+baseline through withdrawal; successful handback can then accept a fresh qualified
+step using normal slew. Builder handback can add slowdown for depletion or remove
+existing slowdown for growth, stopping at normal speed without renewing negative
+learning authority. Ordinary recovery remains depletion-only. Cancelled builds
+grant no learning, and builder completion
+never uses the provisional-gap fallback below. It requests
 amber/growing history capped at four hours by default independently of graph controls,
 requires at least thirty observed minutes and twenty-three supported minutes
 across a twenty-nine-minute envelope in the last thirty minutes, within a 50ppm
-range, and applies 100/50/25ppm steps for
-deficits above 150/75/25ppm respectively. Supported analysis gaps retain earlier
+range, and applies 200/100/50/25ppm steps for
+deficits (or builder-handback surpluses) above 300/150/75/25ppm respectively.
+Supported analysis gaps retain earlier
 records without earning updates; records age normally. Fresh available output
 normally decides at completion. Five-minute checks during recovery can retain
 one passing qualification for ten real minutes, usable only if completion's

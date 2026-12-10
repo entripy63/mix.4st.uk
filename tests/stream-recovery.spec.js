@@ -1229,10 +1229,10 @@ test.describe('limited patience app recovery', () => {
     await expect(page.getByRole('status').filter({ hasText: /Playback issues|Reconnecting|Buffering/ })).toHaveCount(0);
   });
 
-  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'provisional-retry', 'building', 'configured-building']) test(`reserve refinement uses settled normalized completion evidence: ${kind}`, async ({ page }) => {
+  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'provisional-retry', 'building', 'configured-building', 'refining-building', 'growing-building']) test(`reserve refinement uses settled normalized completion evidence: ${kind}`, async ({ page }) => {
     test.setTimeout(90000);
-    const building = ['building', 'configured-building'].includes(kind);
-    const targetSeconds = kind === 'configured-building' ? 40 : 30;
+    const building = kind.endsWith('building');
+    const targetSeconds = building && kind !== 'building' ? 40 : 30;
     // Accelerate only the two reserve owners, as in the native recovery fixture
     // above. Running every app/vendor timer for an hour is needlessly expensive.
     await page.addInitScript(() => {
@@ -1264,7 +1264,7 @@ test.describe('limited patience app recovery', () => {
       `${origin}/stream?id=${Date.now()}-app-completion-${kind}&kind=patience&initial=12&replacement=0&flow=true`);
     await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(.5);
     await page.evaluate(kind => {
-      const building = ['building', 'configured-building'].includes(kind);
+      const building = kind.endsWith('building');
       // Native startup is real. The following hour is an observation replay,
       // not an hour of decoded programme; isolate unrelated real media faults.
       window.requestAnimationFrame = () => 0;
@@ -1277,7 +1277,9 @@ test.describe('limited patience app recovery', () => {
       const clock = reserveClock.performance;
       const media = aud.currentTime;
       Object.defineProperty(aud, 'currentTime', { configurable: true, get: () => media + clock.now() / 1000 });
-      let amber = building ? 16 : 7.5;
+      // The growing baseline reaches its target sooner; start lower so its
+      // completed build also earns the full settling envelope before handback.
+      let amber = kind === 'growing-building' ? 10 : building ? 16 : 7.5;
       reserveClock.setReserve = value => { amber = value; };
       Object.defineProperty(aud, 'buffered', { configurable: true, get: () => ({ length: 1,
         start: () => 0, end: () => aud.currentTime + (building ? amber
@@ -1286,7 +1288,8 @@ test.describe('limited patience app recovery', () => {
       // recovery until the explicit replenishment near the end of this replay.
       reserveClock.beforeTick = () => {
         const ms = clock.now(), t = ms / 1000;
-        const balance = building || kind === 'near-balanced' ? 0 : kind === 'rising' ? 50
+        const balance = kind === 'growing-building' ? -120 : kind === 'refining-building' ? -320
+          : building || kind === 'near-balanced' ? 0 : kind === 'rising' ? 50
           : kind === 'unstable' ? (t < 2500 ? -600 : 600) : -200;
         // The replay's media clock advances at 1x. Produce a reserve slope
         // whose independently specified nominal balance is correct at any rate.
@@ -1314,9 +1317,15 @@ test.describe('limited patience app recovery', () => {
       reserveView.show(false);
       document.getElementById('reserveHistory').value = '0.25';
       document.querySelector('[data-reserve-trace="correction"]').checked = false;
-      streamRateControl.arm(); streamRateControl.recovery(true, { refine: true });
-      if (kind === 'configured-building') {
+      streamRateControl.arm();
+      if (kind === 'growing-building') {
+        streamRateControl.correct(-300); reserveClock.advance(70000);
+      }
+      streamRateControl.recovery(true, { refine: true });
+      if (building && kind !== 'building') {
         window.buildingPlayer = streamPlayer; window.buildingSource = aud.currentSrc;
+        window.builderRefinements = [];
+        window.addEventListener('streamratecontrolrefined', () => builderRefinements.push(playbackDiagnostics.report()));
         streamRateControl.reserveBuilding(true, { targetSeconds: 40, emergencyBelowSeconds: 25 });
       } else if (building) streamRateControl.reserveBuilding(true);
     }, kind);
@@ -1328,20 +1337,46 @@ test.describe('limited patience app recovery', () => {
       const built = await page.evaluate(() => ({ status: streamRateControl.status(), estimate: reserveView.estimate('amber') }));
       expect(built.status.recovery.building.active, JSON.stringify(built)).toBe(true);
       expect(built.status.recovery.building.phase, JSON.stringify(built)).toBe('building');
-      expect(built.status.actual).toBeCloseTo(.995, 6);
-      expect(built.status.recovery.baselinePpm).toBe(0);
+      expect(built.status.actual).toBeCloseTo(kind === 'growing-building' ? .9947 : .995, 6);
+      expect(built.status.recovery.baselinePpm).toBeCloseTo(kind === 'growing-building' ? -300 : 0, 6);
       expect(built.status.recovery.refinementPending).toBe(false);
       expect(built.estimate.available, JSON.stringify(built.estimate)).toBe(false);
-      await page.evaluate(ms => reserveClock.advance(ms), kind === 'configured-building' ? 3000000 : 2000000);
+      await page.evaluate(ms => reserveClock.advance(ms), kind === 'growing-building' ? 3600000
+        : targetSeconds === 40 ? 3000000 : 2000000);
       const completed = await page.evaluate(() => streamRateControl.status());
       expect(completed.recovery.building.active).toBe(false);
+      if (kind === 'refining-building' || kind === 'growing-building') {
+        expect(completed.actual, JSON.stringify(completed)).toBeCloseTo(.9998, 10);
+        expect(completed.target).toBeCloseTo(.9998, 10);
+        expect(completed.recovery.baselinePpm).toBeCloseTo(-200, 6);
+        expect(completed.recovery.reference).toBe(40);
+        expect(completed.recovery.low.reference).toBe(40);
+        expect(completed.recovery.refinementQualification).toMatchObject({ applied: true,
+          completionSource: 'building', decisionSource: 'fresh',
+          direction: kind === 'growing-building' ? 'increase' : 'decrease',
+          requestedStepPpm: kind === 'growing-building' ? 100 : 200 });
+        expect(completed.recovery.refinementQualification.remainingCorrectionPpm).toBeCloseTo(kind === 'growing-building' ? 180 : -320, 1);
+        const evidence = await page.evaluate(() => ({ reports: builderRefinements,
+          samePlayer: streamPlayer === buildingPlayer, sameSource: aud.currentSrc === buildingSource }));
+        expect(evidence.samePlayer).toBe(true); expect(evidence.sameSource).toBe(true);
+        expect(evidence.reports).toHaveLength(1);
+        const decision = evidence.reports[0].rateControl;
+        expect(decision.status.target).toBeCloseTo(.9998, 10);
+        expect(decision.status.actual).toBe(kind === 'growing-building' ? .9997 : 1);
+        expect(decision.status.recovery.building.active).toBe(false);
+        expect(decision.events.filter(event => event.type === 'reserve-baseline-refined')).toHaveLength(1);
+        await page.evaluate(() => { reserveClock.advance(120000); streamStop(); });
+        expect(await page.evaluate(() => builderRefinements.length)).toBe(1);
+        return;
+      }
       expect(completed.actual).toBe(1);
       expect(completed.recovery.baselinePpm).toBe(0);
       expect(completed.recovery.currentReserve).toBeGreaterThanOrEqual(targetSeconds);
       expect(completed.recovery.currentReserve).toBeLessThan(targetSeconds + 1.6);
       expect(completed.recovery.reference).toBe(targetSeconds);
       expect(completed.recovery.acquiredReference).toBeCloseTo(16, 1);
-      expect(completed.recovery.refinementQualification).toMatchObject({ reason: 'building-handback', applied: false });
+      expect(completed.recovery.refinementQualification).toMatchObject({ completionSource: 'building',
+        decisionSource: 'fresh', applied: false });
       const phases = await page.evaluate(() => streamRateControl.report().events.filter(e => e.type === 'reserve-building-phase'));
       expect(phases.some(e => e.phase === 'returning' && e.reason === 'target-approach')).toBe(true);
       if (kind === 'configured-building') {
