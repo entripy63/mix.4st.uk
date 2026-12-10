@@ -51,26 +51,48 @@ streamRateControl.reserveBuilding(false)
 The builder initially aims for 20 seconds, then waits until reserve falls below
 18 seconds before building again. It uses the existing thirty-minute settling
 qualification and requires a finite nominal balance with a non-future sample
-no older than 195 seconds. Its temporary target is nominal balance minus 150ppm,
-bounded between the learned baseline minus 200ppm and the learned baseline.
-The cap can prevent positive growth on a substantially under-corrected system;
-the builder does not promise 150ppm growth or replace normal recovery.
+no older than 195 seconds. Each episode freezes the accepted baseline and allows
+up to **10000ppm extra slowdown** below it: a −260ppm baseline gives a −10260ppm
+temporary target. Manual corrections and ordinary recovery keep their own limits.
 
-The adjustment uses the existing slew, never changes the learned baseline and
-adds no startup wait, fetch, decoder replacement or playback command. Ordinary
-low-reserve recovery takes precedence and still completes/refines at its usual
-threshold, not 20 seconds. Unsupported, stale or unstable evidence cancels
-building and healthy playback slews back to baseline, even during an unfinished
-building ramp. Interruptions cancel the build; resumption needs current-source
-reserve qualification and qualified evidence again. Natural reserves at or above
-20 seconds receive no building adjustment. Repeated enable calls retain the band;
-another station or reload discards the opt-in.
+Full-range withdrawal and application each take five minutes, at approximately
+33.33ppm per second. Smaller excursions take proportionately less time. Late
+callbacks get at most one second of slew credit. The builder predicts reserve
+gained during withdrawal and commits to returning when reserve plus that gain
+reaches 20 seconds. At full slowdown with a balanced baseline this means starting
+the return around 18.5 seconds. Twenty seconds is a destination, not a cap;
+no buffered audio is discarded. A balanced 10-to-20-second build takes about
+21m40s including both ramps, after initial evidence qualification.
+
+The adjustment never changes the learned baseline and adds no startup wait,
+fetch, decoder replacement or playback command. Low-reserve monitoring continues
+through known ramps. Low reserve during withdrawal pauses speed-up immediately;
+the ordinary five-minute persistence still owns recovery entry. Once recovery
+qualifies, a stronger applied slowdown is held until ordinary completion qualifies,
+or an insufficient slowdown ramps to the recovery target. Recovery completes at
+its usual threshold, not 20 seconds, followed by controlled withdrawal.
+
+Opt-out, stale/unstable estimates and interruptions cancel further building and
+automatic retries, but do not reset an audible applied rate. Healthy playback
+withdraws through the same ramp, using recovery handover if necessary. A
+thirty-minute episode limit also starts withdrawal and suspends automatic retry;
+it does not force speed-up while recovery still needs the slowdown. An absent
+programme clock freezes the ramp. Recognized same-station replacements retain
+the last applied correction through existing resumption, then withdraw when
+healthy. Unsupported backends keep existing suspension behaviour. Natural
+reserves at or above 20 seconds receive no adjustment. Repeated enable calls
+retain the band; re-enabling a cancelled episode waits for handback. Another
+station or reload discards the opt-in.
 
 The analyser continues normalizing actual rate history against the learned
-baseline. Building earns no surplus-release support. Controller status includes
-the builder's enabled/active state, reason, band latch and temporary target rate;
-existing bounded correction events record target changes. These offline and
-disposable-browser checks do not establish audible acceptance or deployment.
+baseline. Building, return and assisted recovery cannot earn refinement or
+surplus-release support. Handback clears unfinished learning evidence; later
+ordinary recovery needs fresh settling support. Controller status includes the
+builder's waiting/building/returning/handover/suspended phase, frozen baseline,
+episode start, predicted return gain, band latch and target rate. Phase and rate
+changes use the existing bounded event log. These offline and disposable-browser
+checks do not establish audible acceptance or deployment; listening should cover
+both full ramps, a partial build and recovery/cancellation handover before wider use.
 
 ## Reserve-only recovery
 

@@ -1312,19 +1312,28 @@ test.describe('limited patience app recovery', () => {
       if (kind === 'building') streamRateControl.reserveBuilding(true);
     }, kind);
     if (kind === 'building') {
-      await page.evaluate(() => reserveClock.advance(7200000));
+      await page.evaluate(() => {
+        for (let ms = 0; ms < 3600000 && !streamRateControl.status().recovery.building.active; ms += 1000) reserveClock.advance(1000);
+        reserveClock.advance(150000);
+      });
       const built = await page.evaluate(() => ({ status: streamRateControl.status(), estimate: reserveView.estimate('amber') }));
       expect(built.status.recovery.building.active, JSON.stringify(built)).toBe(true);
-      expect(built.status.actual).toBeCloseTo(.99985, 7);
+      expect(built.status.recovery.building.phase, JSON.stringify(built)).toBe('building');
+      expect(built.status.actual).toBeCloseTo(.995, 6);
       expect(built.status.recovery.baselinePpm).toBe(0);
       expect(built.status.recovery.refinementPending).toBe(false);
       expect(built.estimate.available, JSON.stringify(built.estimate)).toBe(true);
       expect(built.estimate.remainingCorrectionPpm).toBeCloseTo(0, 1);
-      await page.evaluate(() => { reserveClock.setReserve(20.1); reserveClock.advance(120000); });
+      await page.evaluate(() => reserveClock.advance(1200000));
       const completed = await page.evaluate(() => streamRateControl.status());
       expect(completed.recovery.building.active).toBe(false);
       expect(completed.actual).toBe(1);
       expect(completed.recovery.baselinePpm).toBe(0);
+      expect(completed.recovery.currentReserve).toBeGreaterThanOrEqual(19.99);
+      expect(completed.recovery.currentReserve).toBeLessThan(20.1);
+      expect(completed.recovery.refinementQualification).toMatchObject({ reason: 'building-handback', applied: false });
+      const phases = await page.evaluate(() => streamRateControl.report().events.filter(e => e.type === 'reserve-building-phase'));
+      expect(phases.some(e => e.phase === 'returning' && e.reason === 'target-approach')).toBe(true);
       await page.evaluate(() => streamStop());
       return;
     }
