@@ -48,40 +48,56 @@ streamRateControl.status().recovery.building
 streamRateControl.reserveBuilding(false)
 ```
 
-The builder initially aims for 20 seconds, then waits until reserve falls below
-18 seconds before building again. It uses the existing thirty-minute settling
-qualification and requires a finite nominal balance with a non-future sample
-no older than 195 seconds. Each episode freezes the accepted baseline and allows
+The builder aims for **30 seconds**. Early building starts after the existing
+first healthy minute/reference acquisition, without waiting for balance evidence.
+Startup reserve already at or above 30 seconds skips the early build. Afterward,
+either current or low reserve below **20 seconds for one healthy minute** starts
+emergency rebuilding, including during ordinary recovery. Exactly 20 seconds
+does not qualify. Successful handback clears entry credit, so another emergency
+requires a new sustained crossing. Each episode freezes the accepted baseline and allows
 up to **10000ppm extra slowdown** below it: a −260ppm baseline gives a −10260ppm
 temporary target. Manual corrections and ordinary recovery keep their own limits.
 
 Full-range withdrawal and application each take five minutes, at approximately
 33.33ppm per second. Smaller excursions take proportionately less time. Late
-callbacks get at most one second of slew credit. The builder predicts reserve
-gained during withdrawal and commits to returning when reserve plus that gain
-reaches 20 seconds. At full slowdown with a balanced baseline this means starting
-the return around 18.5 seconds. Twenty seconds is a destination, not a cap;
-no buffered audio is discarded. A balanced 10-to-20-second build takes about
-21m40s including both ramps, after initial evidence qualification.
+callbacks get at most one second of slew credit. With qualified thirty-minute
+settling evidence and a finite nominal balance from a non-future sample no older
+than 195 seconds, the builder predicts withdrawal gain and returns when reserve
+plus that gain reaches 30 seconds (with low reserve at least 28 seconds if usable).
+Without qualified evidence it waits for **measured 30 seconds**, accepting modest
+overshoot rather than assuming balance. No buffered audio is discarded. With
+qualified balance, a balanced 10-to-30-second build takes about 38m20s including
+both ramps; starting at two seconds takes about 52 minutes. Underlying depletion
+and delayed callbacks extend these times. Thirty seconds is a destination, not a cap.
 
 The adjustment never changes the learned baseline and adds no startup wait,
 fetch, decoder replacement or playback command. Low-reserve monitoring continues
-through known ramps. Low reserve during withdrawal pauses speed-up immediately;
-the ordinary five-minute persistence still owns recovery entry. Once recovery
-qualifies, a stronger applied slowdown is held until ordinary completion qualifies,
-or an insufficient slowdown ramps to the recovery target. Recovery completes at
-its usual threshold, not 20 seconds, followed by controlled withdrawal.
+through known ramps. Below the ordinary entry threshold, withdrawal pauses
+speed-up; sustained emergency reserve can resume building within the same episode
+budget. Ordinary recovery continues monitoring, but cannot cancel an enabled fast
+builder or complete below 30 seconds while it owns the rate. Emergency takeover
+starts from the actual applied rate and cancels unfinished refinement approval.
 
-Opt-out, stale/unstable estimates and interruptions cancel further building and
-automatic retries, but do not reset an audible applied rate. Healthy playback
-withdraws through the same ramp, using recovery handover if necessary. A
-thirty-minute episode limit also starts withdrawal and suspends automatic retry;
+After returning to baseline, both fresh current and low reserve must remain at
+least 28 seconds for thirty healthy seconds before their operational references
+are promoted to **at least 30 seconds**. This gives ordinary maintenance its
+28-second/five-minute entry and 30-second/thirty-second completion band. Original
+acquired values remain in diagnostics; higher natural references stay higher.
+Protected references survive recognized same-station replacements: fresh decoder
+observations and persistence must still qualify, but a two-second replacement
+buffer cannot lower the protected destination. Without this opt-in, ordinary
+source-scoped reference acquisition remains unchanged.
+
+Opt-out and a **sixty-minute episode limit** cancel further building and
+automatic retries without resetting the applied rate. Healthy playback withdraws
+through the same ramp, using recovery handover if necessary;
 it does not force speed-up while recovery still needs the slowdown. An absent
 programme clock freezes the ramp. Recognized same-station replacements retain
-the last applied correction through existing resumption, then withdraw when
-healthy. Unsupported backends keep existing suspension behaviour. Natural
-reserves at or above 20 seconds receive no adjustment. Repeated enable calls
-retain the band; re-enabling a cancelled episode waits for handback. Another
+the last applied correction through existing resumption; interruptions clear
+persistence and earn no ramp progression, but healthy resumption can continue an
+enabled build. Failed/stale/unstable estimates disable prediction, not measured
+reserve building. Unsupported backends keep existing suspension behaviour.
+Repeated enable calls retain the band; re-enabling a cancelled episode waits for handback. Another
 station or reload discards the opt-in.
 
 The analyser continues normalizing actual rate history against the learned
@@ -150,7 +166,8 @@ the separate experiment below can opt in. Rate recovery is slow:
 300ppm surplus adds only 1.08 seconds/hour under steady supply.
 
 Each S belongs to the native MSE buffer source (its
-blob URL), not the whole multi-day station session. A fresh source starts new
+blob URL), not the whole multi-day station session, except for the opt-in builder's
+protected floor described above. Otherwise a fresh source starts new
 independent healthy-minute acquisitions and replaces each S in either direction. Same-source
 pauses, waits and seamless HTTP retries retain both references and never adopt ordinary upward
 or downward steps. All interruptions still clear observation/persistence credit;

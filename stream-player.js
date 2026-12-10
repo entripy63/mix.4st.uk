@@ -123,6 +123,7 @@ const streamRateControl = (() => {
   const SLEW = 4.9 / 1e6;
   const BUILD_LIMIT = 10000 / 1e6;
   const BUILD_SLEW = BUILD_LIMIT / 300;
+  const BUILD_RESERVE = 30;
   let phase = 'off', reason = null;
   let player = null, source = null, timer = null;
   let target = 1, lastTick = null;
@@ -174,6 +175,7 @@ const streamRateControl = (() => {
         provisionalReason: recovery.provisionalReason ?? null,
         learnedPpm: (recovery.baseline - recovery.initialBaseline) * 1e6,
         reference: recovery.reference,
+        protectedReference: recovery.protectedReference ?? null,
         acquiredReference: recovery.acquiredReference ?? null,
         entryThreshold: entryThreshold(recovery.reference),
         completionThreshold: completionThreshold(recovery.reference),
@@ -192,6 +194,10 @@ const streamRateControl = (() => {
           pendingSeconds: recovery.low.pending === null ? 0 : (performance.now() - recovery.low.pending) / 1000 } } };
   }
   function clearRecoverySamples(why) {
+    if (recovery.building) {
+      recovery.building.emergencyPending = null;
+      recovery.building.protectionPending = null;
+    }
     for (const channel of [recovery, recovery.low]) {
       channel.candidates = []; channel.pending = null; channel.reason = why;
     }
@@ -231,7 +237,8 @@ const streamRateControl = (() => {
       const values = channel.candidates.map(sample => sample.reserve).sort((a, b) => a - b);
       const mid = Math.floor(values.length / 2), previousReference = channel.reference;
       channel.reference = values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
-      channel.acquiredReference = channel.reference;
+      channel.acquiredReference = recovery.protectedReference ? channel.acquiredReference ?? channel.reference : channel.reference;
+      if (recovery.protectedReference) channel.reference = Math.max(channel.reference, previousReference ?? 0, recovery.protectedReference);
       channel.referenceSource = source;
       channel.acquiredAt = now; channel.candidates = []; channel.pending = null; channel.reason = null;
       log(measurement === 'low' ? 'reserve-low-reference' : 'reserve-reference',
@@ -240,7 +247,8 @@ const streamRateControl = (() => {
     }
     channel.reason = null;
     const qualifies = allow && (recovery.mode === 'baseline'
-      ? reserve < entryThreshold(channel.reference) : reserve >= completionThreshold(channel.reference));
+      ? reserve < entryThreshold(channel.reference)
+      : reserve >= Math.max(completionThreshold(channel.reference), recovery.building?.active ? BUILD_RESERVE : 0));
     if (!qualifies) { channel.pending = null; return false; }
     if (channel.pending === null) channel.pending = now;
     return now - channel.pending >= (recovery.mode === 'baseline' ? 300000 : 30000);
@@ -320,7 +328,8 @@ const streamRateControl = (() => {
   function cancelBuilding(why) {
     const b = recovery.building;
     if (!b?.active) return;
-    b.enabled = false;
+    if (['disabled', 'episode-limit', 'refinement-disabled', 'manual-suspension',
+      'manual-normal', 'manual-disable', 'manual-correction'].includes(why)) b.enabled = false;
     if (recovery.mode !== 'recovery') b.targetRate = b.baselineRate;
     else if (b.phase !== 'handover') b.targetRate = Math.min(aud.playbackRate, rememberedRate, 1 + recovery.authority.targetPpm / 1e6);
     buildingPhase(recovery.mode === 'recovery' ? 'handover' : 'returning', why);
@@ -328,6 +337,7 @@ const streamRateControl = (() => {
   function finishBuilding() {
     const b = recovery.building;
     b.active = false; b.targetRate = target;
+    b.protect = b.enabled && b.reachedTarget;
     buildingPhase(b.enabled ? 'waiting' : 'suspended', b.reason);
     // Assisted recovery cannot authorize learning, including after handback.
     recovery.refinementPending = false;
@@ -346,10 +356,39 @@ const streamRateControl = (() => {
       && Number.isFinite(basis?.nominalRate) && Number.isFinite(basis?.sampleMs)
       && Number.isFinite(basis?.remainingCorrectionPpm)
       && basis.sampleMs <= now && now - basis.sampleMs <= 195000;
+    const observedLow = recovery.low.reserve;
+    const acquired = recovery.reference !== null && recovery.referenceSource === source;
+    const emergency = reserve < 20 || observedLow !== null && observedLow < 20;
+    if (!b.enabled || !acquired || !emergency) b.emergencyPending = null;
+    else b.emergencyPending ??= now;
+    if (b.enabled && b.protect && !b.active) {
+      if (recovery.mode === 'baseline' && aud.playbackRate === recovery.baseline
+        && recovery.low.referenceSource === source
+        && reserve >= 28 && observedLow !== null && observedLow >= 28) {
+        b.protectionPending ??= now;
+        if (now - b.protectionPending >= 30000) {
+          recovery.protectedReference = BUILD_RESERVE;
+          for (const [measurement, channel] of [['current', recovery], ['low', recovery.low]]) {
+            const previousReference = channel.reference;
+            channel.reference = Math.max(BUILD_RESERVE, channel.reference ?? 0);
+            channel.pending = null;
+            log('reserve-reference-promoted', { reserveSource: measurement, previousReference,
+              reference: channel.reference, acquiredReference: channel.acquiredReference, reason: 'building-completed' });
+          }
+          b.protect = false;
+        }
+      } else b.protectionPending = null;
+    }
     if (b.active) {
       if (!recovery.refine) cancelBuilding('refinement-disabled');
-      else if (b.enabled && now - b.startedAt >= 1800000) cancelBuilding('episode-limit');
-      else if (b.phase === 'building' && !qualified) cancelBuilding('estimate-unqualified');
+      else if (b.enabled && now - b.startedAt >= 3600000) cancelBuilding('episode-limit');
+      // Interruptions retain ownership, but earn no ramp or persistence credit.
+      else if (b.enabled && b.phase !== 'building' && (!b.reachedTarget
+        || b.emergencyPending != null && now - b.emergencyPending >= 60000)) {
+        b.reachedTarget = false;
+        b.targetRate = b.baselineRate - BUILD_LIMIT;
+        buildingPhase('building', 'healthy-resumption');
+      }
       if (b.phase === 'handover') return; // Hold useful slowdown until ordinary completion.
       if (b.phase === 'returning') {
         // Low reserve pauses withdrawal immediately; persistence still owns entry.
@@ -357,29 +396,29 @@ const streamRateControl = (() => {
         if (!low && aud.playbackRate === b.baselineRate) finishBuilding();
         return;
       }
-      b.nominalRate = basis.nominalRate;
+      b.nominalRate = qualified ? basis.nominalRate : null;
       const seconds = Math.abs(b.baselineRate - aud.playbackRate) / BUILD_SLEW;
-      b.returnGainSeconds = Math.max(0, seconds * (b.nominalRate - (aud.playbackRate + b.baselineRate) / 2));
-      if (reserve + b.returnGainSeconds >= 20) {
+      b.returnGainSeconds = qualified ? Math.max(0, seconds * (b.nominalRate - (aud.playbackRate + b.baselineRate) / 2)) : 0;
+      if (reserve + b.returnGainSeconds >= BUILD_RESERVE && (observedLow === null || observedLow >= 28)) {
         b.reachedTarget = true;
         b.targetRate = low ? aud.playbackRate : b.baselineRate;
         buildingPhase('returning', 'target-approach');
       }
       return;
     }
-    let why = !b.enabled ? b.reason : !recovery.refine ? 'refinement-disabled'
-      : recovery.mode !== 'baseline' ? 'reserve-recovery' : null;
-    if (reserve >= 20) { b.reachedTarget = true; why ||= 'target-reached'; }
-    if (recovery.reference === null || recovery.referenceSource !== source) why ||= 'acquiring-reference';
-    if (low) why ||= 'low-reserve';
-    if (!qualified) why ||= 'estimate-unqualified';
+    let why = !b.enabled ? b.reason : !recovery.refine ? 'refinement-disabled' : null;
+    if (b.enabled && acquired && reserve >= BUILD_RESERVE && (observedLow === null || observedLow >= BUILD_RESERVE)) {
+      if (!b.earlyDone) b.protect = true;
+      b.earlyDone = true; why ||= 'target-reached';
+    }
+    if (!acquired) why ||= 'acquiring-reference';
+    if (b.earlyDone && (b.emergencyPending == null || now - b.emergencyPending < 60000)) why ||= 'within-band';
     if (why) { b.reason = why; return; }
-    if (b.reachedTarget && reserve >= 18) { b.reason = 'within-band'; return; }
-    if (aud.playbackRate !== target || target !== recovery.baseline) return;
-    Object.assign(b, { active: true, reachedTarget: false, baselineRate: recovery.baseline,
-      nominalRate: basis.nominalRate, startedAt: now, returnGainSeconds: 0,
+    Object.assign(b, { active: true, earlyDone: true, reachedTarget: false, baselineRate: recovery.baseline,
+      nominalRate: qualified ? basis.nominalRate : null, startedAt: now, returnGainSeconds: 0,
       targetRate: recovery.baseline - BUILD_LIMIT });
     recovery.refinementPending = false;
+    recovery.qualification = { reason: 'building-assisted', applied: false };
     clearProvisional('building');
     recovery.surplus = null;
     buildingPhase('building', 'building');
@@ -591,8 +630,9 @@ const streamRateControl = (() => {
     }
     recovery.mode = recovery.mode === 'baseline' ? 'recovery' : 'baseline';
     if (recovery.building?.active) {
-      if (recovery.mode === 'recovery') cancelBuilding('reserve-recovery');
-      else {
+      if (recovery.mode === 'recovery' && !recovery.building.enabled) cancelBuilding('reserve-recovery');
+      else if (recovery.mode === 'baseline') {
+        recovery.building.reachedTarget = true;
         recovery.building.targetRate = recovery.building.baselineRate;
         buildingPhase('returning', 'recovery-completed');
       }
