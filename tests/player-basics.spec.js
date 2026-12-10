@@ -801,6 +801,71 @@ test('playback diagnostics retain a redacted fault through switching and reload,
   await expect(page.locator('#diagnosticsSummary')).toContainText('No saved playback problem');
 });
 
+test('diagnostic export bounds preserve decisions, UTF-8 accounting and source histories', async ({ page }) => {
+  await page.clock.install();
+  await page.reload();
+  const { before, after, cases } = await page.evaluate(() => {
+    playbackDiagnostics.clear();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      playbackDiagnostics.begin();
+      for (let i = 0; i < 16; i++) aud.dispatchEvent(new Event('waiting'));
+      playbackDiagnostics.problem('stream-error', { category: 'network' });
+    }
+    const originalReport = streamRateControl.report;
+    const before = playbackDiagnostics.report();
+    const cases = [];
+    try {
+      for (const [count, repeats] of [[3, 2], [512, 200], [32, 1200]]) {
+        const source = {
+          discardedEvents: 239,
+          events: Array.from({ length: count }, (_, i) => ({
+            sequence: i, type: i % 64 === 0 ? 'future-decision' : 'rate',
+            reason: '🎵"\\'.repeat(repeats)
+          }))
+        };
+        streamRateControl.report = () => structuredClone(source);
+        const report = playbackDiagnostics.report();
+        cases.push({ source, report });
+      }
+    } finally {
+      streamRateControl.report = originalReport;
+    }
+    return { before, after: playbackDiagnostics.report(), cases };
+  });
+  expect(after.incidents).toEqual(before.incidents);
+  expect(after.recent).toEqual(before.recent);
+  expect(after.transitions).toEqual(before.transitions);
+  expect(after.rateControl).toEqual(before.rateControl);
+  for (const { source, report } of cases) {
+    const rate = report.rateControl;
+    const removed = source.events.length - rate.events.length;
+    expect(Buffer.byteLength(JSON.stringify(report))).toBeLessThanOrEqual(131072);
+    expect(rate.controllerDiscardedEvents).toBe(239);
+    expect(rate.exportDiscardedEvents).toBe(removed);
+    expect(rate.discardedEvents).toBe(239 + removed);
+    expect(report.incidents[0].firstError).toEqual(before.incidents[0].firstError);
+    expect(report.incident.firstError).toEqual(before.incident.firstError);
+    // Within each category, the newest evidence survives; unknown event types
+    // count as decisions rather than disposable ramp writes.
+    for (const type of ['rate', 'future-decision']) {
+      const retained = rate.events.filter(event => event.type === type);
+      const category = source.events.filter(event => event.type === type);
+      expect(retained).toEqual(retained.length ? category.slice(-retained.length) : []);
+    }
+  }
+  const [small, large, lastResort] = cases;
+  expect(small.report.rateControl.events).toEqual(small.source.events);
+  expect(small.report.rateControl.exportDiscardedEvents).toBe(0);
+  expect(large.report.rateControl.exportDiscardedEvents).toBeGreaterThan(300);
+  expect(large.report.rateControl.events.filter(event => event.type === 'future-decision'))
+    .toEqual(large.source.events.filter(event => event.type === 'future-decision'));
+  expect(large.report.rateControl.protectedTailDiscardedEvents).toBe(0);
+  expect(lastResort.report.rateControl.protectedTailDiscardedEvents).toBeGreaterThan(0);
+  expect(lastResort.report.rateControl.events.length).toBeLessThan(32);
+  expect(lastResort.report.recent).toEqual([]);
+  expect(lastResort.report.incidents.every(incident => incident.events.length === 0)).toBe(true);
+});
+
 test('diagnostics preserve separate HTTP failures and the first fault through placeholder seeks and retries', async ({ page, baseURL }) => {
   await page.route('**/__test__/failure*', route => route.fulfill({
     status: route.request().url().includes('first') ? 503 : 415,
@@ -907,6 +972,7 @@ test('diagnostics preserve separate HTTP failures and the first fault through pl
   expect(retained.incidents[0].firstError).toEqual(firstFault.incident.firstError);
   expect(retained.incident.firstError.httpStatus).toBe(415);
   expect(retained.recent.some(event => event.type === 'playing' && event.playback.media.address === 'blob:')).toBe(true);
+  expect(retained.transitions.some(event => event.type === 'media:playing' && event.playback.media.address === 'blob:')).toBe(true);
   expect(Buffer.byteLength(JSON.stringify(retained))).toBeLessThanOrEqual(131072);
   expect(text).not.toMatch(/secret-|secret=/);
 });

@@ -175,7 +175,8 @@ const playbackDiagnostics = (() => {
     if (isSeek) event.count = 1;
     events.push(event);
     if (events.length > 60) events.shift();
-    if (['play', 'playing', 'pause', 'waiting', 'stalled', 'ended', 'emptied', 'loadedmetadata', 'error'].includes(type)) {
+    const isTransition = ['play', 'playing', 'pause', 'waiting', 'stalled', 'ended', 'emptied', 'loadedmetadata', 'error'].includes(type);
+    if (isTransition) {
       transition(`media:${type}`);
     }
     if (type === 'source-selected' || type.startsWith('control:')) {
@@ -184,8 +185,8 @@ const playbackDiagnostics = (() => {
       if (actions.length > 24) actions.splice(1, 1);
     }
     // Save actions as they happen rather than relying on pagehide during reload.
-    // Periodic samples stay in memory until a fault.
-    if (type !== 'sample') persist();
+    // Media transitions already saved this event; periodic samples stay in memory.
+    if (type !== 'sample' && !isTransition) persist();
   }
 
   function transition(type, details = {}) {
@@ -313,32 +314,50 @@ const playbackDiagnostics = (() => {
       result.rateControl.exportDiscardedEvents = 0;
       result.rateControl.protectedTailDiscardedEvents = 0;
     }
+    const encoder = new TextEncoder();
+    const byteLength = value => encoder.encode(JSON.stringify(value)).length;
+    let bytes = byteLength(result);
+    function removeEntry(list, index = 0, copies = 1) {
+      const removed = list.splice(index, 1)[0];
+      // The primary incident is also serialized under the legacy incident key.
+      bytes -= copies * (byteLength(removed) + (list.length ? 1 : 0));
+    }
     function trimRateEvent() {
       const rate = result.rateControl;
+      const countersBefore = byteLength([rate.discardedEvents, rate.exportDiscardedEvents, rate.protectedTailDiscardedEvents]);
       if (rate.events.length <= RATE_EVENT_TAIL) rate.protectedTailDiscardedEvents++;
       // Only routine slew writes are disposable; unknown types remain decisions.
       const ramp = rate.events.findIndex(event => event.type === 'rate');
-      rate.events.splice(ramp < 0 ? 0 : ramp, 1);
+      removeEntry(rate.events, ramp < 0 ? 0 : ramp);
       rate.discardedEvents++; rate.exportDiscardedEvents++;
+      bytes += byteLength([rate.discardedEvents, rate.exportDiscardedEvents, rate.protectedTailDiscardedEvents]) - countersBefore;
     }
     // Count UTF-8 bytes, not characters. Trim frozen event histories before the
     // recent timeline, protecting 32 rate-control events until last resort.
     // Prefer decisions over ramp writes, and newest events within each category.
-    while (new TextEncoder().encode(JSON.stringify(result)).length > MAX_BYTES) {
+    // Measure the report once, then account for removed entries and counter growth
+    // instead of serializing the whole report again for each discarded event.
+    while (bytes > MAX_BYTES) {
       if (result.rateControl?.events.length > RATE_EVENT_TAIL) {
         trimRateEvent();
         continue;
       }
       const longest = saved.reduce((a, b) => a.events.length > b.events.length ? a : b, saved[0]);
-      if (longest?.events.length) longest.events.shift();
-      else if (result.recent.length) result.recent.shift();
-      else if (result.transitions.length > 8) result.transitions.shift();
-      else if (saved.some(item => item.recovery.length > 8)) saved.find(item => item.recovery.length > 8).recovery.shift();
+      if (longest?.events.length) removeEntry(longest.events, 0, longest === result.incident ? 2 : 1);
+      else if (result.recent.length) removeEntry(result.recent);
+      else if (result.transitions.length > 8) removeEntry(result.transitions);
+      else if (saved.some(item => item.recovery.length > 8)) {
+        const incident = saved.find(item => item.recovery.length > 8);
+        removeEntry(incident.recovery, 0, incident === result.incident ? 2 : 1);
+      }
       else {
-        if (result.actions.length > 2) result.actions.splice(1, 1);
-        else if (saved.some(item => item.errors.length > 2)) saved.find(item => item.errors.length > 2).errors.splice(1, 1);
+        if (result.actions.length > 2) removeEntry(result.actions, 1);
+        else if (saved.some(item => item.errors.length > 2)) {
+          const incident = saved.find(item => item.errors.length > 2);
+          removeEntry(incident.errors, 1, incident === result.incident ? 2 : 1);
+        }
         else if (saved.some((item, index) => index > 0 && item !== result.incident)) {
-          saved.splice(saved.findIndex((item, index) => index > 0 && item !== result.incident), 1);
+          removeEntry(saved, saved.findIndex((item, index) => index > 0 && item !== result.incident));
         }
         else if (result.rateControl?.events.length) trimRateEvent();
         else break;
