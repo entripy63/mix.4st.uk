@@ -1161,7 +1161,8 @@ test('opt-in reserve control acquires a median and uses patient absolute targets
 
 test('completion uses settled remaining correction, exact graduated tiers and deadband, not absolute balance or recovery slope', async () => {
   for (const [deficit, step] of [[-30, 0], [0, 0], [24.999, 0], [25, 0], [25.001, 25],
-    [74.999, 25], [75, 25], [75.001, 50], [100, 50], [149.999, 50], [150, 50], [150.001, 100], [200, 100], [null, 0]]) {
+    [74.999, 25], [75, 25], [75.001, 50], [100, 50], [149.999, 50], [150, 50], [150.001, 100], [200, 100],
+    [299.999, 100], [300, 100], [300.001, 200], [310, 200], [340, 200], [null, 0]]) {
     const h = await recoveryHarness(-100, { balancePpm: deficit === null ? null : -100 - deficit });
     h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(66000, 10);
     h.playFor(305000, 7); h.playFor(110000, 7);
@@ -1457,9 +1458,10 @@ test('provisional fallback cannot exceed the session learning allowance', async 
     h.run('provisionalInput = { available: false, supportedGap: true }'); h.playFor(35000, 10);
     const completed = h.status().recovery;
     assert.equal(completed.refinementQualification.decisionSource, 'provisional');
-    assert.ok(Math.abs(completed.baselinePpm + Math.min(300, cycle * 100)) < 1e-6);
-    assert.equal(completed.refinementQualification.applied, cycle < 4);
-    if (cycle === 4) assert.equal(completed.refinementQualification.reason, 'authority-exhausted');
+    assert.equal(completed.refinementQualification.requestedStepPpm, 200);
+    assert.ok(Math.abs(completed.baselinePpm + Math.min(300, cycle * 200)) < 1e-6);
+    assert.equal(completed.refinementQualification.applied, cycle < 3);
+    if (cycle >= 3) assert.equal(completed.refinementQualification.reason, 'authority-exhausted');
     h.run('provisionalInput = {}'); h.playFor(120000, 10);
     h.playFor(305000, 7); h.playFor(2100000, 7);
   }
@@ -1492,7 +1494,7 @@ test('graduated refinement applies only at completion and caps the session offse
   const h = await recoveryHarness(0, { balancePpm: -1000 });
   h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(66000, 10);
   const refinements = new Set();
-  for (const expected of [-100, -200, -300, -300]) {
+  for (const expected of [-200, -300, -300]) {
     const before = h.status().recovery.baselinePpm;
     h.playFor(31 * 60000, 10);
     h.playFor(305000, 7); h.playFor(160000, 7);
@@ -1502,6 +1504,8 @@ test('graduated refinement applies only at completion and caps the session offse
     h.playFor(30000, 10.25); assert.equal(h.status().recovery.baselinePpm, before);
     h.playFor(5000, 10.25);
     assert(Math.abs(h.status().recovery.baselinePpm - expected) < 1e-6);
+    assert.equal(h.status().recovery.refinementQualification.requestedStepPpm, 200);
+    assert.ok(Math.abs(h.status().recovery.refinementQualification.appliedStepPpm - (before - expected)) < 1e-6);
     h.playFor(160000, 10.25);
     assert(Math.abs(h.aud.playbackRate - (1 + expected / 1e6)) < 1e-12);
     assert.equal(h.status().recovery.reference, 10);
@@ -1510,7 +1514,7 @@ test('graduated refinement applies only at completion and caps the session offse
   }
   assert(Math.abs(h.status().recovery.learnedPpm + 300) < 1e-6);
   assert.equal(h.status().recovery.initialBaselinePpm, 0);
-  assert.equal(refinements.size, 3);
+  assert.equal(refinements.size, 2);
   // A same-station restart retains accepted learning, not a new 300ppm budget.
   await h.stop(); await h.run('streamPlay("http://localhost/stream", "same")'); h.playFor(2000, 10);
   assert(Math.abs(h.status().recovery.learnedPpm + 300) < 1e-6);

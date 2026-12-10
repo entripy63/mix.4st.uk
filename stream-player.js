@@ -309,7 +309,7 @@ const streamRateControl = (() => {
     // Rate-to-ppm conversion can move an exact tier by ~1e-10ppm. Round only
     // sub-microppm representation error, not meaningful measurement differences.
     const deficit = Math.round(-basis.remainingCorrectionPpm * 1e6) / 1e6;
-    result.requestedStepPpm = deficit > 150 ? 100 : deficit > 75 ? 50 : deficit > 25 ? 25 : 0;
+    result.requestedStepPpm = deficit > 300 ? 200 : deficit > 150 ? 100 : deficit > 75 ? 50 : deficit > 25 ? 25 : 0;
     return { ...result, reason: result.requestedStepPpm ? 'settled-deficit' : 'within-deadband-or-not-depleting' };
   }
   function buildingPhase(next, why) {

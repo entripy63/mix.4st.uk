@@ -587,8 +587,8 @@ m/p/t/f startup and opt-in elsewhere. It uses the shared four-hour amber estimat
 normalized to the normal learned baseline even during recovery, not the
 superseded pre-entry ten-minute amber direction veto.
 
-At recovery completion fresh, settled evidence can request 100/50/25ppm slower
-steps for deficits strictly above 150/75/25ppm. Qualification requires thirty
+At recovery completion fresh, settled evidence can request 200/100/50/25ppm slower
+steps for deficits strictly above 300/150/75/25ppm. Qualification requires thirty
 observed minutes, at least twenty-three supported minutes over a twenty-nine-minute
 envelope in the last thirty minutes, recent advancing updates and at most 50ppm
 spread. Five-minute checks during recovery retain at most one passing decision
@@ -605,7 +605,7 @@ upward learning or reload persistence; stability is not an accuracy guarantee.
 | --- | --- | --- |
 | Connection recovery | Qualified stalls, dense short waits or bounded HTTP/network failures; low reserve alone is insufficient. | Reconnect or replace the failing decoder within the existing budgets. |
 | Reserve recovery | Sustained low reserve during healthy, observable playback. | Temporarily slow consumption, then return to the captured nominal baseline. |
-| Experimental baseline refinement | A completed recovery entered with learning enabled and settled, normalized Remaining correction, with the bounded provisional exception above. | Decide once at completion: return 100/50/25ppm slower within authority limits, or complete without learning. |
+| Experimental baseline refinement | A completed recovery entered with learning enabled and settled, normalized Remaining correction, with the bounded provisional exception above. | Decide once at completion: return 200/100/50/25ppm slower within authority limits, or complete without learning. |
 
 **A faster intervention invalidates the slower path's unfinished evidence.** A
 wait, reconnect or decoder replacement breaks reserve persistence; unhealthy or

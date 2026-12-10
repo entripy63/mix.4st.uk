@@ -68,8 +68,8 @@ longer than its minimum ten minutes of within-section observations.
 Refinement normally decides once at recovery completion from fresh normalized
 Remaining correction: at least thirty observed minutes, twenty-three supported
 minutes across a twenty-nine-minute envelope in the last thirty minutes, fresh
-updates and at most 50ppm spread. Deficits strictly above 150/75/25ppm request
-100/50/25ppm steps within existing authority limits. During recovery, five-minute
+updates and at most 50ppm spread. Deficits strictly above 300/150/75/25ppm request
+200/100/50/25ppm steps within existing authority limits. During recovery, five-minute
 checks may retain a passing qualification for ten real minutes; only an unavailable
 completion estimate through an explicitly supported gap may use it. An available
 but failing estimate cannot be overridden. There is no delayed exit or catch-up.

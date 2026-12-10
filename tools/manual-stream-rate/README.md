@@ -314,12 +314,13 @@ seconds. The normal
 supported-duration/envelope requirements; unsupported interruptions and baseline changes clear
 support.
 Completion diagnostics now include continuity, section count and supported-gap
-count. Recovery entry/exit thresholds, graduated tiers and authority are unchanged.
+count. Recovery entry/exit thresholds and authority are unchanged.
 
 The current normalized deficit (negative Remaining correction) chooses the step:
-more than 150ppm requests −100ppm; more than 75ppm requests −50ppm; more than
-25ppm requests −25ppm; otherwise none. Exact 150/75/25ppm belong to the smaller
-step, with sub-microppm roundoff removed before comparison. Compare against the
+more than 300ppm requests −200ppm; more than 150ppm requests −100ppm; more than
+75ppm requests −50ppm; more than 25ppm requests −25ppm; otherwise none.
+Exact 300/150/75/25ppm belong to the smaller step, with sub-microppm roundoff
+removed before comparison. Compare against the
 baseline being returned to, not the temporarily slowed recovery rate or a
 second fixed 500ppm subtraction. Near-balanced/rising or unsettled evidence
 withholds refinement without delaying exit or scheduling catch-up. An unavailable
