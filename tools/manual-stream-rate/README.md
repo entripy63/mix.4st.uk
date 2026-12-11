@@ -138,23 +138,32 @@ Repeated enable calls retain the band; re-enabling a cancelled episode waits for
 station or reload discards the opt-in.
 
 The analyser continues normalizing actual rate history against the learned
-baseline. A successful enabled build can earn one refinement at handback, after
-withdrawal reaches its frozen baseline and ordinary recovery no longer needs
-the rate. It uses the existing thirty-minute observation/settling qualification
+baseline. Before successful withdrawal begins, the builder qualifies one
+provisional refinement and ramps directly towards that proposed baseline,
+avoiding a detour through its old baseline. Withdrawal-gain prediction uses the
+proposed destination too. The learned baseline stays frozen until withdrawal
+reaches that destination and ordinary recovery no longer needs the rate.
+It uses the existing thirty-minute observation/settling qualification
 and 200/100/50/25ppm graduation for remaining-correction magnitudes strictly above
 300/150/75/25ppm. Negative estimates add slowdown within the shared session/headroom
 limits. Positive estimates can remove existing slowdown, capped at normal speed;
 they cannot authorize faster-than-normal playback or move the initially captured
 negative-learning floor. Ordinary recovery refinement remains depletion-only.
-The normalized estimate excludes deliberate building growth. Builder completion
+The normalized estimate excludes deliberate building growth. Builder qualification
 also requires finite balance/remaining estimates and a non-future sample no more
 than 285 seconds old; it never borrows ordinary recovery's provisional-gap pass.
-Rejected evidence does not delay handback. Cancellation, episode expiry, opt-out
+Evidence invalidation during withdrawal discards the proposal and returns towards
+the unchanged baseline through the same bounded slew. A rejected proposal cannot
+be replaced with a new refinement during that withdrawal. Renewed building or
+ordinary-recovery takeover discards the old proposal; a subsequent successful
+return needs a new decision. Rejected evidence does not delay handback.
+Cancellation, episode expiry, opt-out
 and manual intervention grant no builder refinement. Assisted ordinary recovery
 does not apply another decision before builder handback.
 
-An accepted correction uses normal slew, not a rate jump. The existing refinement
-notification follows installation of the new target, and diagnostics distinguish
+Handback commits the proposed correction once, with no second rate ramp or jump.
+The existing refinement notification follows that commitment at the already
+reached target, and diagnostics distinguish
 `completionSource: "building"` from `"recovery"`, with `direction`, requested/applied
 step magnitudes, signed `baselineDeltaPpm` for accepted changes, resulting baseline
 and `normalSpeedLimited`. Accepted changes clear old surplus-release evidence;

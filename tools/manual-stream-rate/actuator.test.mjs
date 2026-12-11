@@ -140,21 +140,24 @@ test('successful early and emergency builds refine once at handback and promote 
   assert.equal(h.status().actual, .99);
   h.playFor(10000, 40, 40);
   assert.equal(h.status().recovery.building.phase, 'returning');
-  h.playFor(295000, 40, 40);
+  assert.equal(h.status().target, .9998, 'Withdraw directly towards the provisional refinement');
+  const withdrawalStart = h.writes.length;
+  h.playFor(150000, 40, 40);
   assert.equal(h.status().recovery.baselinePpm, 0, 'The withdrawal ramp cannot apply learning');
-  for (let i = 0; i < 15 && h.status().recovery.building.active; i++) h.playFor(1000, 40, 40);
+  for (let i = 0; i < 180 && h.status().recovery.building.active; i++) h.playFor(1000, 40, 40);
   const completed = h.status();
   assert.equal(completed.recovery.building.active, false);
   assert.ok(Math.abs(completed.recovery.baselinePpm + 200) < 1e-6);
   assert.equal(completed.target, .9998, 'The sampling callback must not restore the old baseline target');
-  assert.equal(completed.actual, 1, 'The handback decision changes the target, not the applied rate');
+  assert.equal(completed.actual, .9998, 'Handback already sits at the refined destination');
+  assert.ok(h.writes.slice(withdrawalStart).every(p => p.rate <= .9998), 'Never visit the old zero-ppm baseline');
   assert.equal(completed.recovery.reference, 10, 'Refinement cannot grant reserve-reference promotion');
   assert.equal(completed.recovery.refinementQualification.completionSource, 'building');
   assert.equal(completed.recovery.refinementQualification.decisionSource, 'fresh');
   assert.equal(h.run('window.refinements.length'), 1);
   assert.equal(h.run('window.refinements[0].target'), .9998, 'Notification observes the installed target');
   h.playFor(1000, 40, 40);
-  assert.ok(1 - h.status().actual <= 4.9e-6 + 1e-12, 'Use ordinary slew after builder ownership ends');
+  assert.equal(h.status().actual, .9998, 'Handback needs no second correction ramp');
   h.playFor(150000, 40, 40);
   assert.equal(h.status().actual, .9998);
   assert.equal(h.status().recovery.reference, 40);
@@ -174,7 +177,7 @@ test('successful early and emergency builds refine once at handback and promote 
   assert.equal(h.run('window.refinements.length'), 2);
 });
 
-test('builder handback releases slowdown once, with ordinary slew and fresh surplus support afterward', async () => {
+test('builder returns directly to a growth refinement, with fresh surplus support afterward', async () => {
   const h = await surplusHarness(180, -300);
   h.playFor(48 * HOUR + 350000, 10, 10);
   assert.equal(h.status().recovery.surplus.reason, 'insufficient-headroom');
@@ -186,14 +189,21 @@ test('builder handback releases slowdown once, with ordinary slew and fresh surp
   assert.ok(Math.abs(h.status().actual - .9897) < 1e-12);
   assert.ok(Math.abs(h.status().recovery.baselinePpm + 300) < 1e-6);
   h.playFor(10000, 40, 40);
-  h.playFor(295000, 40, 40);
+  assert.equal(h.status().target, .9998);
+  const withdrawalStart = h.writes.length;
+  h.playFor(150000, 40, 40);
   assert.ok(Math.abs(h.status().recovery.baselinePpm + 300) < 1e-6, 'No learning during withdrawal');
-  for (let i = 0; i < 15 && h.status().recovery.building.active; i++) h.playFor(1000, 40, 40);
+  for (let i = 0; i < 180 && h.status().recovery.building.active; i++) h.playFor(1000, 40, 40);
   const completed = h.status();
   assert.equal(completed.recovery.building.active, false);
   assert.ok(Math.abs(completed.recovery.baselinePpm + 200) < 1e-6);
   assert.equal(completed.target, .9998);
-  assert.equal(completed.actual, .9997, 'Install a target without jumping the applied rate');
+  assert.equal(completed.actual, .9998, 'Return to the proposed baseline before committing it');
+  const withdrawal = h.writes.slice(withdrawalStart);
+  assert.ok(withdrawal.every((p, i) => p.rate <= .9998 && (!i || p.rate >= withdrawal[i - 1].rate)),
+    'Growth refinement uses one uninterrupted upward ramp');
+  assert.ok(withdrawal.every((p, i) => !i || p.rate - withdrawal[i - 1].rate <= (p.now - withdrawal[i - 1].now) / 1000 / 30000 + 1e-12),
+    'Withdrawal retains the five-minute full-range slew limit');
   assert.equal(completed.recovery.reference, 10);
   const q = completed.recovery.refinementQualification;
   assert.equal(q.direction, 'increase');
@@ -202,7 +212,7 @@ test('builder handback releases slowdown once, with ordinary slew and fresh surp
   assert.equal(h.run('window.refinements.length'), 1);
   assert.equal(h.run('window.refinements[0].target'), .9998);
   h.playFor(1000, 40, 40);
-  assert.ok(h.status().actual > .9997 && h.status().actual - .9997 <= 4.9e-6 + 1e-12);
+  assert.equal(h.status().actual, .9998);
   h.playFor(150000, 40, 40);
   assert.equal(h.status().recovery.reference, 30, 'Promotion uses the configured target, not the latest reserve');
   h.playFor(HOUR, 400, 400);
@@ -278,7 +288,18 @@ test('cancelled builds cannot refine despite mature evidence in either direction
     const initial = remaining > 0 ? -300 : 0;
     const h = await buildingHarness(remaining, initial);
     h.playFor(305000, 10, 10);
-    if (command === 'episode-limit') h.playFor(7200000, 10, 10);
+    if (command === 'episode-limit') {
+      const untilExpiry = h.status().recovery.building.startedAt + 7200000 - h.run('performance.now()');
+      h.playFor(untilExpiry - 100000, 10, 10);
+    }
+    // These two commands deliberately require a settled applied rate; keep
+    // their existing cancellation coverage at the full builder slowdown.
+    if (!['recovery(true, { refine: false })', 'correct(0)'].includes(command)) {
+      h.playFor(10000, 40, 40);
+      assert.equal(h.status().recovery.building.phase, 'returning');
+      assert.notEqual(h.status().target, 1 + initial / 1e6, 'A refinement destination is already pending');
+    }
+    if (command === 'episode-limit') h.playFor(100000, 40, 40);
     else if (command === 'station') h.run('streamRateControl.selectStation("https://example.test/another")');
     else h.run(`streamRateControl.${command}`);
     h.playFor(350000, 40, 40);
@@ -290,6 +311,36 @@ test('cancelled builds cannot refine despite mature evidence in either direction
     }
     assert.equal(h.run('streamRateControl.report().events.some(e => e.type === "reserve-baseline-refined")'), false, command);
   }
+});
+
+test('withdrawal discards invalidated decisions and cannot acquire a late refinement', async () => {
+  for (const patch of ['{ available: false, supportedGap: true }', '{ nominalRate: NaN }',
+    '{ sampleMs: performance.now() - 285001 }', '{ sampleMs: performance.now() + 1 }',
+    '{ remainingCorrectionPpm: 180 }', '{ continuity: "new-section" }']) {
+    const h = await buildingHarness(-320, 0);
+    h.playFor(305000, 10, 10);
+    h.playFor(10000, 40, 40);
+    assert.equal(h.status().target, .9998);
+    h.run(`window.savedEstimate = reserveView.estimate;
+      reserveView.estimate = () => ({ ...window.savedEstimate('amber'), ...${patch} });`);
+    h.playFor(10000, 40, 40);
+    assert.equal(h.status().target, 1, patch);
+    h.run('reserveView.estimate = window.savedEstimate');
+    h.playFor(350000, 40, 40);
+    assert.equal(h.status().actual, 1, patch);
+    assert.equal(h.status().recovery.baselinePpm, 0, patch);
+    assert.equal(h.run('streamRateControl.report().events.some(e => e.type === "reserve-baseline-refined")'), false, patch);
+  }
+  const h = await buildingHarness(-320, 0);
+  h.playFor(305000, 10, 10);
+  h.playFor(10000, 40, 40);
+  assert.equal(h.status().target, .9998);
+  h.playFor(70000, 7, 7);
+  assert.equal(h.status().recovery.building.phase, 'building');
+  assert.equal(h.status().recovery.baselinePpm, 0, 'Restarted building cannot commit the old proposal');
+  h.playFor(350000, 40, 40);
+  assert.ok(Math.abs(h.status().recovery.baselinePpm + 200) < 1e-6);
+  assert.equal(h.run('streamRateControl.report().events.filter(e => e.type === "reserve-baseline-refined").length'), 1);
 });
 
 test('builder refinement shares cumulative learning and absolute headroom limits', async () => {

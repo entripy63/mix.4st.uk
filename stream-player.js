@@ -325,7 +325,7 @@ const streamRateControl = (() => {
     return { ...result, reason: result.requestedStepPpm
       ? increasing ? 'settled-surplus' : 'settled-deficit' : 'within-deadband-or-not-depleting' };
   }
-  function completeRefinement(now, completionSource) {
+  function refinementDecision(now, completionSource) {
     let qualification = { ...qualifyRefinement(now, completionSource === 'building'),
       decisionSource: 'fresh', completionSource, completionMs: now };
     if (completionSource === 'building') {
@@ -348,6 +348,12 @@ const streamRateControl = (() => {
     const next = increasing ? Math.min(1, recovery.baseline + qualification.requestedStepPpm / 1e6)
       : Math.max(recovery.initialBaseline - 300 / 1e6,
         1 - LIMIT + 25 / 1e6, recovery.baseline - qualification.requestedStepPpm / 1e6);
+    return { qualification, next };
+  }
+  function completeRefinement(now, completionSource, decision = refinementDecision(now, completionSource)) {
+    const { next } = decision;
+    const qualification = { ...decision.qualification, completionMs: now };
+    const increasing = qualification.direction === 'increase';
     const refined = qualification.requestedStepPpm > 0
       && (increasing ? next > recovery.baseline + 1e-12 : next < recovery.baseline - 1e-12);
     if (refined) {
@@ -379,6 +385,7 @@ const streamRateControl = (() => {
   function cancelBuilding(why) {
     const b = recovery.building;
     if (!b?.active) return;
+    b.returnDecision = null; b.returnRate = b.baselineRate;
     if (['disabled', 'episode-limit', 'refinement-disabled', 'manual-suspension',
       'manual-normal', 'manual-disable', 'manual-correction'].includes(why)) b.enabled = false;
     if (why === 'episode-limit') Object.assign(b, { expired: true, reachedTarget: false,
@@ -396,17 +403,22 @@ const streamRateControl = (() => {
   function finishBuilding(now) {
     const b = recovery.building;
     const eligible = recovery.enabled && recovery.refine && b.enabled && b.reachedTarget && recovery.mode === 'baseline';
-    // Qualify before handback clears settling evidence. The frozen builder
-    // baseline remains unchanged throughout building and withdrawal.
-    const refined = eligible && completeRefinement(now, 'building');
+    // Commit only the decision that supplied this completed withdrawal's destination.
+    const refined = eligible && b.returnDecision && completeRefinement(now, 'building', b.returnDecision);
     b.active = false; b.targetRate = eligible ? recovery.baseline : target;
     b.protect = b.enabled && b.reachedTarget;
     buildingPhase(b.enabled ? 'waiting' : 'suspended', b.reason);
     recovery.refinementPending = false;
     resetRecoveryObservation('building-handback');
-    if (!eligible) recovery.qualification = { reason: 'building-handback', applied: false };
+    if (!eligible || !b.returnDecision) recovery.qualification = { reason: 'building-handback', applied: false };
     log('reserve-building-handed-back');
     return refined;
+  }
+  function prepareBuildingReturn(now, decision = refinementDecision(now, 'building')) {
+    const b = recovery.building;
+    b.returnDecision = recovery.enabled && recovery.refine && b.enabled && recovery.mode === 'baseline'
+      ? decision : null;
+    b.returnRate = b.returnDecision?.next ?? b.baselineRate;
   }
   function sampleBuilding(now, reserve) {
     const b = recovery.building;
@@ -449,6 +461,7 @@ const streamRateControl = (() => {
       else if (b.enabled && b.phase !== 'building' && (!b.reachedTarget
         || b.emergencyPending != null && now - b.emergencyPending >= 60000)) {
         b.reachedTarget = false;
+        b.returnDecision = null; b.returnRate = b.baselineRate;
         b.targetRate = b.baselineRate - BUILD_LIMIT;
         buildingPhase('building', 'healthy-resumption');
       }
@@ -461,17 +474,26 @@ const streamRateControl = (() => {
       }
       if (b.phase === 'handover') return; // Hold useful slowdown until ordinary completion.
       if (b.phase === 'returning') {
+        if (b.returnDecision?.qualification.requestedStepPpm) {
+          const fresh = refinementDecision(now, 'building');
+          if (!['settled-deficit', 'settled-surplus', 'within-deadband-or-not-depleting'].includes(fresh.qualification.reason)) {
+            b.returnDecision = fresh; b.returnRate = b.baselineRate;
+          }
+        }
         // Low reserve pauses withdrawal immediately; persistence still owns entry.
-        b.targetRate = low ? Math.min(aud.playbackRate, b.baselineRate) : b.baselineRate;
-        if (!low && aud.playbackRate === b.baselineRate) return finishBuilding(now);
+        b.targetRate = low ? Math.min(aud.playbackRate, b.returnRate) : b.returnRate;
+        if (!low && aud.playbackRate === b.returnRate) return finishBuilding(now);
         return;
       }
       b.nominalRate = qualified ? basis.nominalRate : null;
-      const seconds = Math.abs(b.baselineRate - aud.playbackRate) / BUILD_SLEW;
-      b.returnGainSeconds = qualified ? Math.max(0, seconds * (b.nominalRate - (aud.playbackRate + b.baselineRate) / 2)) : 0;
+      const decision = refinementDecision(now, 'building');
+      const returnRate = recovery.mode === 'baseline' ? decision.next : b.baselineRate;
+      const seconds = Math.abs(returnRate - aud.playbackRate) / BUILD_SLEW;
+      b.returnGainSeconds = qualified ? Math.max(0, seconds * (b.nominalRate - (aud.playbackRate + returnRate) / 2)) : 0;
       if (reserve + b.returnGainSeconds >= b.targetSeconds && (observedLow === null || observedLow >= b.targetSeconds - 2)) {
+        prepareBuildingReturn(now, decision);
         b.reachedTarget = true;
-        b.targetRate = low ? aud.playbackRate : b.baselineRate;
+        b.targetRate = low ? aud.playbackRate : b.returnRate;
         buildingPhase('returning', 'target-approach');
       }
       return;
@@ -486,6 +508,7 @@ const streamRateControl = (() => {
     if (why) { b.reason = why; return; }
     Object.assign(b, { active: true, expired: false, earlyDone: true, reachedTarget: false, baselineRate: recovery.baseline,
       nominalRate: qualified ? basis.nominalRate : null, startedAt: now, returnGainSeconds: 0,
+      returnDecision: null, returnRate: recovery.baseline,
       targetRate: recovery.baseline - BUILD_LIMIT });
     recovery.refinementPending = false;
     recovery.qualification = { reason: 'building-assisted', applied: false };
@@ -680,12 +703,17 @@ const streamRateControl = (() => {
     }
     recovery.mode = recovery.mode === 'baseline' ? 'recovery' : 'baseline';
     if (recovery.building?.active) {
+      if (recovery.mode === 'recovery') {
+        recovery.building.returnDecision = null;
+        recovery.building.returnRate = recovery.building.baselineRate;
+      }
       if (recovery.building.expired) {
         recovery.building.targetRate = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6 : recovery.baseline;
       } else if (recovery.mode === 'recovery' && !recovery.building.enabled) cancelBuilding('reserve-recovery');
       else if (recovery.mode === 'baseline') {
         recovery.building.reachedTarget = true;
-        recovery.building.targetRate = recovery.building.baselineRate;
+        prepareBuildingReturn(now);
+        recovery.building.targetRate = recovery.building.returnRate;
         buildingPhase('returning', 'recovery-completed');
       }
     }
