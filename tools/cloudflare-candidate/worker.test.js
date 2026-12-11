@@ -17,11 +17,12 @@ const ipURL = 'http://93.184.216.34:8000/live?station=7';
 // and a server that can remain open after its response. Tests use only fetch().
 async function worker({ replies = [], nativeFetch, addresses = ['93.184.216.34'], timeout = 15000 } = {}) {
   const connections = [];
+  const logs = [];
   const context = vm.createContext({
     URL, Headers, Request, Response, ReadableStream, WritableStream, TextEncoder,
     TextDecoder, AbortController, AbortSignal, Uint8Array,
     IdentityTransformStream: TransformStream,
-    console: { log() {} }, clearTimeout,
+    console: { log(value) { logs.push(JSON.parse(value)); } }, clearTimeout,
     setTimeout: (fn, ms) => setTimeout(fn, ms === 15000 ? timeout : ms),
     fetch: nativeFetch || (async () => { throw new TypeError('HTTP parser rejected ICY'); })
   });
@@ -37,13 +38,16 @@ async function worker({ replies = [], nativeFetch, addresses = ['93.184.216.34']
       return {
         opened: reply.neverOpen ? new Promise(() => {}) : Promise.resolve({ remoteAddress: address.hostname }),
         closed: new Promise(() => {}),
-        writable: new WritableStream({ write(chunk) { connection.request += new TextDecoder().decode(chunk); } }),
+        writable: new WritableStream({ write(chunk) {
+          connection.request += new TextDecoder().decode(chunk);
+          if (reply.neverWrite) return new Promise(() => {});
+        } }),
         readable: new ReadableStream({
           start(c) { controller = c; },
           pull(c) {
             connection.reads++;
             if (index < chunks.length) c.enqueue(chunks[index++]);
-            else if (reply.fail) c.error(new Error('upstream disconnected'));
+            else if (reply.fail) c.error(reply.fail instanceof Error ? reply.fail : new Error('upstream disconnected'));
             else if (!reply.stayOpen) c.close();
           }
         }, { highWaterMark: 0 }),
@@ -64,7 +68,7 @@ async function worker({ replies = [], nativeFetch, addresses = ['93.184.216.34']
   await module.link(name => ({ 'cloudflare:sockets': sockets, 'node:dns/promises': dns, 'node:net': net })[name]);
   await module.evaluate();
   return {
-    connections,
+    connections, logs,
     request: request => module.namespace.default.fetch(request),
     fetch(target = ipURL, { headers = {}, signal, method = 'GET', icy = true } = {}) {
       const request = new Request(`https://candidate.example/?url=${encodeURIComponent(target)}${icy ? '&icy=1' : ''}`, {
@@ -276,4 +280,145 @@ test('bad or oversized headers and connection timeout fail closed; truncated bod
   await assert.rejects((await broken.fetch()).arrayBuffer(), /upstream disconnected/);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(broken.connections[0].closed, true);
+});
+
+test('v2 distinguishes DNS, opening, write and header deadline failures without logging paths', { skip: !permanent }, async () => {
+  for (const [stage, options] of [
+    ['resolving', { addresses: new Promise(() => {}) }],
+    ['resolved', { replies: [{ neverOpen: true }] }],
+    ['opened', { replies: [{ neverWrite: true }] }],
+    ['written', { replies: [{ text: '', stayOpen: true }] }]
+  ]) {
+    const app = await worker({ timeout: 20, ...options });
+    const target = stage === 'resolving' ? 'http://radio.example/private?token=SECRET' : ipURL;
+    assert.equal((await app.fetch(target)).status, 502);
+    const closes = app.logs.filter(log => log.event === 'tcp-close');
+    assert.equal(closes.length, 1);
+    assert.equal(closes[0].reason, 'header-timeout');
+    assert.equal(closes[0].stage, stage);
+    assert.ok(closes[0].elapsedMs >= 0);
+    assert.doesNotMatch(JSON.stringify(app.logs), /SECRET|private|station=7/);
+    if (stage !== 'resolving') assert.equal(app.connections[0].closed, true);
+  }
+});
+
+test('v2 logs fetch fallback and TCP milestones without changing delivered audio', { skip: !permanent }, async () => {
+  for (const status520 of [false, true]) {
+    const app = await worker({ nativeFetch: async () => {
+      if (status520) return new Response('error', { status: 520 });
+      throw Object.assign(new TypeError('failed http://user:password@radio.example/private?token=SECRET'), { code: 'ECONNRESET' });
+    }, replies: [{ text: 'ICY 200 OK\r\nContent-Length: 5\r\n\r\naudio' }] });
+    const response = await app.fetch('http://radio.example:8000/private?token=SECRET');
+    assert.equal(response.headers.get('x-proxy-transport'), 'tcp');
+    assert.equal(await response.text(), 'audio');
+    const fallback = app.logs.find(log => log.event === 'fetch-fallback');
+    assert.equal(fallback.reason, status520 ? 'status-520' : 'fetch-error');
+    if (!status520) {
+      assert.equal(fallback.error.name, 'TypeError');
+      assert.equal(fallback.error.code, 'ECONNRESET');
+      assert.equal(fallback.error.message, '[redacted]');
+      assert.ok(fallback.timings['fetch-errorMs'] >= 0);
+    }
+    const end = app.logs.find(log => log.event === 'tcp-close');
+    assert.equal(end.reason, 'eof');
+    assert.equal(end.host, 'radio.example');
+    assert.equal(end.port, 8000);
+    assert.deepEqual(Object.keys(end.timings), ['resolvedMs', 'openedMs', 'writtenMs', 'headersMs', 'relayMs']);
+    const times = Object.values(end.timings);
+    assert.ok(times.every((time, i) => time >= 0 && (!i || time >= times[i - 1])));
+    assert.doesNotMatch(JSON.stringify(app.logs), /SECRET|password|private/);
+  }
+});
+
+test('v2 keeps native fetch failures and cancellation separate without exposing runtime strings', { skip: !permanent }, async () => {
+  for (const reason of ['timeout', 'abort', 'error']) {
+    const controller = new AbortController();
+    const app = await worker({ timeout: 20, nativeFetch: async (_, { signal }) => {
+      if (reason === 'error') throw Object.assign(new TypeError('SECRET '.repeat(1000)), { code: 'SECRET' });
+      if (reason === 'abort') controller.abort(new Error('caller SECRET'));
+      if (signal.aborted) throw signal.reason;
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    } });
+    const response = await app.fetch('https://radio.example/private?token=SECRET', { signal: controller.signal });
+    assert.equal(response.status, 502);
+    assert.equal(app.connections.length, 0);
+    assert.equal(app.logs.length, 1);
+    const failure = app.logs[0];
+    assert.equal(failure.event, 'proxy-error');
+    assert.equal(failure.transport, 'fetch');
+    assert.equal(failure.reason, reason === 'abort' ? 'client-abort' : 'request-error');
+    assert.ok(failure.timings['fetch-errorMs'] >= 0);
+    assert.equal(failure.error.message, reason === 'timeout' ? 'Upstream header timeout' : '[redacted]');
+    assert.doesNotMatch(JSON.stringify(app.logs), /SECRET|private/);
+  }
+  for (const type of ['audio/mpeg; token=SECRET', 'text/SECRET?token=SECRET', 'x'.repeat(2000)]) {
+    const app = await worker({ nativeFetch: async () => new Response('audio', { headers: { 'Content-Type': type } }) });
+    const response = await app.fetch('https://radio.example/live');
+    assert.equal(response.headers.get('content-type'), type);
+    assert.equal(await response.text(), 'audio');
+    assert.equal(app.logs[0].ct, type.startsWith('audio/') ? 'audio/mpeg' : '[redacted]');
+    assert.doesNotMatch(JSON.stringify(app.logs), /SECRET/);
+    assert.ok(JSON.stringify(app.logs).length < 500);
+  }
+});
+
+test('v2 reports original rejected status and final destination for both transports', { skip: !permanent }, async () => {
+  for (const tcp of [false, true]) {
+    for (const [status, type] of [[200, 'text/html'], [401, 'application/json'], [503, 'text/html']]) {
+      let requests = 0;
+      const app = await worker({ nativeFetch: async () => {
+        if (++requests === 1) return new Response(null, { status: 302,
+          headers: { Location: tcp ? 'http://93.184.216.34:8000/private?token=SECRET' : 'https://final.example/private?token=SECRET' } });
+        return new Response('unwanted', { status, headers: { 'Content-Type': type } });
+      }, replies: [{ stayOpen: true, text: `HTTP/1.0 ${status} Response\r\nContent-Type: ${type}\r\n\r\nunwanted` }] });
+      const response = await app.fetch('https://radio.example/start');
+      assert.equal(response.status, 415);
+      assert.equal(await response.text(), 'Unsupported content type');
+      const rejection = app.logs.find(log => log.event === 'proxy-reject');
+      assert.equal(rejection.host, tcp ? '93.184.216.34' : 'final.example');
+      assert.equal(rejection.port, tcp ? 8000 : 443);
+      assert.equal(rejection.transport, tcp ? 'tcp' : 'fetch');
+      assert.equal(rejection.upstreamStatus, status);
+      assert.equal(rejection.ct, type);
+      assert.equal(rejection.status, 415);
+      assert.doesNotMatch(JSON.stringify(app.logs), /SECRET|private/);
+      await new Promise(resolve => setImmediate(resolve));
+      if (tcp) assert.equal(app.connections[0].closed, true);
+    }
+  }
+});
+
+test('v2 logs a single TCP termination with bounded errors, independent of audio chunk count', { skip: !permanent }, async () => {
+  for (const finite of [false, true]) {
+    for (const end of ['eof', 'error', 'abort', 'cancel']) {
+      for (const count of [1, 50]) {
+        const failure = Object.assign(new Error('http://user:password@radio.example/private?token=SECRET'), { code: 'ECONNRESET' });
+        const app = await worker({ replies: [{
+          chunks: [encoder.encode(`ICY 200 OK\r\n${finite ? `Content-Length: ${count + (end === 'error' ? 1 : 0)}\r\n` : ''}\r\n`),
+            ...Array.from({ length: count }, () => new Uint8Array([255]))],
+          fail: end === 'error' ? failure : false, stayOpen: end === 'abort' || end === 'cancel'
+        }] });
+        const controller = new AbortController();
+        const response = await app.fetch(ipURL, { signal: controller.signal });
+        if (end === 'abort') {
+          controller.abort(failure);
+          await assert.rejects(response.arrayBuffer());
+        } else if (end === 'cancel') await response.body.cancel(failure);
+        else if (end === 'error') await assert.rejects(response.arrayBuffer());
+        else assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array(count).fill(255));
+        await new Promise(resolve => setImmediate(resolve));
+        const closes = app.logs.filter(log => log.event === 'tcp-close');
+        assert.equal(closes.length, 1);
+        assert.equal(closes[0].reason, end === 'error' ? (finite ? 'read-error' : 'pipe-ended')
+          : end === 'abort' ? 'client-abort' : end === 'cancel' ? (finite ? 'body-cancel' : 'pipe-ended') : 'eof');
+        if (end === 'error' || (!finite && end === 'cancel')) {
+          assert.equal(closes[0].error.message, '[redacted]');
+          assert.equal(closes[0].error.code, 'ECONNRESET');
+        }
+        assert.equal(app.logs.length, 2);
+        assert.doesNotMatch(JSON.stringify(app.logs), /SECRET|password|private/);
+        assert.equal(app.connections[0].closed, true);
+      }
+    }
+  }
 });

@@ -21,6 +21,31 @@ const EXPOSE = [
 
 class ForbiddenDestination extends Error {}
 
+// Error strings can contain destination URLs or caller-supplied cancellation
+// reasons. Keep known messages only; never copy arbitrary runtime text to logs.
+function errorDetails(error) {
+  const message = typeof error?.message === 'string' ? error.message : '';
+  const known = /^(Upstream header timeout|Client disconnected|The client has disconnected|The operation was aborted\.?|DNS resolution failed|Forbidden DNS destination|Forbidden address|Only HTTP\(S\) URLs without credentials are allowed|Upstream headers too large|Incomplete upstream headers|Invalid upstream HTTP\/ICY status|Invalid upstream header|Unsupported transfer encoding|Invalid chunk size|Truncated chunk|Invalid chunk terminator|Invalid content length|Truncated upstream body)$/;
+  return {
+    name: /^(Error|TypeError|RangeError|AbortError|TimeoutError|NetworkError|ForbiddenDestination)$/.test(error?.name)
+      ? error.name : 'Error',
+    code: typeof error?.code === 'number' && Number.isFinite(error.code) ? error.code
+      : /^E[A-Z0-9_]{1,39}$/.test(error?.code) ? error.code : undefined,
+    message: known.test(message) ? message : '[redacted]'
+  };
+}
+
+function milestone(diagnostic, stage, started) {
+  diagnostic.stage = stage;
+  diagnostic.timings[`${stage}Ms`] = Date.now() - started;
+}
+
+function loggedContentType(value) {
+  if (value === null) return null;
+  const type = value.split(';')[0].trim().toLowerCase();
+  return type.length <= 128 && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(type) ? type : '[redacted]';
+}
+
 function errorResponse(message, status) {
   return new Response(message, { status, headers: { 'Access-Control-Allow-Origin': '*' } });
 }
@@ -73,13 +98,20 @@ function contentType(value, target) {
   return types[target.pathname.split('.').pop().toLowerCase()] || value || 'application/octet-stream';
 }
 
-async function nativeRequest(target, headers, signal) {
+async function nativeRequest(target, headers, signal, diagnostic) {
+  const started = Date.now();
+  diagnostic.stage = 'fetch-started';
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(new Error('Upstream header timeout')), HEADER_TIMEOUT_MS);
   try {
-    return await fetch(target.href, {
+    const response = await fetch(target.href, {
       headers, redirect: 'manual', signal: AbortSignal.any([signal, timeout.signal])
     });
+    milestone(diagnostic, 'headers', started);
+    return response;
+  } catch (error) {
+    milestone(diagnostic, 'fetch-error', started);
+    throw error;
   } finally {
     clearTimeout(timer); // No duration limit once streaming starts.
   }
@@ -172,7 +204,7 @@ async function* socketBody(source, headers) {
   }
 }
 
-async function tcpRequest(target, headers, signal) {
+async function tcpRequest(target, headers, signal, diagnostic) {
   // Deadline covers DNS, opening the socket and reading headers, not playback.
   let rejectStopped;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; });
@@ -181,13 +213,15 @@ async function tcpRequest(target, headers, signal) {
   let closed = false;
   let bytes = 0;
   const started = Date.now();
-  const close = reason => {
+  diagnostic.stage = 'resolving';
+  const close = (reason, error) => {
     if (closed) return;
     closed = true;
     clearTimeout(timer);
     signal.removeEventListener('abort', abort);
     if (socket) void socket.close().catch(() => {});
-    console.log(JSON.stringify({ event: 'tcp-close', host: target.hostname, reason, bytes, elapsedMs: Date.now() - started }));
+    console.log(JSON.stringify({ event: 'tcp-close', ...diagnostic, reason, bytes,
+      elapsedMs: Date.now() - started, error: error === undefined ? undefined : errorDetails(error) }));
   };
   const abort = () => {
     rejectStopped(signal.reason || new Error('Client disconnected'));
@@ -202,11 +236,13 @@ async function tcpRequest(target, headers, signal) {
   try {
     signal.throwIfAborted();
     const address = await Promise.race([socketAddress(target), stopped]);
+    milestone(diagnostic, 'resolved', started);
     signal.throwIfAborted();
     socket = connect({ hostname: address, port: Number(target.port) || (target.protocol === 'https:' ? 443 : 80) },
       { secureTransport: target.protocol === 'https:' ? 'on' : 'off' });
     void socket.closed.catch(() => {});
     await Promise.race([socket.opened, stopped]);
+    milestone(diagnostic, 'opened', started);
     const writer = socket.writable.getWriter();
     const range = headers.get('range');
     await Promise.race([writer.write(new TextEncoder().encode(
@@ -215,6 +251,7 @@ async function tcpRequest(target, headers, signal) {
       'Accept-Encoding: identity\r\nConnection: close\r\n' + (range ? `Range: ${range}\r\n` : '') + '\r\n'
     )), stopped]);
     writer.releaseLock();
+    milestone(diagnostic, 'written', started);
     const source = new SocketReader(socket.readable.getReader());
     let budget = HEADER_LIMIT;
     const statusLine = await source.line(budget);
@@ -231,6 +268,7 @@ async function tcpRequest(target, headers, signal) {
       if (colon <= 0) throw new Error('Invalid upstream header');
       responseHeaders.append(line.slice(0, colon), line.slice(colon + 1).trim());
     }
+    milestone(diagnostic, 'headers', started);
     const transfer = responseHeaders.get('transfer-encoding');
     if (transfer && transfer.toLowerCase() !== 'chunked') throw new Error('Unsupported transfer encoding');
     if (transfer) responseHeaders.delete('content-length');
@@ -256,7 +294,8 @@ async function tcpRequest(target, headers, signal) {
       };
       // Do not await a live stream before returning its response. pipeTo
       // propagates downstream cancellation and upstream errors in both directions.
-      void pump().then(() => close('eof'), () => close('pipe-ended'));
+      milestone(diagnostic, 'relay', started);
+      void pump().then(() => close('eof'), error => close('pipe-ended', error));
       return new Response(relay.readable, { status, headers: responseHeaders });
     }
     const body = socketBody(source, responseHeaders);
@@ -272,7 +311,7 @@ async function tcpRequest(target, headers, signal) {
             controller.enqueue(value);
           }
         } catch (error) {
-          close('read-error');
+          close('read-error', error);
           controller.error(error);
         }
       },
@@ -281,9 +320,10 @@ async function tcpRequest(target, headers, signal) {
         void body.return().catch(() => {});
       }
     }, { highWaterMark: 0 });
+    milestone(diagnostic, 'relay', started);
     return new Response(stream, { status, headers: responseHeaders });
   } catch (error) {
-    close('request-error');
+    close('request-error', error);
     throw error;
   }
 }
@@ -321,25 +361,35 @@ export default {
       'Icy-MetaData': url.searchParams.get('icy') === '1' ? '1' : '0' });
     if (request.headers.has('range')) headers.set('Range', request.headers.get('range'));
     let target;
+    let diagnostic;
     try {
       target = checkedURL(url.searchParams.get('url'));
       for (let redirects = 0; redirects <= 5; redirects++) {
         request.signal.throwIfAborted();
         let response;
         let transport = isIP(target.hostname.replace(/^\[|\]$/g, '')) ? 'tcp' : 'fetch';
+        diagnostic = { host: target.hostname,
+          port: Number(target.port) || (target.protocol === 'https:' ? 443 : 80),
+          transport, timings: {} };
         if (transport === 'fetch') {
+          let fallbackError;
           try {
-            response = await nativeRequest(target, headers, request.signal);
+            response = await nativeRequest(target, headers, request.signal, diagnostic);
           } catch (error) {
             if (request.signal.aborted || target.protocol !== 'http:') throw error;
+            fallbackError = errorDetails(error);
           }
           // Legacy ICY produces a Cloudflare 520 response rather than throwing.
           if (target.protocol === 'http:' && (!response || response.status === 520)) {
+            console.log(JSON.stringify({ event: 'fetch-fallback', ...diagnostic,
+              reason: response ? 'status-520' : 'fetch-error', error: fallbackError,
+              status: response?.status }));
             await response?.body?.cancel();
             transport = 'tcp';
+            diagnostic = { ...diagnostic, transport, timings: {} };
           }
         }
-        if (transport === 'tcp') response = await tcpRequest(target, headers, request.signal);
+        if (transport === 'tcp') response = await tcpRequest(target, headers, request.signal, diagnostic);
 
         if ([301, 302, 303, 307, 308].includes(response.status) && response.headers.has('location')) {
           const location = response.headers.get('location');
@@ -349,6 +399,9 @@ export default {
         }
         const upstreamType = response.headers.get('content-type');
         if (BLOCKED_TYPES.includes(upstreamType?.split(';')[0].trim().toLowerCase())) {
+          console.log(JSON.stringify({ event: 'proxy-reject', ...diagnostic,
+            upstreamStatus: response.status, ct: loggedContentType(upstreamType),
+            status: 415, reason: 'unsupported-content-type' }));
           await response.body?.cancel();
           return errorResponse('Unsupported content type', 415);
         }
@@ -364,14 +417,15 @@ export default {
         resultHeaders.set('Access-Control-Expose-Headers', [...new Set([
           ...EXPOSE, ...[...resultHeaders.keys()].filter(key => key.startsWith('icy-') || key.startsWith('ice-'))
         ])].join(', '));
-        console.log(JSON.stringify({ event: 'proxy', host: target.hostname, status: response.status,
-          ct: upstreamType, transport, ip: request.headers.get('cf-connecting-ip') || 'unknown' }));
+        console.log(JSON.stringify({ event: 'proxy', ...diagnostic, status: response.status,
+          ct: loggedContentType(upstreamType) }));
         return new Response(response.body, { status: response.status, headers: resultHeaders });
       }
       return errorResponse('Too many redirects', 502);
     } catch (error) {
       const status = error instanceof ForbiddenDestination ? 403 : 502;
-      console.log(JSON.stringify({ event: 'proxy-error', host: target?.hostname, status, message: error.message }));
+      console.log(JSON.stringify({ event: 'proxy-error', ...diagnostic, host: diagnostic?.host || target?.hostname,
+        status, reason: request.signal.aborted ? 'client-abort' : 'request-error', error: errorDetails(error) }));
       return errorResponse(status === 403 ? 'Forbidden destination' : 'Upstream error', status);
     }
   }

@@ -14,12 +14,48 @@ Workers and Custom Domain attachments unchanged; the rollout history follows.
 | `wrangler.jsonc` | [stream-proxy-v2](https://stream-proxy-v2.round-bar-e93e.workers.dev/status) | Normal Cloudflare placement |
 | `wrangler-us.jsonc` | [stream-proxy-v2-us](https://stream-proxy-v2-us.round-bar-e93e.workers.dev/status) | `aws:us-east-1` placement hint |
 
-Both use this directory's independent `worker.js`. The source is copied from the
+Both use this directory's independent `worker.js`. The source was initially copied from the
 candidate with only the request policy and `/status` type changed. Socket/fetch
 transport, DNS/IP checks, redirect checks, content-type handling, native body
 relay, backpressure, cancellation and header deadline are unchanged. The
 candidate compatibility date/flags are deliberately retained so policy is the
-only runtime-behaviour change; this is not a library or compatibility upgrade.
+only request/transport behaviour change; this is not a library or compatibility upgrade.
+The additional local diagnostic logging below does not change that contract.
+
+## Bounded failure diagnostics
+
+The local source adds diagnostics for both permanent Workers; deployment is a
+separate approval. Candidate Worker source and all configurations are unchanged.
+
+- `proxy` and `tcp-close` include host, effective port, transport and the last
+  reached stage. TCP milestone times are elapsed milliseconds from that TCP
+  attempt's start: `resolvedMs`, `openedMs`, `writtenMs`, `headersMs`, `relayMs`.
+  A header timeout at `resolved` means socket opening had not completed; at
+  `written`, response headers had not completed. `resolving` means destination
+  resolution had not completed. No record is emitted at each milestone.
+- Native fetch records only header or failure elapsed time. It cannot expose
+  its internal DNS/socket stages. `fetch-fallback` preserves the reason for the
+  existing HTTP fetch-to-TCP fallback: exception or status 520. TCP timings start
+  afresh, not at the preceding fetch attempt's start.
+- `proxy-reject` records the original upstream status and MIME type before the
+  existing unsupported-content-type 415 and body cancellation. Redirects report
+  the destination that produced the final response, without paths or queries.
+- `tcp-close` retains the single-close guard and existing reasons, adding error
+  details for `read-error`, `request-error` and `pipe-ended`. Native `pipe-ended`
+  can mean upstream failure or downstream cancellation; it is not evidence of
+  which side initiated the failure. Explicit request aborts retain `client-abort`;
+  the checked body reader retains `body-cancel`; normal completion retains `eof`.
+- Error details retain recognised names, bounded error codes and an allowlist
+  of known messages. Other messages become `[redacted]`, because runtime and
+  cancellation text can contain URLs or secrets. Logged MIME types omit
+  parameters, reject malformed values and have a 128-character bound. Client
+  IP logging is removed. Audio and other response headers are never logged.
+
+Logs remain attached to Cloudflare's existing invocation/request IDs. There are
+no new response headers, IDs, per-chunk callbacks/logs, heartbeats, body inspection,
+requests, retry policies or timeout changes. Normal unbounded TCP audio still
+uses native piping. These records help locate failures but cannot retrospectively
+explain a failure that happened before this source was deployed.
 
 ## Request policy
 
@@ -55,11 +91,15 @@ STREAM_PROXY_VARIANT=v2 node --experimental-vm-modules --test tools/cloudflare-c
 npx eslint tools/cloudflare-candidate/*.js tools/cloudflare-v2/*.js
 ```
 
-Candidate: nine passing tests, one v2-only test skipped. V2: ten passing tests.
+Candidate: nine passing tests, six v2-only tests skipped. V2: fifteen passing tests.
 Coverage includes allowed apex/deep/uppercase origins, rejected lookalikes and
 HTTP origins, Referer fallback, HTTP requests with missing/spoofed forwarding
 headers, preflight/status, both transports, binary metadata, chunk framing,
 redirects, private destinations, cancellation, backpressure and header failures.
+V2 diagnostics additionally cover each TCP deadline stage, native-fetch timeout
+and cancellation, both fallback reasons, final-destination 415 attribution,
+single termination records, constant log volume as chunk count increases and
+privacy of errors/MIME values without changing the delivered response.
 
 These commands **compile locally without deployment**:
 
