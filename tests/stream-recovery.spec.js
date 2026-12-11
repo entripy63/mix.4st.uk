@@ -1229,7 +1229,7 @@ test.describe('limited patience app recovery', () => {
     await expect(page.getByRole('status').filter({ hasText: /Playback issues|Reconnecting|Buffering/ })).toHaveCount(0);
   });
 
-  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'provisional-retry', 'building', 'configured-building', 'refining-building', 'growing-building']) test(`reserve refinement uses settled normalized completion evidence: ${kind}`, async ({ page }) => {
+  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'provisional-retry', 'building', 'configured-building', 'refining-building', 'growing-building', 'expiring-building']) test(`reserve refinement uses settled normalized completion evidence: ${kind}`, async ({ page }) => {
     test.setTimeout(90000);
     const building = kind.endsWith('building');
     const targetSeconds = building && kind !== 'building' ? 40 : 30;
@@ -1294,6 +1294,9 @@ test.describe('limited patience app recovery', () => {
         // The replay's media clock advances at 1x. Produce a reserve slope
         // whose independently specified nominal balance is correct at any rate.
         amber += (1 + balance / 1e6) / aud.playbackRate - 1;
+        // Keep this policy replay low throughout expiry and withdrawal, so
+        // ordinary recovery cannot complete and mask an indefinite handover.
+        if (kind === 'expiring-building') amber = ms < 70000 ? 16 : 7;
         // Move these edges 90s earlier with the longer confirmation lag: one
         // remains unavailable at completion; the other has confirmed resumption.
         if (kind === 'boundary' && ms === 4010000 || kind === 'supported-step' && ms === 3810000) amber -= 3;
@@ -1341,6 +1344,29 @@ test.describe('limited patience app recovery', () => {
       expect(built.status.recovery.baselinePpm).toBeCloseTo(kind === 'growing-building' ? -300 : 0, 6);
       expect(built.status.recovery.refinementPending).toBe(false);
       expect(built.estimate.available, JSON.stringify(built.estimate)).toBe(false);
+      if (kind === 'expiring-building') {
+        await page.evaluate(() => reserveClock.advance(streamRateControl.status().recovery.building.startedAt
+          + 7200000 - reserveClock.performance.now() - 1000));
+        expect((await page.evaluate(() => streamRateControl.status())).recovery.building.enabled).toBe(true);
+        await page.evaluate(() => reserveClock.advance(6000));
+        const expired = await page.evaluate(() => streamRateControl.status());
+        expect(expired.recovery.building).toMatchObject({ expired: true, enabled: false,
+          active: true, phase: 'returning', reason: 'episode-limit', reachedTarget: false });
+        expect(expired.target).toBe(.9995);
+        expect(expired.actual).toBeLessThan(.991);
+        await page.evaluate(() => reserveClock.advance(310000));
+        const end = await page.evaluate(() => ({ status: streamRateControl.status(),
+          reports: builderRefinements, samePlayer: streamPlayer === buildingPlayer, sameSource: aud.currentSrc === buildingSource }));
+        expect(end.status.recovery.building).toMatchObject({ expired: true, enabled: false, active: false, reason: 'episode-limit' });
+        expect(end.status.recovery.mode).toBe('recovery');
+        expect(end.status.actual).toBe(.9995);
+        expect(end.status.recovery.baselinePpm).toBe(0);
+        expect(end.status.recovery.reference).toBeLessThan(40);
+        expect(end.status.recovery.refinementQualification.applied).toBe(false);
+        expect(end.samePlayer).toBe(true); expect(end.sameSource).toBe(true);
+        expect(end.reports).toHaveLength(0);
+        return;
+      }
       await page.evaluate(ms => reserveClock.advance(ms), kind === 'growing-building' ? 3600000
         : targetSeconds === 40 ? 3000000 : 2000000);
       const completed = await page.evaluate(() => streamRateControl.status());

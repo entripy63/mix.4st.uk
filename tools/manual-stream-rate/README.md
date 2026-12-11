@@ -95,7 +95,8 @@ overshoot rather than assuming balance. No buffered audio is discarded. With
 qualified balance, a balanced 10-to-30-second build takes about 38m20s including
 both ramps; starting at two seconds takes about 52 minutes. Underlying depletion
 and delayed callbacks extend these times. The target is a destination, not a cap.
-Higher targets can exceed the unchanged one-hour episode budget.
+The episode allowance is two hours from its original start, including interrupted
+time; larger targets and repeated reserve losses can still exhaust it.
 
 Building and withdrawal keep the learned baseline fixed and add no startup wait,
 fetch, decoder replacement or playback command. Low-reserve monitoring continues
@@ -117,11 +118,18 @@ observations and persistence must still qualify, but a two-second replacement
 buffer cannot lower the protected destination. Without this opt-in, ordinary
 source-scoped reference acquisition remains unchanged.
 
-Opt-out and a **sixty-minute episode limit** cancel further building and
-automatic retries without resetting the applied rate. Healthy playback withdraws
-through the same ramp, using recovery handover if necessary;
-it does not force speed-up while recovery still needs the slowdown. An absent
-programme clock freezes the ramp. Recognized same-station replacements retain
+Opt-out retains its existing recovery handover. A **two-hour episode limit**
+disables further building and automatic retries without resetting the applied
+rate. Expiry withdraws through the five-minute slew towards ordinary recovery's
+current required rate, or the learned baseline when recovery is inactive, even
+below the reserve entry threshold. Ordinary recovery starting or completing
+during withdrawal changes that destination without a detour through normal speed.
+The allowance bounds building; healthy withdrawal can add approximately five
+minutes, and interrupted or delayed callbacks can extend it. Expired episodes
+grant neither refinement nor higher-reference promotion. Status retains
+`expired: true`, `enabled: false` and reason `episode-limit`; explicit re-enabling
+after handback is required for another attempt. An absent programme clock freezes
+the ramp. Recognized same-station replacements retain
 the last applied correction through existing resumption; interruptions clear
 persistence and earn no ramp progression, but healthy resumption can continue an
 enabled build. Failed/stale/unstable estimates disable prediction, not measured

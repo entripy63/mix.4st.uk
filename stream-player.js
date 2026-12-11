@@ -250,7 +250,7 @@ const streamRateControl = (() => {
     channel.reason = null;
     const qualifies = allow && (recovery.mode === 'baseline'
       ? reserve < entryThreshold(channel.reference)
-      : reserve >= Math.max(completionThreshold(channel.reference), recovery.building?.active ? recovery.building.targetSeconds : 0));
+      : reserve >= Math.max(completionThreshold(channel.reference), recovery.building?.active && !recovery.building.expired ? recovery.building.targetSeconds : 0));
     if (!qualifies) { channel.pending = null; return false; }
     if (channel.pending === null) channel.pending = now;
     return now - channel.pending >= (recovery.mode === 'baseline' ? 300000 : 30000);
@@ -381,6 +381,14 @@ const streamRateControl = (() => {
     if (!b?.active) return;
     if (['disabled', 'episode-limit', 'refinement-disabled', 'manual-suspension',
       'manual-normal', 'manual-disable', 'manual-correction'].includes(why)) b.enabled = false;
+    if (why === 'episode-limit') Object.assign(b, { expired: true, reachedTarget: false,
+      protect: false, protectionPending: null, returnGainSeconds: 0 });
+    if (b.expired) {
+      b.targetRate = recovery.enabled && recovery.mode === 'recovery'
+        ? 1 + recovery.authority.targetPpm / 1e6 : b.baselineRate;
+      buildingPhase('returning', 'episode-limit');
+      return;
+    }
     if (recovery.mode !== 'recovery') b.targetRate = b.baselineRate;
     else if (b.phase !== 'handover') b.targetRate = Math.min(aud.playbackRate, rememberedRate, 1 + recovery.authority.targetPpm / 1e6);
     buildingPhase(recovery.mode === 'recovery' ? 'handover' : 'returning', why);
@@ -436,13 +444,20 @@ const streamRateControl = (() => {
     }
     if (b.active) {
       if (!recovery.refine) cancelBuilding('refinement-disabled');
-      else if (b.enabled && now - b.startedAt >= 3600000) cancelBuilding('episode-limit');
+      else if (b.enabled && now - b.startedAt >= 7200000) cancelBuilding('episode-limit');
       // Interruptions retain ownership, but earn no ramp or persistence credit.
       else if (b.enabled && b.phase !== 'building' && (!b.reachedTarget
         || b.emergencyPending != null && now - b.emergencyPending >= 60000)) {
         b.reachedTarget = false;
         b.targetRate = b.baselineRate - BUILD_LIMIT;
         buildingPhase('building', 'healthy-resumption');
+      }
+      if (b.expired) {
+        // Expiry relinquishes strong slowdown even below the reserve threshold.
+        // Follow ordinary recovery's live destination without visiting baseline.
+        b.targetRate = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6 : recovery.baseline;
+        if (aud.playbackRate === b.targetRate) return finishBuilding(now);
+        return;
       }
       if (b.phase === 'handover') return; // Hold useful slowdown until ordinary completion.
       if (b.phase === 'returning') {
@@ -469,7 +484,7 @@ const streamRateControl = (() => {
     if (!acquired) why ||= 'acquiring-reference';
     if (b.earlyDone && (b.emergencyPending == null || now - b.emergencyPending < 60000)) why ||= 'within-band';
     if (why) { b.reason = why; return; }
-    Object.assign(b, { active: true, earlyDone: true, reachedTarget: false, baselineRate: recovery.baseline,
+    Object.assign(b, { active: true, expired: false, earlyDone: true, reachedTarget: false, baselineRate: recovery.baseline,
       nominalRate: qualified ? basis.nominalRate : null, startedAt: now, returnGainSeconds: 0,
       targetRate: recovery.baseline - BUILD_LIMIT });
     recovery.refinementPending = false;
@@ -665,7 +680,9 @@ const streamRateControl = (() => {
     }
     recovery.mode = recovery.mode === 'baseline' ? 'recovery' : 'baseline';
     if (recovery.building?.active) {
-      if (recovery.mode === 'recovery' && !recovery.building.enabled) cancelBuilding('reserve-recovery');
+      if (recovery.building.expired) {
+        recovery.building.targetRate = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6 : recovery.baseline;
+      } else if (recovery.mode === 'recovery' && !recovery.building.enabled) cancelBuilding('reserve-recovery');
       else if (recovery.mode === 'baseline') {
         recovery.building.reachedTarget = true;
         recovery.building.targetRate = recovery.building.baselineRate;
