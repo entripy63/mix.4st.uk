@@ -172,6 +172,13 @@
         const skippedFrames = Number(later.match(/\d+/)[0]);
         if (skippedFrames <= 8192) Object.assign(details, { crcPath: 'later', skippedFrames });
       }
+      if (sync === 'frames') {
+        const overlap = messages.find(text => /^Found [1-9]\d* frames \((\d+\.\d{3}) seconds\) of overlapping audio data in new request\.$/.test(text));
+        if (overlap) {
+          const seconds = Number(overlap.match(/\((\d+\.\d{3}) seconds\)/)[1]);
+          if (seconds > 0 && seconds <= 300) details.overlapSeconds = seconds;
+        }
+      }
       mark('library:sync', details);
     }
   }

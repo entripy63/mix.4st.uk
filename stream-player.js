@@ -22,28 +22,36 @@ window.fetch = async function(...args) {
     if (requestSignal?.aborted || recoveryAllowed && !recoveryAllowed()) throw new DOMException('Recovery expired or cancelled', 'AbortError');
   };
   checkRecovery();
+  const requestId = attempt === undefined ? undefined : playbackDiagnostics.connectionRequest?.(attempt, args[0]);
+  const cancelled = () => playbackDiagnostics.connectionEvent?.(requestId, 'cancelled');
+  if (requestId !== undefined) requestSignal?.addEventListener('abort', cancelled, { once: true });
   if (attempt !== undefined) playbackDiagnostics.milestone('fetch-start', { attempt });
   const controller = attempt !== undefined && streamHeaderWait ? new AbortController() : null;
   let finishHeaderWait;
   if (controller) {
     const signal = args[1]?.signal ?? (args[0] instanceof Request ? args[0].signal : null);
     args[1] = { ...args[1], signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal };
-    finishHeaderWait = streamHeaderWait(controller, args[1].signal, attempt);
+    finishHeaderWait = streamHeaderWait(controller, args[1].signal, attempt, requestId);
   }
   let response;
   try {
     response = await _originalFetch.apply(this, args);
   } catch (error) {
+    requestSignal?.removeEventListener('abort', cancelled);
+    playbackDiagnostics.connectionEvent?.(requestId, error?.name === 'AbortError' ? 'cancelled' : 'network-error');
     if (attempt !== undefined) playbackDiagnostics.milestone('fetch-error', { attempt });
     throw error;
   } finally {
     finishHeaderWait?.();
   }
+  playbackDiagnostics.connectionEvent?.(requestId, 'headers', { status: response.status });
   try { checkRecovery(); } catch (error) {
+    playbackDiagnostics.connectionEvent?.(requestId, 'cancelled');
     response.body?.cancel().catch(() => {});
     throw error;
   }
   if (attempt !== undefined && response.status >= 400 && response.status <= 599) {
+    playbackDiagnostics.connectionEvent?.(requestId, 'http-error');
     playbackDiagnostics.problem('http-error', {
       attempt, category: 'http', httpStatus: response.status,
       source: args[0] instanceof Request ? args[0].url : String(args[0])
@@ -58,7 +66,7 @@ window.fetch = async function(...args) {
   // PLS/M3U playlists also use audio/* types, but their normal EOF must remain
   // readable by fetchPlaylist(), not become a synthetic stream failure.
   const isPlaylist = ct.includes('scpls') || ct.includes('mpegurl');
-  const arrivalRequest = attempt !== undefined && ct.startsWith('audio/') && !isPlaylist ? ++_arrivalRequest : undefined;
+  const arrivalRequest = attempt !== undefined && ct.startsWith('audio/') && !isPlaylist ? requestId ?? ++_arrivalRequest : undefined;
   if (arrivalRequest !== undefined) playbackDiagnostics.arrival?.('headers', { request: arrivalRequest, attempt });
   let headers = response.headers;
   let body = response.body;
@@ -93,7 +101,11 @@ window.fetch = async function(...args) {
         controller.enqueue(chunk);
       },
       // Finite responses and playlists must still finish normally.
-      flush() { if (failOnClose) throw new Error('network error'); },
+      flush() {
+        requestSignal?.removeEventListener('abort', cancelled);
+        playbackDiagnostics.connectionEvent?.(requestId, 'eof');
+        if (failOnClose) throw new Error('network error');
+      },
     }));
   }
   if (headers !== response.headers || body !== response.body) {
@@ -1076,7 +1088,10 @@ async function streamPlay(url, displayText) {
     episodeMs: performance.now() - episodeAt,
     remainingMs: Math.max(0, episodeAt + 120000 - performance.now())
   };
-  const beginEpisode = (now = performance.now()) => { episodeAt ??= now; };
+  const beginEpisode = (now = performance.now(), waiting = false) => {
+    episodeAt ??= now;
+    playbackDiagnostics.reconnectStart?.(attempt, waiting);
+  };
   const recoveryPending = () => replacing || libraryRecovery || replacementDeadline !== null || httpRecovery && !httpRecovery.resumed;
   const allowRecovery = (required = recoveryPending()) => {
     if (!ownsPlayback()) return false;
@@ -1154,6 +1169,7 @@ async function streamPlay(url, displayText) {
       onRetry: () => {
         playbackDiagnostics.milestone('retry', { attempt });
         if (!playerStopped && streamPlayer === player && ownsPlayback()) {
+          playbackDiagnostics.reconnectStart?.(attempt);
           if (episodeAt !== null && healthyAt === null) libraryRecovery = true;
           if (!allowRecovery()) return;
           streamRateControl.interrupt('retry');
@@ -1178,6 +1194,7 @@ async function streamPlay(url, displayText) {
         playerStopped = true;
         if (streamPlayer !== player || !ownsPlayback()) return;
         if (!replacing && !startupFallback && (!httpRecovery || httpRecovery.resumed)) {
+          playbackDiagnostics.reconnectFinish?.('stopped', attempt);
           clearInterval(streamRecoveryTimer); streamRecoveryTimer = null;
           streamRecoveryEvents?.abort(); streamRecoveryEvents = null;
         }
@@ -1240,7 +1257,7 @@ async function streamPlay(url, displayText) {
     streamHttpFailure = (status, requestAttempt) => {
       if (requestAttempt === attempt && !playerStopped && streamPlayer === player && ownsPlayback()) recoverHttp(player, status);
     };
-    streamHeaderWait = (controller, signal, requestAttempt) => {
+    streamHeaderWait = (controller, signal, requestAttempt, requestId) => {
       if (requestAttempt !== attempt || !played || playerStopped || streamPlayer !== player || !ownsPlayback()
           || signal.aborted || !(httpRecovery ? httpRecovery.urls.length : remainingProxyUrls().length)) return;
       const snapshot = recoverySnapshot();
@@ -1249,12 +1266,14 @@ async function streamPlay(url, displayText) {
       // Leave ten seconds for delivery/matching, then share the remainder
       // between two waits. Each request fixes its own bounded allowance.
       const timeoutMs = bufferSeconds === null ? 5000 : Math.max(5000, Math.min(10000, (bufferSeconds - 10) * 500));
+      playbackDiagnostics.connectionEvent?.(requestId, 'timeout', { timeoutMs, bufferSeconds });
       playbackDiagnostics.milestone('reconnect-header-wait', { attempt, timeoutMs, bufferSeconds, ...episodeDetails() });
       const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); };
       const timer = setTimeout(() => {
         finish();
         if (playerStopped || streamPlayer !== player || !ownsPlayback() || signal.aborted || !allowRecovery(true)) return;
         playbackDiagnostics.milestone('reconnect-header-timeout', { attempt, timeoutMs, bufferSeconds, ...episodeDetails() });
+        playbackDiagnostics.connectionEvent?.(requestId, 'header-timeout');
         controller.abort(new DOMException('Reconnection response headers timed out', 'AbortError'));
         recoverHttp(player, undefined, true);
       }, timeoutMs);
@@ -1268,11 +1287,13 @@ async function streamPlay(url, displayText) {
   };
 
   const stopRecovery = (reason, outcome) => {
+    playbackDiagnostics.reconnectFinish?.('stopped', attempt);
     playbackDiagnostics.milestone('patience-timeout', { attempt, ...recoveryDetails, ...episodeDetails(), outcome });
     playbackDiagnostics.problem(reason, { attempt, priority: 2, persistent: true, source: url });
     stopPlayback();
   };
   const stopHttpRecovery = (outcome, httpStatus = httpRecovery?.status ?? startupFallback?.status) => {
+    playbackDiagnostics.reconnectFinish?.('stopped', attempt);
     playbackDiagnostics.milestone('http-recovery-stopped', {
       attempt, httpStatus, retryCount: httpRecovery?.count ?? startupFallback?.count ?? 0,
       recoveryMs: httpRecovery ? performance.now() - httpRecovery.start
@@ -1438,7 +1459,7 @@ async function streamPlay(url, displayText) {
     if (!allowRecovery()) return;
     const now = performance.now(), { eligible, programme, reserve } = recoverySnapshot();
     if (event.type === 'waiting' && programme && started) {
-      beginEpisode(now);
+      beginEpisode(now, true);
       healthyAt = null;
       if (!eligible) libraryRecovery = true;
       playbackToast = streamStartupFeedback.show('Playback issues detected…');
@@ -1507,6 +1528,7 @@ async function streamPlay(url, displayText) {
         waitingAt = null;
       }
       if (aud.readyState >= 3) {
+        playbackDiagnostics.reconnectFinish?.('resumed', attempt);
         started = played = true;
         handover = null;
         if (startupFallback) {
@@ -1557,6 +1579,7 @@ async function streamPlay(url, displayText) {
 }
 
 async function streamStop(keepArmed = false) {
+  playbackDiagnostics.reconnectFinish?.('user-cancelled');
   streamGeneration++;
   streamHttpFailure = null;
   streamHeaderWait = null;

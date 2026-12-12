@@ -9,6 +9,37 @@ an installed collector or authorise replacing it in a listening tab. Use the
 [rollout handover](../../docs/ROLLOUT.md#hand-over-a-listener-only-at-the-agreed-pause)
 at the separately agreed start/reload; leave other sessions alone.
 
+## Reconnection timing summaries
+
+The app recorder includes a `reconnections` section in ordinary MR exports.
+It retains four episodes, each with eight requests, eight matching results and
+eight native waiting intervals, with explicit dropped counters. The existing
+128 KiB report ceiling and 24-hour expiry still apply. A request receives its
+numeric identity before fetch, so failure before headers remains visible.
+Each episode retains its own monotonic `timeOrigin`; reloads do not turn an
+unfinished episode into a success. Existing incident persistence also retains
+these summaries, while ordinary MR saves include them without collector changes.
+
+Requests record start, headers, first/last nonempty bytes and parsed frames,
+observed failure/cancellation and reason, reserve at start and the header timeout
+actually selected. `timeoutReason` is `reserve-based`, `reserve-unavailable` or
+`not-armed`; a null timeout means the existing header timer was not armed.
+`overlapRemainingMs` stays null with `overlapEvidence: "unknown"`: neither
+startup reserve nor a previous match establishes the next request's overlap
+budget. Cancelled requests cannot tell us when they would otherwise have replied.
+
+Episodes retain the last old-request delivery, minimum **observed** contiguous
+reserve, observed programme decoder changes, matching category/time and verified
+exact-frame overlap seconds (also added to RS sync markers). PCM/failed matches
+do not supply overlap duration. Matching, first verified buffer-extending append
+after matching/replacement, native waiting and advancing playback remain separate
+observations. Ambiguous request associations stay null, including append request
+identity because queued appends cannot be attributed safely. `waitingMs` totals
+closed observed intervals; an unfinished interval keeps a null end. Missing
+callbacks or scheduling gaps cannot prove uninterrupted playback. Progress hooks
+only update bounded in-memory numbers, never serialize reports or write storage
+per audio chunk. None of this changes timeouts or recovery decisions.
+
 ## Start once in each test tab
 
 1. Open DevTools → Console in the intended player tab. Paste the entire contents

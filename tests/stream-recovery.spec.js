@@ -1783,6 +1783,22 @@ test.describe('limited patience app recovery', () => {
     }
     expect(await page.evaluate(() => playbackDiagnostics.report().transitions
       .findLast(event => event.type === 'http-proxy-fallback'))).toMatchObject({ trigger: 'header-timeout', retryCount: 2 });
+    const episode = await page.evaluate(() => playbackDiagnostics.report().reconnections.episodes.at(-1));
+    expect(episode.outcome).toBe('resumed');
+    expect(episode.requests).toHaveLength(3);
+    expect(new Set(episode.requests.map(request => request.id)).size).toBe(3);
+    for (const request of episode.requests.slice(0, 2)) {
+      expect(request.outcome).toBe('header-timeout');
+      expect(request.headersMs).toBeUndefined();
+      expect(request.timeoutMs).toBe(5000);
+      expect(request.endMs - request.startMs).toBeGreaterThanOrEqual(4900);
+      expect(request.overlapRemainingMs).toBeNull();
+    }
+    const finalRequest = episode.requests.at(-1);
+    expect(finalRequest.headersMs).toBeGreaterThanOrEqual(finalRequest.startMs);
+    expect(finalRequest.firstBytesMs).toBeGreaterThanOrEqual(finalRequest.headersMs);
+    expect(finalRequest.firstFramesMs).toBeGreaterThanOrEqual(finalRequest.firstBytesMs);
+    expect(episode.endMs).toBeGreaterThanOrEqual(finalRequest.firstFramesMs);
     expect(await page.evaluate(() => aud.buffered.end(0) - aud.currentTime)).toBeLessThan(7);
     await expect.poll(() => page.evaluate(() => aud.playbackRate)).toBeCloseTo(.999975, 8);
     await page.locator('#playPauseBtn').click();

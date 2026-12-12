@@ -20,6 +20,115 @@ const playbackDiagnostics = (() => {
   let silentAt = null;
   let silenceEpisode = null;
 
+  // Sparse reconnection evidence. Progress hooks update numbers only; they must
+  // never snapshot, serialize or persist a report on the audio delivery path.
+  const connectionRequests = new Map(), reconnections = [];
+  let connectionSequence = 0, reconnectionSequence = 0, reconnection = null;
+  let lastAudioRequest = null, decoderSequence = 0, decoderSource = null;
+  let droppedReconnections = 0;
+  const connectionAge = episode => episode.timeOrigin === performance.timeOrigin
+    ? performance.now() - episode.startMs : Date.now() - Date.parse(episode.at);
+  function connectionReserve() {
+    if (aud.srcObject || !String(aud.currentSrc).startsWith('blob:') || !Number.isFinite(aud.currentTime)) return null;
+    const ranges = aud.buffered;
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) <= aud.currentTime && aud.currentTime <= ranges.end(i)) return ranges.end(i) - aud.currentTime;
+    }
+    return null;
+  }
+  function connectionRequest(attempt, input) {
+    if (attempt !== generation) return undefined;
+    let proxy = null;
+    try { proxy = new URL(input instanceof Request ? input.url : input, location.href).hostname.slice(0, 253); } catch { /* unknown */ }
+    const request = { id: ++connectionSequence, attempt, proxy, startMs: performance.now(),
+      reserveAtStart: connectionReserve(), timeoutMs: null, timeoutReason: 'not-armed',
+      overlapRemainingMs: null, overlapEvidence: 'unknown' };
+    connectionRequests.set(request.id, request);
+    if (connectionRequests.size > 8) connectionRequests.delete(connectionRequests.keys().next().value);
+    if (reconnection?.attempt === attempt) {
+      if (reconnection.requests.length === 8) { reconnection.requests.shift(); reconnection.droppedRequests++; }
+      reconnection.requests.push(request);
+    }
+    return request.id;
+  }
+  function connectionEvent(id, stage, detail = {}) {
+    const request = connectionRequests.get(id);
+    if (!request || request.attempt !== generation || request.endMs !== undefined) return;
+    const now = performance.now();
+    if (stage === 'headers') { request.headersMs ??= now; request.httpStatus = detail.status; }
+    if (stage === 'bytes' || stage === 'frames') {
+      if (!(detail.count > 0)) return;
+      const key = stage === 'bytes' ? 'BytesMs' : 'FramesMs';
+      request['first' + key] ??= now;
+      request['last' + key] = now;
+      lastAudioRequest = request;
+      if (reconnection?.oldRequestId === id) reconnection['lastOld' + key] = now;
+      return;
+    }
+    if (stage === 'timeout') {
+      request.timeoutMs = detail.timeoutMs;
+      request.reserveAtStart = Number.isFinite(detail.bufferSeconds) ? detail.bufferSeconds : null;
+      request.timeoutReason = request.reserveAtStart === null ? 'reserve-unavailable' : 'reserve-based';
+    }
+    if (['network-error', 'http-error', 'header-timeout', 'cancelled', 'body-error', 'eof'].includes(stage)) {
+      request.endMs = now; request.outcome = stage;
+    }
+  }
+  function reconnectStart(attempt = generation, waiting = false) {
+    if (attempt !== generation || !state.isStream || state.userPausedStream) return;
+    if (reconnection?.attempt === attempt) {
+      if (waiting) connectionWait('waiting');
+      return;
+    }
+    const now = performance.now();
+    while (reconnections.length && connectionAge(reconnections[0]) >= MAX_AGE) {
+      reconnections.shift(); droppedReconnections++;
+    }
+    if (reconnections.length === 4) { reconnections.shift(); droppedReconnections++; }
+    reconnection = { id: ++reconnectionSequence, attempt, at: new Date().toISOString(),
+      timeOrigin: performance.timeOrigin, startMs: now, endMs: null, outcome: 'unresolved',
+      oldRequestId: lastAudioRequest?.attempt === attempt ? lastAudioRequest.id : null,
+      lastOldBytesMs: lastAudioRequest?.attempt === attempt ? lastAudioRequest.lastBytesMs ?? null : null,
+      lastOldFramesMs: lastAudioRequest?.attempt === attempt ? lastAudioRequest.lastFramesMs ?? null : null,
+      requests: [], droppedRequests: 0, matches: [], droppedMatches: 0, waits: [], droppedWaits: 0,
+      waitingMs: 0, minimumReserve: null, decoderChanges: 0, firstAppend: null };
+    reconnections.push(reconnection);
+    connectionPosition();
+    if (waiting) connectionWait('waiting');
+  }
+  function connectionPosition() {
+    if (!reconnection || reconnection.attempt !== generation) return;
+    const source = aud.srcObject || aud.currentSrc;
+    if ((aud.srcObject || !aud.loop && String(source).startsWith('blob:')) && source !== decoderSource) {
+      if (decoderSource) reconnection.decoderChanges++;
+      decoderSource = source; decoderSequence++;
+    }
+    const reserve = connectionReserve();
+    if (reserve !== null) reconnection.minimumReserve = Math.min(reconnection.minimumReserve ?? Infinity, reserve);
+  }
+  function connectionWait(type) {
+    if (!reconnection || reconnection.attempt !== generation) return;
+    const now = performance.now(), previous = reconnection.waits.at(-1);
+    if (type === 'waiting' && previous?.endMs === null) return;
+    if (type === 'waiting') {
+      if (reconnection.waits.length === 8) { reconnection.waits.shift(); reconnection.droppedWaits++; }
+      reconnection.waits.push({ startMs: now, endMs: null });
+    } else if (previous?.endMs === null) {
+      previous.endMs = now;
+      reconnection.waitingMs += now - previous.startMs;
+    }
+  }
+  function reconnectFinish(outcome, attempt = generation) {
+    if (!reconnection || reconnection.attempt !== attempt || attempt !== generation) return;
+    connectionPosition(); connectionWait('end');
+    reconnection.endMs = performance.now(); reconnection.outcome = outcome;
+    // The successful request keeps streaming; freeze this episode's evidence
+    // rather than letting hours of later delivery rewrite its handover timing.
+    reconnection.requests = reconnection.requests.map(request => ({ ...request }));
+    reconnection = null;
+    persist();
+  }
+
   // Opt-in numeric pipeline evidence. Separate from the incident recorder:
   // high-frequency progress never persists storage or records audio/metadata.
   let arrivalState = null;
@@ -35,6 +144,7 @@ const playbackDiagnostics = (() => {
   }
 
   function arrival(stage, detail) {
+    if (stage === 'bytes' || stage === 'frames') connectionEvent(detail.request, stage, detail);
     if (!arrivalState || !['headers', 'bytes', 'read-start', 'read-end', 'read-error',
       'frames', 'append-start', 'append-return'].includes(stage)) return;
     const ms = performance.now();
@@ -81,16 +191,22 @@ const playbackDiagnostics = (() => {
   }
 
   function arrivalRead(reader, request) {
-    if (!arrivalState || !Number.isInteger(request)) return reader.read();
-    const capture = arrivalState;
-    arrival('read-start', { request });
-    return reader.read().then(result => {
-      if (arrivalState === capture) arrival('read-end', { request, count: result.value?.byteLength || 0, done: result.done });
+    // Observe the existing read, including failure, without changing its result
+    // or adding a read. With detailed capture off, return the original promise.
+    const capture = Number.isInteger(request) ? arrivalState : null;
+    if (capture) arrival('read-start', { request });
+    const pending = reader.read();
+    if (!capture && !connectionRequests.has(request)) return pending;
+    const observed = pending.then(result => {
+      if (result.done) connectionEvent(request, 'eof');
+      if (capture && arrivalState === capture) arrival('read-end', { request, count: result.value?.byteLength || 0, done: result.done });
       return result;
     }, error => {
-      if (arrivalState === capture) arrival('read-error', { request });
-      throw error;
+      connectionEvent(request, 'body-error');
+      if (capture && arrivalState === capture) arrival('read-error', { request });
+      if (capture) throw error;
     });
+    return capture ? observed : pending;
   }
 
   function arrivals() {
@@ -218,6 +334,21 @@ const playbackDiagnostics = (() => {
             const skippedFrames = Number(later.match(/\d+/)[0]);
             if (skippedFrames <= 8192) Object.assign(details, { crcPath: 'later', skippedFrames });
           }
+          if (details.sync === 'frames') {
+            const overlap = messages.find(message => /^Found [1-9]\d* frames \((\d+\.\d{3}) seconds\) of overlapping audio data in new request\.$/.test(message));
+            if (overlap) {
+              const seconds = Number(overlap.match(/\((\d+\.\d{3}) seconds\)/)[1]);
+              if (seconds > 0 && seconds <= 300) details.overlapSeconds = seconds;
+            }
+          }
+          if (details.sync && player === observedPlayer && attempt === generation && reconnection) {
+            const candidates = reconnection.requests.filter(request => request.endMs === undefined && request.firstFramesMs !== undefined);
+            if (reconnection.matches.length === 8) { reconnection.matches.shift(); reconnection.droppedMatches++; }
+            reconnection.matches.push({ ms: performance.now(), requestId: candidates.length === 1 ? candidates[0].id : null,
+              sync: details.sync, ...(details.overlapSeconds === undefined ? {} : { overlapSeconds: details.overlapSeconds }),
+              ...(details.confidence === undefined ? {} : { confidence: details.confidence }),
+              ...(details.crcPath ? { crcPath: details.crcPath, skippedFrames: details.skippedFrames } : {}) });
+          }
         }
         // State events fire before the library's state getter is updated;
         // their event type identifies the target state, not playback.libraryState.
@@ -292,6 +423,8 @@ const playbackDiagnostics = (() => {
         }),
       current: snapshot(),
       rateControl: typeof streamRateControl === 'undefined' ? null : streamRateControl.report(),
+      reconnections: { schema: 1, droppedEpisodes: droppedReconnections,
+        episodes: JSON.parse(JSON.stringify(reconnections.filter(episode => connectionAge(episode) < MAX_AGE))) },
       // Retain the existing primary field for older report consumers.
       incident: saved.find(item => item.attempt === attempt) || saved[saved.length - 1] || null,
       incidents: saved,
@@ -360,6 +493,12 @@ const playbackDiagnostics = (() => {
           removeEntry(saved, saved.findIndex((item, index) => index > 0 && item !== result.incident));
         }
         else if (result.rateControl?.events.length) trimRateEvent();
+        else if (result.reconnections.episodes.length) {
+          const before = byteLength(result.reconnections.droppedEpisodes);
+          removeEntry(result.reconnections.episodes);
+          result.reconnections.droppedEpisodes++;
+          bytes += byteLength(result.reconnections.droppedEpisodes) - before;
+        }
         else break;
       }
     }
@@ -462,7 +601,9 @@ const playbackDiagnostics = (() => {
   }
 
   function begin() {
+    reconnectFinish('user-cancelled');
     generation++;
+    lastAudioRequest = null; decoderSource = null;
     if (state.isStream) {
       startups.push({
         attempt: generation, at: new Date().toISOString(), clock: performance.now(),
@@ -480,6 +621,8 @@ const playbackDiagnostics = (() => {
     events.length = 0;
     actions.length = 0;
     transitions.length = 0;
+    reconnections.length = 0; reconnection = null; droppedReconnections = 0;
+    connectionRequests.clear(); lastAudioRequest = null; decoderSource = null;
     resetProgress();
     try { sessionStorage.removeItem(KEY); } catch { /* optional storage */ }
     window.dispatchEvent(new CustomEvent('playbackdiagnosticschange'));
@@ -502,6 +645,21 @@ const playbackDiagnostics = (() => {
       actions.push(...(saved.actions || []));
       transitions.push(...(saved.transitions || []).slice(-48));
       playerSequence = Math.max(0, ...transitions.map(item => item.playerId || 0));
+      // Keep each capture's own clock origin. A reload cannot prove the outcome
+      // of an unfinished reconnect, nor reconnect its request callbacks.
+      if (saved.reconnections?.schema === 1 && JSON.stringify(saved.reconnections).length <= 50000) {
+        droppedReconnections = saved.reconnections.droppedEpisodes || 0;
+        for (const episode of (saved.reconnections.episodes || []).slice(-4)) {
+          if (!Number.isFinite(episode.timeOrigin) || !Number.isFinite(episode.startMs)
+            || !(connectionAge(episode) >= 0 && connectionAge(episode) < MAX_AGE)
+            || !Array.isArray(episode.requests) || episode.requests.length > 8
+            || !Array.isArray(episode.matches) || episode.matches.length > 8
+            || !Array.isArray(episode.waits) || episode.waits.length > 8) continue;
+          reconnections.push(episode);
+          reconnectionSequence = Math.max(reconnectionSequence, episode.id);
+          connectionSequence = Math.max(connectionSequence, episode.oldRequestId || 0, ...episode.requests.map(request => request.id));
+        }
+      }
       // Keep actions taken after the fault when the page is reloaded.
       events.push(...saved.recent.slice(-60));
     } else sessionStorage.removeItem(KEY);
@@ -510,6 +668,9 @@ const playbackDiagnostics = (() => {
   ['play', 'playing', 'pause', 'waiting', 'stalled', 'ended', 'emptied',
     'loadedmetadata', 'seeking', 'seeked', 'error'].forEach(type => {
     aud.addEventListener(type, () => {
+      connectionPosition();
+      if (!aud.loop && String(aud.currentSrc).startsWith('blob:') && (type === 'waiting' || type === 'playing')) connectionWait(type);
+      if (state.userPausedStream || !state.isStream) reconnectFinish('user-cancelled');
       if (type === 'error') problem('media-error');
       record(type);
       // The stream library loops a silent startup clip, emitting constant seeks.
@@ -527,7 +688,19 @@ const playbackDiagnostics = (() => {
   document.getElementById('volumeSlider').addEventListener('change', () => record('volume'));
   window.addEventListener('pagehide', () => { endSilence(); persist(); });
 
+  aud.addEventListener('reserveappend', ({ detail }) => {
+    if (!reconnection || reconnection.firstAppend || detail.source !== aud.currentSrc || detail.completedEnd <= detail.end
+      || !Number.isFinite(detail.completedEnd) || !Number.isFinite(detail.end)
+      || !Number.isFinite(detail.completedMs)
+      || detail.completedMs < (reconnection.matches.at(-1)?.ms ?? reconnection.startMs)) return;
+    connectionPosition();
+    if (!reconnection.matches.length && !(reconnection.decoderChanges
+      && reconnection.requests.some(request => request.firstFramesMs !== undefined))) return;
+    reconnection.firstAppend ??= { ms: detail.completedMs, decoderId: decoderSequence, requestId: null };
+  });
+
   setInterval(() => {
+    connectionPosition();
     if (incidents.length && incidents.every(item => Date.now() - Date.parse(item.firstError?.at || item.at) >= MAX_AGE)) clear();
     const now = performance.now();
     const expected = state.isStream
@@ -560,6 +733,7 @@ const playbackDiagnostics = (() => {
   }, 5000);
 
   return { begin, problem, report, clear, milestone, watchStream, watchPlayer, requestAttempt,
+    connectionRequest, connectionEvent, reconnectStart, reconnectFinish,
     captureArrivals, arrivalProducer, arrival, arrivalRead, arrivals,
     get attempt() { return generation; } };
 })();

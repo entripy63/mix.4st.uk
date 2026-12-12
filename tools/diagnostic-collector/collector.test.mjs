@@ -271,15 +271,16 @@ test('recovery, pauses, rate/backend/source changes and scheduling gaps split st
   await s.api.start();
   const before = s.study().minutes[0].samples[0][5];
   s.libraryEvent('retrying');
-  s.libraryEvent('warn', ['Synchronized old and new request.']);
+  const overlap = 'Found 103 frames (2.731 seconds) of overlapping audio data in new request.';
+  s.libraryEvent('warn', ['Synchronized old and new request.', overlap]);
   const later = 'Later-frame CRC recovery skipped 48 incoming frames.';
   s.libraryEvent('warn', ['Synchronized old and new request.', later, 'private-warning']);
   for (const count of ['0', '8193', '-1', '8.5', '8 incoming frames. private']) {
     s.libraryEvent('warn', ['Synchronized old and new request.', `Later-frame CRC recovery skipped ${count} incoming frames.`]);
   }
   s.libraryEvent('warn', [later]); // An anchor alone is not successful recovery.
-  s.libraryEvent('warn', ['Synchronized old and new request with 98% confidence.', later]);
-  s.libraryEvent('warn', ['Unable to sync old and new request.', later]);
+  s.libraryEvent('warn', ['Synchronized old and new request with 98% confidence.', later, overlap]);
+  s.libraryEvent('warn', ['Unable to sync old and new request.', later, overlap]);
   s.ranges([[99, 100.008], [200, 500]]);
   s.mediaEvent('waiting');
   s.libraryEvent('warn', ['Unable to sync old and new request.', 'Buffer underrun after syncing for 2 seconds.', 'https://secret.invalid/?token=private']);
@@ -312,6 +313,7 @@ test('recovery, pauses, rate/backend/source changes and scheduling gaps split st
     assert.ok(events.some(event => event.type === type), type);
   }
   assert.equal(events.filter(event => event.sync === 'frames').length, 7);
+  assert.deepEqual(events.filter(event => event.overlapSeconds !== undefined).map(event => event.overlapSeconds), [2.731]);
   assert.deepEqual(events.filter(event => event.crcPath).map(({ sync, crcPath, skippedFrames }) => ({ sync, crcPath, skippedFrames })),
     [{ sync: 'frames', crcPath: 'later', skippedFrames: 48 }]);
   assert.ok(events.filter(event => event.crcPath !== 'later').every(event => !('skippedFrames' in event)));
