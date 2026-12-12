@@ -1616,3 +1616,156 @@ test('search estimulo mix playback falls back to remote mixes source', async ({ 
   expect(headAttempts[1]).toContain('stream-proxy.round-bar-e93e.workers.dev');
   expect(headAttempts[2]).toContain('https://m.4st.uk/moreDJs/estimulo/2011-10-20-estimulo.mp3');
 });
+
+test('direct-only playback preserves signed URLs and never falls back to a proxy', async ({ page }) => {
+  await page.route('https://station.example/**', route => route.fulfill({
+    status: 302, headers: {
+      Location: 'http://127.0.0.1:4173/__test__/mime-response', 'Access-Control-Allow-Origin': '*'
+    }
+  }));
+  await page.evaluate(() => {
+    const url = 'https://station.example/live.mp3?signature=unchanged';
+    setCurrentStream(url, 'Direct route', url, { mode: 'direct' });
+    playStream(url, 'Direct route', true);
+  });
+  await expect.poll(() => page.evaluate(() => streamPlayer?.url)).toBe('https://station.example/live.mp3?signature=unchanged');
+  expect(await page.evaluate(async () => {
+    try { await fetch(streamPlayer.url); return 'accepted insecure redirect'; }
+    catch (error) { return error.message; }
+  })).toMatch(/non-HTTPS/);
+  await page.evaluate(() => {
+    const error = new Error('502 received from station');
+    error.name = 'HTTP Response Error';
+    streamPlayer.options.onError('Failed', error);
+  });
+  await expect.poll(() => page.evaluate(() => state.userPausedStream)).toBe(true);
+  expect(await page.evaluate(() => playbackDiagnostics.report().transitions.some(event => event.type.includes('proxy-fallback')))).toBe(false);
+});
+
+for (const failure of ['network', 'http', 'headers', 'established']) {
+  test(`relay playback falls back to the original station after ${failure} failure`, async ({ page }) => {
+    await page.clock.install();
+    await page.evaluate(() => {
+      proxiesForNamed = proxiesForRawIP = ['https://first.example', 'https://second.example', 'https://home.example'];
+      lastResortProxies.add('https://home.example');
+      fetchPlaylist = async () => [{ url: 'http://station.example/original', title: 'Original' }];
+      setCurrentStream('https://relay.example/trial/a', 'Relay route', 'https://station.example/list.pls',
+        { mode: 'relay', url: 'https://relay.example/trial/a' });
+      playStream(state.streamUrl, 'Relay route', true);
+    });
+    await expect.poll(() => page.evaluate(() => streamPlayer?.url)).toBe('https://relay.example/trial/a');
+    if (failure === 'established') {
+      await page.evaluate(() => {
+        aud.src = 'blob:http://127.0.0.1/route-fixture';
+        Object.defineProperty(aud, 'currentSrc', { configurable: true, get: () => aud.src });
+        streamPlayer.state = 'playing';
+        streamPlayer.playbackMethod = 'mediasource';
+      });
+      await page.clock.runFor(1500);
+    }
+    if (failure === 'headers') {
+      await page.route('https://relay.example/**', () => {});
+      await page.evaluate(() => { fetch('https://relay.example/trial/a').catch(() => {}); });
+      await page.clock.runFor(5000);
+    } else await page.evaluate(failure => {
+      const error = new Error(failure === 'http' ? '503 received from relay' : 'network error');
+      if (failure === 'http') error.name = 'HTTP Response Error';
+      streamPlayer.options.onError('Failed', error);
+    }, failure);
+    await expect.poll(() => page.evaluate(() => streamPlayer?.url)).toBe('https://first.example?url=http%3A%2F%2Fstation.example%2Foriginal&icy=1');
+    expect(await page.evaluate(() => ({ route: state.streamRoute, source: state.streamM3u }))).toEqual({
+      route: { mode: 'relay', url: 'https://relay.example/trial/a' }, source: 'https://station.example/list.pls'
+    });
+    const fallback = await page.evaluate(() => playbackDiagnostics.report().transitions.find(event => event.type === 'route-fallback'));
+    expect(fallback).toMatchObject({ routeType: 'proxy', trigger: failure === 'http' ? 'http-error' : failure === 'headers' ? 'header-timeout' : 'network-error' });
+    // A second failed proxy continues the same sequence, not another relay attempt.
+    await page.evaluate(() => {
+      const error = new Error('502 received from proxy'); error.name = 'HTTP Response Error';
+      streamPlayer.options.onError('Failed', error);
+    });
+    await expect.poll(() => page.evaluate(() => streamPlayer?.url)).toBe('https://second.example?url=http%3A%2F%2Fstation.example%2Foriginal&icy=1');
+  });
+}
+
+for (const established of [false, true]) {
+  test(`relay fallback resolution cannot extend ${established ? 'recovery' : 'startup'} deadline or take over a newer station`, async ({ page }) => {
+    await page.clock.install();
+    await page.evaluate(() => {
+      fetchPlaylist = () => new Promise(resolve => { window.finishRoutePlaylist = resolve; });
+      setCurrentStream('https://relay.example/trial/a', 'Expiring relay', 'https://station.example/list.pls',
+        { mode: 'relay', url: 'https://relay.example/trial/a' });
+      playStream(state.streamUrl, 'Expiring relay', true);
+    });
+    await expect.poll(() => page.evaluate(() => streamPlayer?.url)).toBe('https://relay.example/trial/a');
+    if (established) {
+      await page.evaluate(() => {
+        aud.src = 'blob:http://127.0.0.1/route-fixture';
+        Object.defineProperty(aud, 'currentSrc', { configurable: true, get: () => aud.src });
+        streamPlayer.state = 'playing';
+        streamPlayer.playbackMethod = 'mediasource';
+      });
+      await page.clock.runFor(1500);
+    }
+    await page.clock.runFor(55000);
+    // Once the error occurs, no more programme audio is available to revive it.
+    await page.evaluate(() => {
+      const clock = aud.currentTime;
+      Object.defineProperty(aud, 'currentTime', { configurable: true, get: () => clock });
+    });
+    await page.evaluate(() => streamPlayer.options.onError('network error', new TypeError('Failed to fetch')));
+    await page.clock.runFor(established ? 61000 : 6000);
+    expect(await page.evaluate(() => state.userPausedStream)).toBe(true);
+    await page.evaluate(() => {
+      clearCurrentStream();
+      playStream('/__test__/new-stream.wav', 'New station', true);
+      finishRoutePlaylist([{ url: 'http://station.example/old' }]);
+    });
+    await expect.poll(() => page.evaluate(() => streamPlayer?.url)).toBe('/__test__/new-stream.wav');
+    expect(await page.evaluate(() => state.streamRoute)).toBeNull();
+  });
+}
+
+test('fresh preset fallback is played once while saved relay starts prefer the relay again', async ({ page }) => {
+  await page.evaluate(async () => {
+    proxiesForNamed = proxiesForRawIP = ['https://first.example'];
+    fetchPlaylist = async () => [{ url: 'http://station.example/original' }];
+    probeStream = async url => url.startsWith('https://first.example');
+    window._currentBrowsedPreset = { streams: [{ name: 'Relayed preset', m3u: 'https://station.example/list.pls',
+      route: { mode: 'relay', url: 'https://relay.example/trial/a' } }] };
+    await playPresetStream(0);
+  });
+  await expect.poll(() => page.evaluate(() => streamPlayer?.url)).toBe('https://first.example?url=http%3A%2F%2Fstation.example%2Foriginal&icy=1');
+  await page.evaluate(async () => {
+    playHistory.record();
+    await streamStop();
+    await resumeFromHistory(0);
+  });
+  await expect.poll(() => page.evaluate(() => streamPlayer?.url)).toBe('https://relay.example/trial/a');
+});
+
+test('stream collection import and export preserve routing tags', async ({ page }) => {
+  await page.evaluate(async () => {
+    probeStream = async () => true;
+    await addStreamsFromPreset({ streams: [
+      { name: 'Direct', m3u: 'https://station.example/direct.mp3', route: { mode: 'direct' } },
+      { name: 'Relay', m3u: 'http://station.example/original.mp3', route: { mode: 'relay', url: 'https://relay.example/trial/a' } }
+    ] });
+    await saveCollectionToFile();
+  });
+  await expect(page.locator('#collectionMetadataModal')).toBeVisible();
+  await page.locator('#metadataName').fill('Routing fixtures');
+  const downloaded = page.waitForEvent('download');
+  await page.locator('#collectionMetadataModal button', { hasText: 'Save' }).click();
+  const stream = await (await downloaded).createReadStream();
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  const collection = JSON.parse(Buffer.concat(chunks).toString());
+  expect(collection.streams.map(stream => stream.route)).toEqual([
+    { mode: 'direct' }, { mode: 'relay', url: 'https://relay.example/trial/a' }
+  ]);
+  await page.evaluate(() => { saveUserStreams([]); liveStreams = []; });
+  const chooser = page.waitForEvent('filechooser');
+  await page.evaluate(() => loadCollectionFromFile());
+  await (await chooser).setFiles({ name: 'routing.streams', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(collection)) });
+  await expect.poll(() => page.evaluate(() => getUserStreams().map(stream => stream.route))).toEqual(collection.streams.map(stream => stream.route));
+});

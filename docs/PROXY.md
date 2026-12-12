@@ -40,6 +40,54 @@ route and enforces the shared budgets; no proxy migration runs during healthy
 playback. See [bounded HTTP recovery](STREAM-RECOVERY.md#bounded-http-recovery)
 and [startup HTTP fallback](STREAM-RECOVERY.md#http-failure-before-programme-playback).
 
+### Per-station direct and relay routes
+
+A stream record in a preset or saved `.streams` collection can carry an optional
+`route` object. The original `m3u` remains the station's source URL:
+
+```json
+{
+  "name": "Direct station example",
+  "m3u": "https://station.example/listen.pls",
+  "route": { "mode": "direct" }
+}
+```
+
+Direct mode fetches the source playlist and probes its HTTPS entries without
+proxies. HTTP entries are skipped. The station must support browser CORS for
+playlist, audio and metadata requests, including any required preflight and
+exposed ICY headers. Failed direct access never falls back to a proxy; ordinary
+same-route playback recovery remains available. Playback URLs and signed query
+parameters are preserved, without the generic proxy's `icy=1` flag.
+
+```json
+{
+  "name": "Relayed station example",
+  "m3u": "http://station.example/listen.pls",
+  "route": { "mode": "relay", "url": "https://relay.example/jungletrain" }
+}
+```
+
+Relay mode probes the supplied HTTPS relay first. Only if it fails does resolution
+fetch the original source and try its normal proxy list. A relay HTTP/network
+failure or header timeout during playback also falls back to that original
+source, sharing the existing startup or established-recovery budget. The relay
+URL itself is never wrapped in a generic proxy. Fresh preset/search resolution
+does not retry a relay it just rejected; cached starts, reloads and history try
+the preferred relay again. Healthy proxy fallback playback stays on its working
+route until another failure or deliberate restart.
+
+An absent or null `route` preserves the existing proxy policy. Unknown modes,
+non-object settings, and HTTP, relative or credential-bearing direct-source/relay
+URLs are rejected. Route settings survive preset addition, collection export and
+import, current-stream restoration, and Play History. Search-index generation
+also preserves them. There is no route editor or automatic station tagging.
+
+These are local implementation capabilities, not confirmation of deployment or
+station compatibility. No presets have been retagged. In particular, the prepared
+`radio.4st.uk` trial remains stopped and restricted to its separately authorised
+client/origin; adding a route does not start the relay or widen that access.
+
 ### Original production architecture and trial history
 
 The descriptions below record the original fetch-only Cloudflare/Deno pipeline

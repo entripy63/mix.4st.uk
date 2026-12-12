@@ -262,12 +262,14 @@ async function playSearchStream(index) {
     historyRecord();
 
     const streamSource = item.m3u || item.url;
-    const resolvedUrl = await resolveStreamPlaybackUrl(streamSource);
+    let resolvedUrl;
+    try { resolvedUrl = await resolveStreamPlaybackUrl(streamSource, item.route); }
+    catch (error) { showToast(error.message); return; }
     if (enduranceProtection.blocked()) return;
     if (!resolvedUrl) return;
 
-    setCurrentStream(resolvedUrl, item.name, streamSource);
+    setCurrentStream(resolvedUrl, item.name, streamSource, item.route);
     beacon('stream-play', item.name, 'search');
-    playStream(resolvedUrl, item.name, true);
+    playStream(resolvedUrl, item.name, true, true);
   }
 }

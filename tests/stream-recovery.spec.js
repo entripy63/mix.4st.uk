@@ -1016,6 +1016,40 @@ test.describe('limited patience app recovery', () => {
     await page.mouse.click(1, 1);
   });
 
+  for (const mode of ['direct', 'relay']) {
+    test(`${mode} route decodes synthetic audio through the real player without proxy URL flags`, async ({ page }) => {
+      const requests = [];
+      const audio = await fs.readFile('tests/fixtures/recovery-128.mp3');
+      const chunks = [];
+      for (let offset = 0; offset < audio.length; offset += 16384) {
+        const chunk = audio.subarray(offset, offset + 16384);
+        chunks.push(chunk);
+        if (chunk.length === 16384) chunks.push(Buffer.from([0]));
+      }
+      await page.route('https://station.example/**', route => {
+        if (route.request().method() === 'OPTIONS') return route.fulfill({
+          status: 204, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' }
+        });
+        requests.push(route.request().url());
+        return route.fulfill({ contentType: 'audio/mpeg', body: Buffer.concat(chunks), headers: {
+          'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'icy-metaint', 'icy-metaint': '16384'
+        } });
+      });
+      await page.evaluate(mode => {
+        const url = 'https://station.example/fixture.mp3?signature=unchanged';
+        setCurrentStream(url, 'Synthetic route', mode === 'direct' ? url : 'http://original.invalid/live',
+          mode === 'direct' ? { mode } : { mode, url });
+        volume.mute();
+        playStream(url, 'Synthetic route', true);
+      }, mode);
+      await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 15000 }).toBeGreaterThan(.5);
+      expect(await page.evaluate(() => streamPlayer.playbackMethod)).toBe('mediasource');
+      expect(await page.evaluate(() => aud.buffered.end(0))).toBeGreaterThan(9.5);
+      expect(requests).toEqual(['https://station.example/fixture.mp3?signature=unchanged']);
+      await page.locator('#playPauseBtn').click();
+    });
+  }
+
   // Keep the real app/vendor and native MSE startup, then control only observed
   // media time/reserve and browser time to replay sparse multi-minute evidence.
   async function observePlayback(page, id, kind = 'patience', installClock = true) {

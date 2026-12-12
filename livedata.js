@@ -160,13 +160,48 @@ function getUserStreams() {
 }
 
 function saveUserStreams(streams) {
+  for (const stream of streams) validateStreamRoute(stream.route, stream.m3u);
   storage.set('userStreams', streams);
 }
 
-async function addUserStream(name, m3u, genre, website) {
+// Route policy is separate from the last successful URL, including in history.
+function validateStreamRoute(route, source) {
+  if (route == null) return null;
+  if (typeof route !== 'object' || Array.isArray(route) || !['direct', 'relay'].includes(route.mode)) {
+    throw new Error('Invalid stream route: expected direct or relay');
+  }
+  if (route.mode === 'direct') {
+    requireHttpsStreamUrl(source);
+    return { mode: 'direct' };
+  }
+  requireHttpsStreamUrl(route.url);
+  return { mode: 'relay', url: route.url };
+}
+
+function requireHttpsStreamUrl(url) {
+  let parsed;
+  try { parsed = new URL(url); } catch { /* Report the same actionable validation error below. */ }
+  if (!parsed || parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error('Stream route requires an absolute HTTPS URL without credentials');
+  }
+}
+
+function streamRequestUrl(url, route) {
+  if (route?.mode === 'direct' || url === route?.url) return url;
+  const current = new URL(url, window.location.href);
+  const configured = unwrapProxiedUrl(url) && proxiesForNamed.some(proxy => {
+    const candidate = new URL(proxy);
+    return candidate.origin === current.origin && candidate.pathname === current.pathname;
+  });
+  return configured ? url + (url.includes('?') ? '&icy=1' : '?icy=1') : url;
+}
+
+async function addUserStream(name, m3u, genre, website, route = null) {
   // Step 1: Update canonical source (userStreams)
   const streams = getUserStreams();
   const config = { name: name || null, m3u, genre, website: website || null };
+  const policy = validateStreamRoute(route, m3u);
+  if (policy) config.route = policy;
   streams.push(config);
   saveUserStreams(streams);
 
@@ -283,16 +318,18 @@ function parseM3U(text) {
   return entries;
 }
 
-async function fetchPlaylist(playlistUrl) {
+async function fetchPlaylist(playlistUrl, direct = false, allowed = () => true) {
   // Try each proxy in the raw IP list (all proxies that can handle any URL)
   // We use proxiesForRawIP because we don't know the stream IPs until after parsing
-  for (const proxy of proxiesForRawIP) {
+  for (const url of direct ? [playlistUrl] : proxiesForRawIP.map(proxy => `${proxy}?url=${encodeURIComponent(playlistUrl)}`)) {
+    if (!allowed()) return null;
     const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
     try {
-      const url = `${proxy}?url=${encodeURIComponent(playlistUrl)}`;
-      const timeout = setTimeout(() => controller.abort(), 5000);
       const resp = await fetch(url, { signal: controller.signal });
-      clearTimeout(timeout);
+      if (!allowed()) { controller.abort(); return null; }
+      if (direct && resp.url) requireHttpsStreamUrl(resp.url);
+      if (!resp.ok) { controller.abort(); continue; }
 
       const contentType = resp.headers.get('content-type') || '';
       const playlistFormats = ['scpls', 'mpegurl', 'vnd.apple.mpegurl', 'x-mpegurl'];
@@ -314,44 +351,69 @@ async function fetchPlaylist(playlistUrl) {
       return parseM3U(text);
     } catch (e) {
       controller.abort();
+      if (direct) throw e;
       // Try next proxy on failure
       continue;
+    } finally {
+      clearTimeout(timeout);
     }
   }
   // All proxies failed or none configured — unknown, try as direct stream
   return null;
 }
 
-async function resolveStreamPlaybackUrl(streamM3u) {
-  await loadProxyConfig();
-
+async function streamEntries(streamM3u, direct = false, allowed = () => true) {
   // Check if it's a direct audio file URL, not a playlist
   const audioExtensions = ['.mp3', '.aac', '.flac', '.wav', '.ogg', '.opus', '.m4a'];
-  const isDirectAudio = audioExtensions.some(ext => streamM3u.toLowerCase().endsWith(ext));
+  const path = new URL(streamM3u, window.location.href).pathname.toLowerCase();
+  const isDirectAudio = audioExtensions.some(ext => path.endsWith(ext));
 
   let entries;
   if (isDirectAudio) {
     entries = [{ url: streamM3u, title: null }];
   } else {
-    entries = await fetchPlaylist(streamM3u);
-    // Null (fetch/parse failure) and empty playlists both fall back to
-    // probing the original URL as a direct stream.
-    if (!entries || entries.length === 0) {
+    entries = await fetchPlaylist(streamM3u, direct, allowed);
+    // A valid empty playlist is distinct from an unknown/audio URL.
+    if (entries === null) {
       entries = [{ url: streamM3u, title: null }];
     }
   }
 
+  return entries;
+}
+
+// Used only after a relay failure: never wrap the failed relay in a proxy.
+async function relayFallbackUrls(source, allowed) {
+  const entries = await streamEntries(source, false, allowed);
+  return [...new Set(entries.flatMap(entry => getProxyUrls(entry.url)))];
+}
+
+async function probeStreamRoute(source, route = null, emptyFallback = false) {
+  route = validateStreamRoute(route, source);
+  await loadProxyConfig();
+  if (route?.mode === 'relay' && await probeStream(route.url)) return { url: route.url };
+  const direct = route?.mode === 'direct';
+  const entries = await streamEntries(source, direct);
+  if (emptyFallback && !entries.length) entries.push({ url: source });
+  const tried = new Set();
   for (const entry of entries) {
-    // Route to appropriate proxy, with fallback to proxyAll
-    const proxyUrls = getProxyUrls(entry.url);
-    for (const proxyUrl of proxyUrls) {
-      if (await probeStream(proxyUrl)) {
-        return proxyUrl;
+    if (tried.has(entry.url)) continue;
+    tried.add(entry.url);
+    if (direct) {
+      try { requireHttpsStreamUrl(entry.url); } catch { continue; }
+    }
+    for (const url of direct ? [entry.url] : getProxyUrls(entry.url)) {
+      if (await probeStream(url)) {
+        return { url, title: entry.title };
       }
     }
   }
 
   return null;
+}
+
+async function resolveStreamPlaybackUrl(streamM3u, route = null) {
+  return (await probeStreamRoute(streamM3u, route, true))?.url || null;
 }
 
 // ========== STREAM PROBING & ADDITION ==========
@@ -366,6 +428,15 @@ async function probeAndAddStream(config, initConfig = {}) {
     available: false,
     reason: null
   };
+  try {
+    const route = validateStreamRoute(config.route, config.m3u);
+    if (route) stream.route = route;
+  } catch (error) {
+    stream.reason = error.message;
+    liveStreams.push(stream);
+    window.onStreamAdded?.(initConfig);
+    return stream;
+  }
 
   // Skip probing if this stream is currently playing (single-stream-per-IP constraint)
   // Just mark it as available since it's clearly working
@@ -385,44 +456,18 @@ async function probeAndAddStream(config, initConfig = {}) {
     return stream;
   }
 
-  // Check if it's a direct audio file URL, not a playlist
-  const audioExtensions = ['.mp3', '.aac', '.flac', '.wav', '.ogg', '.opus', '.m4a'];
-  const isDirectAudio = audioExtensions.some(ext => config.m3u.toLowerCase().endsWith(ext));
-
-  let entries;
-  if (isDirectAudio) {
-    // Treat direct audio URL as single-entry list
-    entries = [{ url: config.m3u, title: null }];
-  } else {
-    // Parse as playlist
-    entries = await fetchPlaylist(config.m3u);
-    // null = not a playlist (or fetch failed), try URL as direct stream
-    // [] = valid playlist with zero entries, don't probe the playlist URL itself
-    if (entries === null) {
-      entries = [{ url: config.m3u, title: null }];
+  try {
+    const result = await probeStreamRoute(config.m3u, stream.route);
+    if (result) {
+      stream.url = result.url;
+      stream.playlistTitle = result.title;
+      stream.available = true;
     }
+  } catch (error) {
+    stream.reason = error.message;
   }
 
-  const triedUrls = new Set();
-  for (const entry of entries) {
-    let url = entry.url;
-    if (triedUrls.has(url)) continue;
-    triedUrls.add(url);
-
-    // Route to appropriate proxy, with fallback to proxyAll
-    const proxyUrls = getProxyUrls(url);
-    for (const proxyUrl of proxyUrls) {
-      if (await probeStream(proxyUrl)) {
-        stream.url = proxyUrl;
-        stream.playlistTitle = entry.title;
-        stream.available = true;
-        break;
-      }
-    }
-    if (stream.available) break;
-  }
-
-  if (!stream.available) {
+  if (!stream.available && !stream.reason) {
     stream.reason = `No working stream found (playlist: ${config.m3u})`;
   }
   // Track if name was resolved from playlist before setting fallback
@@ -505,7 +550,7 @@ async function loadDefaultStreamsOnFirstRun() {
       const preset = await response.json();
       if (preset.name && Array.isArray(preset.streams)) {
         for (const stream of preset.streams) {
-          await addUserStream(stream.name || null, stream.m3u, stream.genre || null, stream.website || null);
+          await addUserStream(stream.name || null, stream.m3u, stream.genre || null, stream.website || null, stream.route);
         }
       }
     } catch (e) {
@@ -536,11 +581,12 @@ async function restoreStreamPlayer() {
     const savedUrl = storage.get('streamUrl');
     const savedM3u = storage.get('streamM3u');
     const savedText = storage.get('streamDisplayText');
+    const savedRoute = validateStreamRoute(storage.getJSON('streamRoute', null), savedM3u);
 
     if (savedUrl && savedText) {
       let urlToPlay = savedUrl;
       // Repair a stored URL whose proxy has been removed from the config.
-      if (!isProxyCurrent(savedUrl)) {
+      if (!savedRoute && !isProxyCurrent(savedUrl)) {
         const fresh = await refreshProxiedUrl(savedUrl, savedM3u || null);
         if (!fresh) {
           showToast('Saved stream is no longer reachable');
@@ -549,7 +595,7 @@ async function restoreStreamPlayer() {
         urlToPlay = fresh;
       }
       state.isRestoring = true;
-      setCurrentStream(urlToPlay, savedText, savedM3u || null);
+      setCurrentStream(urlToPlay, savedText, savedM3u || null, savedRoute);
       const wasPlaying = storage.getBool('wasPlaying', false);
       playStream(urlToPlay, savedText, wasPlaying);
       // Keep isRestoring true until after playStream's async setup
@@ -560,6 +606,7 @@ async function restoreStreamPlayer() {
     }
   } catch (e) {
     console.error('Error restoring stream:', e);
+    showToast(e.message);
   }
   return false; // Did not restore
 }

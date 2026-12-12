@@ -78,7 +78,8 @@ def process_streams(streams_directory, all_streams):
                 'genre': stream.get('genre', ''),
                 'url': stream.get('m3u', ''),
                 'preset': preset_filename.replace('.streams', ''),
-                'presetLabel': preset_name
+                'presetLabel': preset_name,
+                **({'route': stream['route']} if 'route' in stream else {})
             })
             stream_count += 1
         

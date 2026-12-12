@@ -358,12 +358,13 @@ const playbackDiagnostics = (() => {
   }
 
   function milestone(phase, { attempt = generation, httpStatus, mediaType, bufferSeconds, starvationMs,
-    trigger, waitCount, waitingMs, windowMs, timeoutMs, retryCount, retryDelayMs, recoveryMs, episodeMs, remainingMs, outcome } = {}) {
+    trigger, routeType, waitCount, waitingMs, windowMs, timeoutMs, retryCount, retryDelayMs, recoveryMs, episodeMs, remainingMs, outcome } = {}) {
     if (['fetch-start', 'fetch-error', 'fetch-headers', 'fetch-first-byte'].includes(phase)) {
       transition(phase, { attempt, httpStatus });
     }
     const recovery = {
-      ...(['continuous', 'short-waits', 'repeated-waits', 'stalled-wait', 'header-timeout'].includes(trigger) ? { trigger } : {}),
+      ...(['continuous', 'short-waits', 'repeated-waits', 'stalled-wait', 'header-timeout', 'http-error', 'network-error'].includes(trigger) ? { trigger } : {}),
+      ...(['direct', 'relay', 'proxy'].includes(routeType) ? { routeType } : {}),
       ...(Number.isFinite(waitCount) ? { waitCount: Math.round(waitCount) } : {}),
       ...(Number.isFinite(waitingMs) ? { waitingMs: Math.round(waitingMs) } : {}),
       ...(Number.isFinite(windowMs) ? { windowMs: Math.round(windowMs) } : {}),
@@ -374,12 +375,13 @@ const playbackDiagnostics = (() => {
       ...(Number.isFinite(recoveryMs) ? { recoveryMs: Math.round(recoveryMs) } : {}),
       ...(Number.isFinite(episodeMs) ? { episodeMs: Math.round(episodeMs) } : {}),
       ...(Number.isFinite(remainingMs) ? { remainingMs: Math.round(remainingMs) } : {}),
-      ...(['not-started', 'deadline', 'episode-deadline', 'request-limit', 'restart-failed'].includes(outcome) ? { outcome } : {})
+      ...(['not-started', 'deadline', 'episode-deadline', 'request-limit', 'restart-failed', 'route-resolution-failed'].includes(outcome) ? { outcome } : {})
     };
     if (['patience-restart', 'patience-resumed', 'patience-timeout',
       'startup-proxy-fallback', 'startup-proxy-start', 'startup-proxy-resumed',
       'http-proxy-fallback', 'http-proxy-start', 'reconnect-header-wait', 'reconnect-header-timeout',
-      'http-retry-scheduled', 'http-retry-start', 'http-resumed', 'http-recovery-stopped'].includes(phase)) {
+      'http-retry-scheduled', 'http-retry-start', 'http-resumed', 'http-recovery-stopped',
+      'route-selected', 'route-fallback'].includes(phase)) {
       transition(phase, { attempt, httpStatus, ...recovery,
         ...(Number.isFinite(bufferSeconds) ? { bufferSeconds: Math.round(bufferSeconds * 1000) / 1000 } : {})
       });

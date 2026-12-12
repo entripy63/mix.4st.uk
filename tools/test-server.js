@@ -186,6 +186,7 @@ const server = http.createServer(async (req, res) => {
       const body = Buffer.from([0, 127, 128, 255]);
       res.writeHead(200, {
         'Content-Type': url.searchParams.get('type') || 'application/octet-stream',
+        'Access-Control-Allow-Origin': '*',
         'Content-Length': body.length,
         'Cache-Control': 'no-store'
       });

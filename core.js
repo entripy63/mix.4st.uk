@@ -376,13 +376,19 @@ const state = {
    isStream: false,         // Currently playing a stream (not a file)
    streamUrl: null,         // URL of current stream
    streamM3u: storage.get('streamM3u'), // Source playlist URL of current stream
+   streamRoute: null,       // Optional direct/relay policy, not the selected URL
    streamDisplayText: null  // Display text for current stream
    };
 
-function setCurrentStream(url, displayText, streamM3u = null) {
+function setCurrentStream(url, displayText, streamM3u = null, route = null) {
+  const policy = validateStreamRoute(route, streamM3u);
+  if (policy?.mode === 'direct') requireHttpsStreamUrl(url);
   streamRateControl.selectStation(url, streamM3u);
   state.isStream = true;
   state.streamUrl = url;
+  state.streamRoute = policy;
+  if (policy) storage.set('streamRoute', policy);
+  else storage.remove('streamRoute');
   state.streamDisplayText = displayText;
   storage.set('streamUrl', url);
   storage.set('streamDisplayText', displayText);
@@ -401,9 +407,11 @@ function clearCurrentStream() {
   state.isStream = false;
   state.streamUrl = null;
   state.streamM3u = null;
+  state.streamRoute = null;
   state.streamDisplayText = null;
   storage.remove('streamUrl');
   storage.remove('streamM3u');
+  storage.remove('streamRoute');
   storage.remove('streamDisplayText');
 }
 

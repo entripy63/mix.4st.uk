@@ -170,11 +170,11 @@ function resumeStream() {
 // which has built-in retry with exponential back-off and seamless audio buffering.
 
 // Start playing a stream via MSE
-function playStream(url, displayText, autoplay = false) {
+function playStream(url, displayText, autoplay = false, resolved = false) {
   if (enduranceProtection.blocked()) return;
   timeDisplay.title = safeDecodeURIComponent(url);
   state.userPausedStream = false;
-  setCurrentStream(url, displayText, state.streamM3u);
+  setCurrentStream(url, displayText, state.streamM3u, state.streamRoute);
   playbackDiagnostics.begin();
   
   // Update now playing display
@@ -192,7 +192,7 @@ function playStream(url, displayText, autoplay = false) {
 
   if (autoplay) {
     ensureAudioContext();
-    streamPlay(url, displayText);
+    streamPlay(url, displayText, resolved);
     declick.fadeIn();
     startVisualiser();
     startMeter();

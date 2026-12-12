@@ -151,7 +151,7 @@ function playLiveStream(index, source) {
   const name = stream.name || stream.m3u;
   const url = stream.url;
   
-  setCurrentStream(url, name, stream.m3u);
+  setCurrentStream(url, name, stream.m3u, stream.route);
   beacon('stream-play', name, source || 'streams');
   playStream(url, name, true);
   displayLiveStreams();
@@ -304,6 +304,12 @@ async function selectPreset(index) {
 
 // Add streams from a preset, skipping duplicates
 async function addStreamsFromPreset(preset) {
+     try {
+         for (const stream of preset.streams) validateStreamRoute(stream.route, stream.m3u);
+     } catch (error) {
+         showAlertDialog('Invalid Stream Route', error.message);
+         return;
+     }
      const currentStreams = getUserStreams();
      const existingM3Us = new Set(currentStreams.map(s => s.m3u));
      
@@ -317,7 +323,7 @@ async function addStreamsFromPreset(preset) {
          }
          
          // addUserStream will probe and add to liveStreams if initialized
-         await addUserStream(stream.name || null, stream.m3u, stream.genre || null, stream.website || null);
+         await addUserStream(stream.name || null, stream.m3u, stream.genre || null, stream.website || null, stream.route);
          added++;
          
          // Update display after each stream is added for progress feedback
@@ -418,10 +424,11 @@ async function playPresetStream(index) {
   const connectingToast = streamStartupFeedback.show('Connecting to stream…');
 
   // Resolve stream URL (probe without persisting to user streams).
-  let resolvedUrl;
+  let resolvedUrl, resolutionError;
   try {
-    resolvedUrl = await resolveStreamPlaybackUrl(stream.m3u);
-  } catch {
+    resolvedUrl = await resolveStreamPlaybackUrl(stream.m3u, stream.route);
+  } catch (error) {
+    resolutionError = error.message;
     resolvedUrl = null;
   }
   if (enduranceProtection.blocked()) {
@@ -433,14 +440,14 @@ async function playPresetStream(index) {
   streamStartupFeedback.clear(connectingToast);
 
   if (!resolvedUrl) {
-    showToast('Stream unavailable');
+    showToast(resolutionError || 'Stream unavailable');
     return;
   }
 
-  setCurrentStream(resolvedUrl, name, stream.m3u);
+  setCurrentStream(resolvedUrl, name, stream.m3u, stream.route);
   beacon('stream-play', name, 'browser');
 
-  playStream(resolvedUrl, name, true);
+  playStream(resolvedUrl, name, true, true);
 }
 
 async function addPresetStreamToUserStreams(index) {
@@ -448,13 +455,15 @@ async function addPresetStreamToUserStreams(index) {
   if (!preset || !preset.streams[index]) return;
 
   const stream = preset.streams[index];
+  try { validateStreamRoute(stream.route, stream.m3u); }
+  catch (error) { showAlertDialog('Invalid Stream Route', error.message); return; }
   const currentStreams = getUserStreams();
   if (currentStreams.some(s => s.m3u === stream.m3u)) {
     showToast('Stream already in user streams');
     return;
   }
 
-  await addUserStream(stream.name || null, stream.m3u, stream.genre || null, stream.website || null);
+  await addUserStream(stream.name || null, stream.m3u, stream.genre || null, stream.website || null, stream.route);
   switchMiddleTab('userStreams');
   showToast(`Added ${stream.name || 'stream'}`);
 }

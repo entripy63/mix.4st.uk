@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 
 // Verifies the stale-proxy detection and repair helpers in livedata.js.
 // Background: the Player current-stream and Play History persist fully-proxied
@@ -27,7 +28,8 @@ test.beforeEach(async ({ page }) => {
     });
   });
   await page.addInitScript(() => {
-    localStorage.clear();
+    if (!sessionStorage.getItem('routing-test-initialized')) localStorage.clear();
+    sessionStorage.setItem('routing-test-initialized', 'true');
     localStorage.setItem('streamsEverInitialized', 'true');
   });
   await page.goto('/player.html');
@@ -159,4 +161,96 @@ test('refreshStaleProxies redisplays when guard is true', async ({ page }) => {
   }, { dead: 'deleted-proxy.example', endpoint: ENDPOINT });
 
   expect(displayCalls).toBeGreaterThan(0);
+});
+
+test('direct routing resolves HTTPS playlists, skips HTTP and rejects audio without CORS', async ({ page }) => {
+  const audio = await readFile('tests/fixtures/recovery-128.mp3');
+  const requested = [];
+  await page.route('https://**/*', async route => {
+    const url = route.request().url();
+    requested.push(url);
+    if (url === 'https://station.example/list.pls') return route.fulfill({
+      contentType: 'audio/x-scpls', headers: { 'Access-Control-Allow-Origin': '*' },
+      body: '[playlist]\nFile1=http://station.example/insecure.mp3\nFile2=https://station.example/no-cors.mp3\nFile3=https://station.example/good.mp3?signature=keep'
+    });
+    if (url.startsWith('https://station.example/')) return route.fulfill({
+      contentType: 'audio/mpeg', body: audio,
+      // Playwright adds a permissive CORS header if it is absent entirely.
+      headers: { 'Access-Control-Allow-Origin': url.includes('/good.mp3') ? '*' : '' }
+    });
+    return route.abort();
+  });
+  expect(await page.evaluate(() => resolveStreamPlaybackUrl('https://station.example/list.pls', { mode: 'direct' })))
+    .toBe('https://station.example/good.mp3?signature=keep');
+  expect(requested).toEqual([
+    'https://station.example/list.pls', 'https://station.example/no-cors.mp3',
+    'https://station.example/good.mp3?signature=keep'
+  ]);
+  expect(await page.evaluate(() => resolveStreamPlaybackUrl('https://station.example/no-cors.mp3', { mode: 'direct' }))).toBeNull();
+  expect(requested.some(url => url.includes('proxy'))).toBe(false);
+});
+
+test('relay probing is lazy and falls back to proxies for the original playlist endpoint', async ({ page }) => {
+  await page.route('https://good-proxy.example/**', route => route.fulfill({
+    contentType: 'audio/x-scpls', headers: { 'Access-Control-Allow-Origin': '*' },
+    body: '[playlist]\nFile1=http://192.0.2.33:8000/original'
+  }));
+  const result = await page.evaluate(async () => {
+    const calls = [];
+    let relayWorks = true;
+    probeStream = async url => { calls.push(url); return relayWorks || url.startsWith('https://good-proxy.example'); };
+    const route = { mode: 'relay', url: 'https://relay.example/trial/a' };
+    const healthy = await resolveStreamPlaybackUrl('https://station.example/list.pls', route);
+    const healthyCalls = calls.splice(0);
+    relayWorks = false;
+    const fallback = await resolveStreamPlaybackUrl('https://station.example/list.pls', route);
+    return { healthy, healthyCalls, fallback, calls };
+  });
+  expect(result).toEqual({
+    healthy: 'https://relay.example/trial/a', healthyCalls: ['https://relay.example/trial/a'],
+    fallback: wrap('https://good-proxy.example', 'http://192.0.2.33:8000/original'),
+    calls: ['https://relay.example/trial/a', wrap('https://good-proxy.example', 'http://192.0.2.33:8000/original')]
+  });
+});
+
+test('invalid explicit routes are rejected before storage or probing', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    probeStream = async () => { throw new Error('Unexpected probe'); };
+    const rejected = [];
+    for (const [source, route] of [
+      ['https://station.example/live', { mode: 'automatic' }],
+      ['https://station.example/live', { mode: 'relay', url: '/relative' }],
+      ['https://station.example/live', { mode: 'relay', url: 'http://relay.example/live' }],
+      ['https://station.example/live', { mode: 'relay', url: 'https://user:secret@relay.example/live' }],
+      ['http://station.example/live', { mode: 'direct' }]
+    ]) {
+      try { await addUserStream('Bad', source, null, null, route); }
+      catch (error) { rejected.push(error.message); }
+    }
+    return { rejected, streams: getUserStreams() };
+  });
+  expect(result.rejected).toHaveLength(5);
+  expect(result.rejected.every(message => /route/i.test(message))).toBe(true);
+  expect(result.streams).toEqual([]);
+});
+
+test('route policies survive reload and history without stale-proxy repair', async ({ page }) => {
+  await page.evaluate(() => {
+    setCurrentStream('https://removed-proxy.example/?url=http%3A%2F%2Fstation.example%2Flive', 'Relayed',
+      'http://station.example/live', { mode: 'relay', url: 'https://relay.example/trial/a' });
+    storage.set('wasPlaying', false);
+    playHistory.record();
+  });
+  const requested = [];
+  await page.route('https://**/*', route => { requested.push(route.request().url()); return route.abort(); });
+  await page.reload();
+  await expect.poll(() => page.evaluate(() => state.streamRoute)).toEqual({ mode: 'relay', url: 'https://relay.example/trial/a' });
+  expect(await page.evaluate(() => state.streamM3u)).toBe('http://station.example/live');
+  expect(requested).toEqual([]);
+  expect(await page.evaluate(async () => {
+    clearCurrentStream();
+    playStream = () => {};
+    await resumeFromHistory(0);
+    return { route: state.streamRoute, source: state.streamM3u };
+  })).toEqual({ route: { mode: 'relay', url: 'https://relay.example/trial/a' }, source: 'http://station.example/live' });
 });

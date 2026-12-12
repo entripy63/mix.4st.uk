@@ -58,6 +58,7 @@ const playHistory = {
         type: 'stream',
         streamUrl: state.streamUrl,
         streamM3u: state.streamM3u || null,
+        ...(state.streamRoute ? { streamRoute: state.streamRoute } : {}),
         streamDisplayText: state.streamDisplayText || state.streamUrl,
         position: null,
         timestamp: Date.now()
@@ -106,7 +107,7 @@ const playHistory = {
   async refreshStaleProxies(config = {}) {
     await loadProxyConfig();
     for (const entry of this._entries) {
-      if (entry.type !== 'stream' || !entry.streamUrl) continue;
+      if (entry.type !== 'stream' || !entry.streamUrl || entry.streamRoute) continue;
       if (isProxyCurrent(entry.streamUrl)) continue;
       // Skip the currently-playing stream: re-probing it can trip
       // single-connection-per-IP servers and drop live playback.
@@ -207,8 +208,11 @@ async function resumeFromHistory(index) {
 
   if (entry.type === 'stream') {
     let url = entry.streamUrl;
+    let route;
+    try { route = validateStreamRoute(entry.streamRoute, entry.streamM3u); }
+    catch (error) { showToast(error.message); return; }
     // Repair a stored URL whose proxy has been removed from the config.
-    if (!isProxyCurrent(url)) {
+    if (!route && !isProxyCurrent(url)) {
       const fresh = await refreshProxiedUrl(url, entry.streamM3u || null);
       if (enduranceProtection.blocked()) return;
       if (!fresh) {
@@ -220,7 +224,7 @@ async function resumeFromHistory(index) {
       playHistory._save();
     }
     beacon('stream-play', entry.streamDisplayText, 'history');
-    setCurrentStream(url, entry.streamDisplayText, entry.streamM3u || null);
+    setCurrentStream(url, entry.streamDisplayText, entry.streamM3u || null, route);
     playStream(url, entry.streamDisplayText, true);
   } else {
     const mix = {

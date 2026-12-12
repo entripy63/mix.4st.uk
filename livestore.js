@@ -14,7 +14,8 @@ async function saveCollectionToFile() {
     name: stream.name,
     m3u: stream.m3u,
     genre: stream.genre || null,
-    website: stream.website || null
+    website: stream.website || null,
+    ...(stream.route ? { route: stream.route } : {})
   }));
   
   if (streams.length === 0) {
@@ -133,6 +134,7 @@ async function loadCollectionFromFile() {
       if (!data.streams || !Array.isArray(data.streams)) {
         throw new Error('Invalid collection format: missing "streams" array');
       }
+      for (const stream of data.streams) validateStreamRoute(stream.route, stream.m3u);
       
       // Preserve metadata from loaded file
       collectionMetadata = {
@@ -152,7 +154,7 @@ async function loadCollectionFromFile() {
           continue;
         }
         
-        await addUserStream(stream.name || null, stream.m3u, stream.genre || null, stream.website || null);
+        await addUserStream(stream.name || null, stream.m3u, stream.genre || null, stream.website || null, stream.route);
         added++;
       }
       
