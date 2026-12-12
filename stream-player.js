@@ -8,6 +8,7 @@ const _originalFetch = window.fetch;
 let _arrivalRequest = 0;
 let streamHttpFailure = null;
 let streamHeaderWait = null;
+let streamRequestWait = null;
 let streamRecoveryAllowed = null;
 let streamHttpRecovering = false;
 playbackDiagnostics.arrivalProducer?.('fetch', 1);
@@ -18,11 +19,16 @@ window.fetch = async function(...args) {
   // Capture the owner at request start: a late response must not act on a
   // replacement decoder, even when it belongs to the same listening attempt.
   const httpFailure = streamHttpFailure;
+  const requestWait = attempt !== undefined ? streamRequestWait : null;
   const recoveryAllowed = attempt !== undefined && attempt === playbackDiagnostics.attempt ? streamRecoveryAllowed : null;
   const checkRecovery = () => {
     if (requestSignal?.aborted || recoveryAllowed && !recoveryAllowed()) throw new DOMException('Recovery expired or cancelled', 'AbortError');
   };
   checkRecovery();
+  if (requestWait) {
+    await requestWait(requestSignal, attempt);
+    checkRecovery();
+  }
   const requestId = attempt === undefined ? undefined : playbackDiagnostics.connectionRequest?.(attempt, args[0]);
   const cancelled = () => playbackDiagnostics.connectionEvent?.(requestId, 'cancelled');
   if (requestId !== undefined) requestSignal?.addEventListener('abort', cancelled, { once: true });
@@ -1273,6 +1279,31 @@ async function streamPlay(url, displayText, resolved = false) {
     streamHttpFailure = (status, requestAttempt) => {
       if (requestAttempt === attempt && !playerStopped && streamPlayer === player && ownsPlayback()) recoverHttp(player, status);
     };
+    streamRequestWait = route?.mode === 'relay' ? async (signal, requestAttempt) => {
+      const pending = httpRecovery;
+      if (requestAttempt !== attempt || !pending?.retaining || pending.resumed) return;
+      // The library reports the first body error, but subsequent failures while
+      // retrying can go straight to another fetch. They spend the same budget.
+      if (pending.nextAt === null && pending.requestStarted) await recoverHttp(player);
+      if (!allowRecovery(true) || signal?.aborted) return;
+      if (pending.nextAt === null) { pending.requestStarted = true; return; }
+      // Let the library retry with its existing decoder, but do not issue the
+      // request before the app's backoff. Stop/selection aborts this wait too.
+      await new Promise(resolve => {
+        const finish = () => { clearTimeout(timer); signal?.removeEventListener('abort', finish); resolve(); };
+        const timer = setTimeout(finish, Math.max(0, pending.nextAt - performance.now()));
+        signal?.addEventListener('abort', finish, { once: true });
+        if (signal?.aborted) finish();
+      });
+      if (signal?.aborted || !ownsPlayback() || streamPlayer !== player || !allowRecovery(true)) return;
+      if (httpRecovery === pending && pending.nextAt !== null) {
+        pending.nextAt = null;
+        pending.requestStarted = true;
+        playbackDiagnostics.milestone('http-retry-start', {
+          attempt, retryCount: pending.count, recoveryMs: performance.now() - pending.start, ...episodeDetails()
+        });
+      }
+    } : null;
     streamHeaderWait = (controller, signal, requestAttempt, requestId) => {
       if (requestAttempt !== attempt || !played && !onRelay() || playerStopped || streamPlayer !== player || !ownsPlayback()
           || signal.aborted || !onRelay() && !(httpRecovery ? httpRecovery.urls.length : remainingProxyUrls().length)) return;
@@ -1322,6 +1353,9 @@ async function streamPlay(url, displayText, resolved = false) {
   };
   const recoverHttp = async (player, httpStatus, headerTimeout = false) => {
     if (replacing || resolvingRoute || !ownsPlayback() || streamPlayer !== player) return;
+    // Fetch observes HTTP headers before the library reports the same error.
+    // A retained retry must spend one allowance, not schedule twice.
+    if (httpRecovery?.retaining && httpRecovery.nextAt !== null) return;
     let now = performance.now();
     // Establish the deadline before resolving a failed relay's original playlist.
     // Re-entrant fetch/library error callbacks cannot launch another resolution.
@@ -1392,6 +1426,7 @@ async function streamPlay(url, displayText, resolved = false) {
     if (nextUrl) {
       httpRecovery.count++;
       httpRecovery.nextAt = null;
+      httpRecovery.requestStarted = false;
       streamHttpRecovering = true;
       playbackDiagnostics.milestone('http-proxy-fallback', {
         attempt, httpStatus, ...(headerTimeout ? { trigger: 'header-timeout' } : {}),
@@ -1408,6 +1443,11 @@ async function streamPlay(url, displayText, resolved = false) {
       attempt, httpStatus, retryCount: httpRecovery.count, retryDelayMs: delay, recoveryMs: now - httpRecovery.start,
       ...episodeDetails()
     });
+    if (route?.mode === 'relay' && recoverySnapshot().programme) {
+      httpRecovery.retaining = true;
+      handover = { player, ready: false };
+      return;
+    }
     // Abort the library's retry loop before it can make uncontrolled requests.
     // The existing watchdog owns the delay, cancellation and absolute deadline.
     replacePlayer(player, true, true);
@@ -1443,6 +1483,7 @@ async function streamPlay(url, displayText, resolved = false) {
     if (!allowRecovery(true)) return;
     replacing = true;
     handover = null;
+    if (httpRecovery) httpRecovery.retaining = false;
     playbackToast = streamStartupFeedback.show('Reconnecting…');
     resetShortWaits();
     if (typeof reserveView !== 'undefined') reserveView.interrupt('buffer-reset');
@@ -1544,7 +1585,7 @@ async function streamPlay(url, displayText, resolved = false) {
     lastTick = now;
     if (httpRecovery && !httpRecovery.resumed) {
       if (now >= httpRecovery.deadline) { stopHttpRecovery('deadline'); return; }
-      if (!replacing && httpRecovery.nextAt !== null && now >= httpRecovery.nextAt) {
+      if (!replacing && !httpRecovery.retaining && httpRecovery.nextAt !== null && now >= httpRecovery.nextAt) {
         httpRecovery.nextAt = null;
         playbackDiagnostics.milestone('http-retry-start', {
           attempt, retryCount: httpRecovery.count, recoveryMs: now - httpRecovery.start, ...episodeDetails()
@@ -1631,6 +1672,7 @@ async function streamStop(keepArmed = false) {
   streamGeneration++;
   streamHttpFailure = null;
   streamHeaderWait = null;
+  streamRequestWait = null;
   streamRecoveryAllowed = null;
   streamHttpRecovering = false;
   clearInterval(streamRecoveryTimer); streamRecoveryTimer = null;

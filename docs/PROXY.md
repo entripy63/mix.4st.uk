@@ -77,6 +77,15 @@ does not retry a relay it just rejected; cached starts, reloads and history try
 the preferred relay again. Healthy proxy fallback playback stays on its working
 route until another failure or deliberate restart.
 
+After established MSE relay playback, failed same-route fallback requests retain
+the current decoder instead of clearing buffered programme audio during backoff.
+The library retries through the app's existing spaced-request gate, five-request
+allowance and 60-second recovery deadline. Old audio advancing does not qualify
+the replacement as healthy. Endpoint matching and unmatched handover keep their
+existing behaviour; retained audio does not guarantee overlap or prevent a gap
+once reserve is exhausted. Stop, station selection and deadline expiry cancel
+pending waits and requests. Ordinary untagged and direct-route recovery is unchanged.
+
 An absent or null `route` preserves the existing proxy policy. Unknown modes,
 non-object settings, and HTTP, relative or credential-bearing direct-source/relay
 URLs are rejected. Route settings survive preset addition, collection export and

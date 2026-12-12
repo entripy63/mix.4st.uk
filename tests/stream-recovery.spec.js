@@ -93,6 +93,7 @@ test.beforeAll(async () => {
       res.setHeader('icy-metaint', '16384');
       res.setHeader('Access-Control-Expose-Headers', 'icy-metaint');
     }
+    let heldAudio = false;
     if (kind === 'http') {
       const session = previous || { requests: 0, closed: [], requestsAt: [], routes: [] };
       sessions.set(id, session);
@@ -102,6 +103,7 @@ test.beforeAll(async () => {
       session.routes.push(requestUrl.pathname);
       res.on('close', () => session.closed.push(request));
       const status = session.plan?.shift() ?? (url.searchParams.has('deny') ? 401 : 200);
+      heldAudio = status === 'held-audio';
       if (status === 'headers') return; // Connection that never supplies headers.
       if (status === 'network') {
         // Fail the body, not a replayable GET before headers: browsers may
@@ -134,11 +136,12 @@ test.beforeAll(async () => {
       session.feed = seconds => write(Buffer.concat(Array.from({ length: count(seconds) },
         () => data[1 + cursor++ % (data.length - 1)])));
       const flow = request > 1 && url.searchParams.get('flow') === 'true'
-        ? setInterval(() => session.feed(1), 1000) : null;
+        ? setInterval(() => { if (!heldAudio) session.feed(1); }, 1000) : null;
       session.endFlow = () => clearInterval(flow);
       res.on('close', () => { if (kind !== 'http') session.closed.push(request); clearInterval(flow); });
       const burst = Number(url.searchParams.get(request === 1 ? 'initial' : 'replacement') ?? 12);
-      if (burst) session.feed(burst);
+      if (heldAudio) session.release = () => { heldAudio = false; session.feed(burst); };
+      else if (burst) session.feed(burst);
       return;
     }
     if (!previous) {
@@ -1617,6 +1620,102 @@ test.describe('limited patience app recovery', () => {
       await page.locator('#playPauseBtn').click();
     });
   }
+
+  async function startRelayRecovery(page, id, overlap = 'frames', initial = 12) {
+    const endpoint = `${origin}/stream?id=${id}&kind=http&initial=${initial}&replacement=4&flow=true&overlap=${overlap}`;
+    await page.route('https://relay.example/**', route => route.fulfill({ status: 302,
+      headers: { Location: endpoint, 'Access-Control-Allow-Origin': '*' } }));
+    await page.evaluate(({ origin, endpoint }) => {
+      proxiesForNamed = proxiesForRawIP = [`${origin}/proxy-a`, `${origin}/proxy-b`];
+      lastResortProxies.clear();
+      fetchPlaylist = async () => [{ url: endpoint }];
+      const relay = 'https://relay.example/trial/a';
+      setCurrentStream(relay, 'Relay recovery fixture', 'https://station.invalid/list.pls',
+        { mode: 'relay', url: relay });
+      volume.mute();
+      playStream(relay, 'Relay recovery fixture', true);
+    }, { origin, endpoint });
+    await expect.poll(() => page.evaluate(() => aud.currentTime), { timeout: 15000 }).toBeGreaterThan(1);
+  }
+
+  for (const overlap of ['frames', 'none']) {
+    test(`relay fallback preserves buffered programme through failed requests with ${overlap} overlap`, async ({ page }) => {
+      test.setTimeout(45000);
+      const id = `${Date.now()}-app-relay-handover-${overlap}`;
+      await startRelayRecovery(page, id, overlap);
+      const before = await page.evaluate(() => ({ source: aud.currentSrc, clock: aud.currentTime }));
+      // A 404 and a 502 during relay fallback. Hold the next
+      // response so retaining the old audio is observable before matching starts.
+      sessions.get(id).plan = [404, 502, 'held-audio'];
+      await page.request.get(`${origin}/break?id=${id}`);
+      await expect.poll(() => sessions.get(id).requests, { timeout: 10000 }).toBe(4);
+      await page.waitForTimeout(1500);
+      expect(await page.evaluate(() => aud.currentSrc)).toBe(before.source);
+      expect(await page.evaluate(() => aud.currentTime)).toBeGreaterThan(before.clock + 1);
+      expect(await page.evaluate(() => aud.paused)).toBe(false);
+      expect(await page.evaluate(() => programmeWaits)).toEqual([]);
+      expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+        .some(e => e.type === 'http-resumed'))).toBe(false);
+      expect(sessions.get(id).requestsAt[2] - sessions.get(id).requestsAt[1]).toBeGreaterThanOrEqual(4900);
+      sessions.get(id).release();
+      await expect.poll(() => page.evaluate(() => playbackDiagnostics.report().transitions
+        .findLast(e => e.type === 'http-resumed')), { timeout: 20000 }).toBeTruthy();
+      if (overlap === 'frames') expect(await page.evaluate(() => aud.currentSrc)).toBe(before.source);
+      else expect(await page.evaluate(() => aud.currentSrc)).not.toBe(before.source);
+      // Without identical frames the existing matcher may use PCM correlation
+      // or decline the match. Either path must replace, not clear early.
+      expect(await page.evaluate(exact => playbackDiagnostics.report().transitions
+        .some(e => exact ? e.sync === 'frames' : ['pcm', 'failed'].includes(e.sync)), overlap === 'frames')).toBe(true);
+      await page.evaluate(() => streamStop());
+    });
+  }
+
+  for (const action of ['stop', 'selection', 'deadline']) {
+    test(`retained relay fallback cancels pending work on ${action}`, async ({ page }) => {
+      const id = `${Date.now()}-app-relay-cancel-${action}`;
+      await page.clock.install();
+      await startRelayRecovery(page, id);
+      if (action === 'deadline') sessions.get(id).plan = [404, 'body-prefix'];
+      else sessions.get(id).plan = [404];
+      await page.request.get(`${origin}/break?id=${id}`);
+      await expect.poll(() => sessions.get(id).requests, { timeout: 10000 }).toBe(action === 'deadline' ? 3 : 2);
+      if (action === 'stop') await page.evaluate(() => streamStop());
+      if (action === 'selection') {
+        const next = `${Date.now()}-app-new-station`;
+        await page.evaluate(url => {
+          clearCurrentStream();
+          playStream(url, 'New station', true);
+        }, `${origin}/stream?id=${next}&kind=http`);
+        await expect.poll(() => sessions.get(next)?.requests).toBe(1);
+      }
+      await page.clock.runFor(action === 'deadline' ? 61000 : 10000);
+      expect(sessions.get(id).requests).toBe(action === 'deadline' ? 3 : 2);
+      if (action === 'deadline') {
+        expect(await page.evaluate(() => state.userPausedStream)).toBe(true);
+        expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+          .findLast(e => e.type === 'http-recovery-stopped')?.outcome)).toBe('deadline');
+        await expect.poll(() => sessions.get(id).closed.includes(3)).toBe(true);
+      }
+      await page.evaluate(() => streamStop());
+    });
+  }
+
+  test('retained relay retries share the five-request limit across network and HTTP failures', async ({ page }) => {
+    test.setTimeout(65000);
+    const id = `${Date.now()}-app-relay-request-limit`;
+    await startRelayRecovery(page, id, 'frames', 60);
+    let requests = 0;
+    await page.route(url => url.origin === origin && url.pathname === '/proxy-a', route => {
+      if (++requests === 2) return route.abort('failed');
+      return route.continue();
+    });
+    sessions.get(id).plan = [404, 401, 401, 401];
+    await page.request.get(`${origin}/break?id=${id}`);
+    await expect.poll(() => page.evaluate(() => state.userPausedStream), { timeout: 60000 }).toBe(true);
+    expect(requests).toBe(5);
+    expect(await page.evaluate(() => playbackDiagnostics.report().transitions
+      .findLast(e => e.type === 'http-recovery-stopped'))).toMatchObject({ outcome: 'request-limit', retryCount: 5 });
+  });
 
   test('a new endpoint body failure during matching spends the existing HTTP retry budget', async ({ page }) => {
     test.setTimeout(30000);
