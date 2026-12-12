@@ -163,6 +163,14 @@ two-second reconnect buffer and correction-restoration path. Matching does not
 guarantee seamless playback, particularly with low PCM confidence or exhausted
 reserve. No matching thresholds change with this integration.
 
+Header-timeout fallback lets endpoint switching claim and cancel the old library
+request before cancelling that request's header-wait controller. Switching may
+yield while the library is retrying; cancelling first can otherwise escape as a
+terminal `AbortError` and pause still-buffered audio before the next proxy is
+requested. The delayed cancellation remains scoped to the old request and cannot
+cancel the new endpoint. Proxy order, timeout values and recovery budgets are
+unchanged; a later timeout or 502 still advances through ordinary proxies to home.
+
 The app still selects one route at a time, keeps home last, and owns the original
 request allowance and deadlines. Returning from `switchEndpoint` is not recovery
 success: the library must complete its handover and native programme time must

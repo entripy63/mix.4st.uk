@@ -1324,8 +1324,12 @@ async function streamPlay(url, displayText, resolved = false) {
         if (playerStopped || streamPlayer !== player || !ownsPlayback() || signal.aborted || !allowRecovery(true)) return;
         playbackDiagnostics.milestone('reconnect-header-timeout', { attempt, timeoutMs, bufferSeconds, ...episodeDetails() });
         playbackDiagnostics.connectionEvent?.(requestId, 'header-timeout');
-        controller.abort(new DOMException('Reconnection response headers timed out', 'AbortError'));
-        recoverHttp(player, undefined, true);
+        // Endpoint switching must claim the old request before it is cancelled.
+        // An AbortError escaping while still retrying terminates the library.
+        // This controller belongs only to the old wait, even after the switch.
+        recoverHttp(player, undefined, true).finally(() => {
+          controller.abort(new DOMException('Reconnection response headers timed out', 'AbortError'));
+        });
       }, timeoutMs);
       signal.addEventListener('abort', finish, { once: true });
       return finish;
@@ -1436,8 +1440,7 @@ async function streamPlay(url, displayText, resolved = false) {
         retryCount: httpRecovery.count, recoveryMs: now - httpRecovery.start,
         ...episodeDetails()
       });
-      switchProxy(player, nextUrl);
-      return;
+      return switchProxy(player, nextUrl);
     }
     const delay = httpRetryDelays[httpRecovery.count++];
     streamHttpRecovering = true;
