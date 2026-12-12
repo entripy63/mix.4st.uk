@@ -273,7 +273,7 @@ const streamRateControl = (() => {
     channel.reason = null;
     const qualifies = allow && (recovery.mode === 'baseline'
       ? reserve < entryThreshold(channel.reference)
-      : reserve >= Math.max(completionThreshold(channel.reference), recovery.building?.active && !recovery.building.expired ? recovery.building.targetSeconds : 0));
+      : reserve >= Math.max(completionThreshold(channel.reference), recovery.building?.active && !recovery.building.aborted ? recovery.building.targetSeconds : 0));
     if (!qualifies) { channel.pending = null; return false; }
     if (channel.pending === null) channel.pending = now;
     return now - channel.pending >= (recovery.mode === 'baseline' ? 300000 : 30000);
@@ -409,14 +409,16 @@ const streamRateControl = (() => {
     const b = recovery.building;
     if (!b?.active) return;
     b.returnDecision = null; b.returnRate = b.baselineRate;
-    if (['disabled', 'episode-limit', 'refinement-disabled', 'manual-suspension',
-      'manual-normal', 'manual-disable', 'manual-correction'].includes(why)) b.enabled = false;
-    if (why === 'episode-limit') Object.assign(b, { expired: true, reachedTarget: false,
-      protect: false, protectionPending: null, returnGainSeconds: 0 });
-    if (b.expired) {
+    // End this attempt without changing the user's persistent opt-in.
+    if (['refinement-disabled', 'manual-suspension',
+      'manual-normal', 'manual-disable', 'manual-correction'].includes(why)) {
+      Object.assign(b, { aborted: true, reachedTarget: false,
+        protect: false, protectionPending: null, returnGainSeconds: 0 });
+      buildingPhase('returning', why);
+    }
+    if (b.aborted) {
       b.targetRate = recovery.enabled && recovery.mode === 'recovery'
         ? 1 + recovery.authority.targetPpm / 1e6 : b.baselineRate;
-      buildingPhase('returning', 'episode-limit');
       return;
     }
     if (recovery.mode !== 'recovery') b.targetRate = b.baselineRate;
@@ -457,7 +459,7 @@ const streamRateControl = (() => {
     const observedLow = recovery.low.reserve;
     const acquired = recovery.reference !== null && recovery.referenceSource === source;
     const emergency = reserve < b.emergencyBelowSeconds || observedLow !== null && observedLow < b.emergencyBelowSeconds;
-    if (!b.enabled || !acquired || !emergency) b.emergencyPending = null;
+    if (!b.enabled || !recovery.refine || !acquired || !emergency) b.emergencyPending = null;
     else b.emergencyPending ??= now;
     if (b.enabled && b.protect && !b.active) {
       if (recovery.mode === 'baseline' && aud.playbackRate === recovery.baseline
@@ -479,17 +481,16 @@ const streamRateControl = (() => {
     }
     if (b.active) {
       if (!recovery.refine) cancelBuilding('refinement-disabled');
-      else if (b.enabled && now - b.startedAt >= 7200000) cancelBuilding('episode-limit');
       // Interruptions retain ownership, but earn no ramp or persistence credit.
-      else if (b.enabled && b.phase !== 'building' && (!b.reachedTarget
+      else if (!b.aborted && b.enabled && b.phase !== 'building' && (!b.reachedTarget
         || b.emergencyPending != null && now - b.emergencyPending >= 60000)) {
         b.reachedTarget = false;
         b.returnDecision = null; b.returnRate = b.baselineRate;
         b.targetRate = b.baselineRate - BUILD_LIMIT;
         buildingPhase('building', 'healthy-resumption');
       }
-      if (b.expired) {
-        // Expiry relinquishes strong slowdown even below the reserve threshold.
+      if (b.aborted) {
+        // Aborts relinquish strong slowdown even below the reserve threshold.
         // Follow ordinary recovery's live destination without visiting baseline.
         b.targetRate = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6 : recovery.baseline;
         if (aud.playbackRate === b.targetRate) return finishBuilding(now);
@@ -527,9 +528,9 @@ const streamRateControl = (() => {
       b.earlyDone = true; why ||= 'target-reached';
     }
     if (!acquired) why ||= 'acquiring-reference';
-    if (b.earlyDone && (b.emergencyPending == null || now - b.emergencyPending < 60000)) why ||= 'within-band';
+    if ((b.earlyDone || b.aborted) && (b.emergencyPending == null || now - b.emergencyPending < 60000)) why ||= 'within-band';
     if (why) { b.reason = why; return; }
-    Object.assign(b, { active: true, expired: false, earlyDone: true, reachedTarget: false, baselineRate: recovery.baseline,
+    Object.assign(b, { active: true, aborted: false, earlyDone: true, reachedTarget: false, baselineRate: recovery.baseline,
       nominalRate: qualified ? basis.nominalRate : null, startedAt: now, returnGainSeconds: 0,
       returnDecision: null, returnRate: recovery.baseline,
       targetRate: recovery.baseline - BUILD_LIMIT });
@@ -730,7 +731,7 @@ const streamRateControl = (() => {
         recovery.building.returnDecision = null;
         recovery.building.returnRate = recovery.building.baselineRate;
       }
-      if (recovery.building.expired) {
+      if (recovery.building.aborted) {
         recovery.building.targetRate = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6 : recovery.baseline;
       } else if (recovery.mode === 'recovery' && !recovery.building.enabled) cancelBuilding('reserve-recovery');
       else if (recovery.mode === 'baseline') {
@@ -929,6 +930,7 @@ const streamRateControl = (() => {
         recovery.refine = refine;
         if (!refine) {
           recovery.surplus = null;
+          if (recovery.building) recovery.building.emergencyPending = null;
           recovery.refinementPending = false; recovery.estimates = []; recovery.estimate = null;
           clearProvisional('refinement-opt-out');
           recovery.qualification = { direction: 'unknown', reason: 'refinement-opt-out', applied: false };
@@ -989,6 +991,7 @@ const streamRateControl = (() => {
         log('reserve-building-settings', settings);
       }
       recovery.building.enabled = enabled;
+      if (!enabled) recovery.building.emergencyPending = null;
       if (!enabled && recovery.building.active) cancelBuilding('disabled');
       else if (!recovery.building.active) buildingPhase(enabled ? 'waiting' : 'suspended', enabled ? 'awaiting-qualified-playback' : 'disabled');
       log('reserve-building-enabled', { enabled, ...settings });

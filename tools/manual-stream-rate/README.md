@@ -95,14 +95,15 @@ overshoot rather than assuming balance. No buffered audio is discarded. With
 qualified balance, a balanced 10-to-30-second build takes about 38m20s including
 both ramps; starting at two seconds takes about 52 minutes. Underlying depletion
 and delayed callbacks extend these times. The target is a destination, not a cap.
-The episode allowance is two hours from its original start, including interrupted
-time; larger targets and repeated reserve losses can still exhaust it.
+There is no fixed episode expiry: larger targets and repeated reserve losses
+may require more than two hours. Slowdown authority and slew remain bounded;
+elapsed time alone cannot abort building or its return ramp.
 
 Building and withdrawal keep the learned baseline fixed and add no startup wait,
 fetch, decoder replacement or playback command. Low-reserve monitoring continues
 through known ramps. Below the ordinary entry threshold, withdrawal pauses
-speed-up; sustained emergency reserve can resume building within the same episode
-budget. Ordinary recovery continues monitoring, but cannot cancel an enabled fast
+speed-up; sustained emergency reserve can resume building within the same
+attempt. Ordinary recovery continues monitoring, but cannot cancel an enabled fast
 builder or complete below its configured target while it owns the rate. Emergency takeover
 starts from the actual applied rate and cancels unfinished refinement approval.
 
@@ -118,23 +119,31 @@ observations and persistence must still qualify, but a two-second replacement
 buffer cannot lower the protected destination. Without this opt-in, ordinary
 source-scoped reference acquisition remains unchanged.
 
-Opt-out retains its existing recovery handover. A **two-hour episode limit**
-disables further building and automatic retries without resetting the applied
-rate. Expiry withdraws through the five-minute slew towards ordinary recovery's
-current required rate, or the learned baseline when recovery is inactive, even
-below the reserve entry threshold. Ordinary recovery starting or completing
+Opt-out retains its existing recovery handover. Refinement opt-out and manual
+recovery/rate-control suspension abort an active attempt without clearing the
+reserve-building preference. These aborts discard pending builder refinement and
+reference promotion. With ordinary recovery still enabled, controlled withdrawal
+follows its live required rate, or the learned baseline when recovery is inactive,
+even below the reserve entry threshold. Ordinary recovery starting or completing
 during withdrawal changes that destination without a detour through normal speed.
-The allowance bounds building; healthy withdrawal can add approximately five
-minutes, and interrupted or delayed callbacks can extend it. Expired episodes
-grant neither refinement nor higher-reference promotion. Status retains
-`expired: true`, `enabled: false` and reason `episode-limit`; explicit re-enabling
-after handback is required for another attempt. An absent programme clock freezes
+Manual normal/disable/correction commands retain their requested destination and
+the existing bounded slew. Status retains `aborted: true` and `enabled: true`
+until another attempt starts or the user explicitly disables building.
+After an aborted attempt's handback, another attempt requires a fresh continuous
+minute of qualified healthy playback strictly below the configured emergency
+threshold. Time before handback, interruptions, stale observations and missing
+prerequisites earn no retry credit. Each new attempt captures the current learned
+baseline. There is no lifetime retry cap or time-based self-disablement. Missing
+prerequisites block new attempts until the required controls are enabled again.
+Explicit `reserveBuilding(false)` still disables it.
+An absent programme clock freezes
 the ramp. Recognized same-station replacements retain
 the last applied correction through existing resumption; interruptions clear
 persistence and earn no ramp progression, but healthy resumption can continue an
 enabled build. Failed/stale/unstable estimates disable prediction, not measured
 reserve building. Unsupported backends keep existing suspension behaviour.
-Repeated enable calls retain the band; re-enabling a cancelled episode waits for handback. Another
+Repeated enable calls retain the band and do not restart an active attempt;
+re-enabling an explicitly disabled episode waits for handback. Another
 station or reload discards the opt-in.
 
 The analyser continues normalizing actual rate history against the learned
@@ -157,7 +166,7 @@ the unchanged baseline through the same bounded slew. A rejected proposal cannot
 be replaced with a new refinement during that withdrawal. Renewed building or
 ordinary-recovery takeover discards the old proposal; a subsequent successful
 return needs a new decision. Rejected evidence does not delay handback.
-Cancellation, episode expiry, opt-out
+Cancellation, opt-out
 and manual intervention grant no builder refinement. Assisted ordinary recovery
 does not apply another decision before builder handback.
 
