@@ -1047,6 +1047,44 @@ test('startup diagnostics distinguish delayed headers from delayed decoding and 
   expect(text).not.toMatch(/secret-|"clock"/);
 });
 
+test('owned player reconnections annotate the reserve graph with the live sync classification', async ({ page }) => {
+  await page.clock.install();
+  await page.reload();
+  await page.waitForFunction(() => liveProbeReady);
+  await page.evaluate(() => playStream('https://radio.example/live', 'Reconnection fixture', true));
+  await page.waitForFunction(() => streamPlayer !== null);
+  await page.evaluate(() => {
+    streamRateControl.disable();
+    streamPlayer.state = 'playing'; streamPlayer.playbackMethod = 'mediasource';
+    Object.defineProperty(aud, 'currentSrc', { configurable: true, value: 'blob:reconnection-fixture' });
+    Object.defineProperty(aud, 'currentTime', { configurable: true, get: () => 100 + performance.now() / 1000 });
+    Object.defineProperty(aud, 'buffered', { configurable: true, get: () => ({
+      length: 1, start: () => 0, end: () => aud.currentTime + 30
+    }) });
+    reserveView.show(true);
+  });
+  await page.clock.runFor(10000);
+  for (const sync of ['frames', 'later frames', 'pcm', 'failed']) {
+    await page.evaluate(() => { streamPlayer.state = 'retrying'; streamPlayer.options.onRetry(); });
+    await page.clock.runFor(1500);
+    await page.evaluate(sync => {
+      const detail = sync === 'pcm' ? ['Synchronized old and new request with 98.76% confidence.']
+        : sync === 'failed' ? ['Unable to sync old and new request.']
+          : ['Synchronized old and new request.', ...(sync === 'later frames' ? ['Later-frame CRC recovery skipped 48 incoming frames.'] : [])];
+      streamPlayer.dispatchEvent(new CustomEvent('warn', { detail }));
+      streamPlayer.dispatchEvent(new Event('playing')); streamPlayer.state = 'playing';
+    }, sync);
+    await page.clock.runFor(5000);
+    const graph = page.locator('#reserveGraph'), box = await graph.boundingBox();
+    await graph.click({ position: { x: box.width - 44 - (box.width - 76) * 6 / 900, y: 28 } });
+    await expect(page.locator('#reserveEventInfo')).toContainText({ frames: 'frame-matched',
+      'later frames': 'later-frame sync', pcm: 'PCM sync', failed: 'sync failed' }[sync]);
+    await expect(page.locator('#reserveEventInfo')).toContainText('1.5s, resumed');
+    await page.keyboard.press('Escape');
+    await page.clock.runFor(30000);
+  }
+});
+
 test('diagnostics retain a later reconnection handoff through samples, event floods and reload', async ({ page }) => {
   await page.clock.install();
   await page.reload();

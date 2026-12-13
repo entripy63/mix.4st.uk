@@ -1274,6 +1274,7 @@ async function streamPlay(url, displayText, resolved = false) {
       },
     });
     player.addEventListener('playing', () => {
+      if (!playerStopped && streamPlayer === player && ownsPlayback()) reserveView.reconnect?.('playing');
       // State events precede the getter update. The watchdog also requires
       // progressing native programme audio before completing this handover.
       if (handover?.player === player) handover.ready = true;
@@ -1335,7 +1336,9 @@ async function streamPlay(url, displayText, resolved = false) {
       return finish;
     };
     streamRecoveryAllowed = (owner = player) => owner === player && !playerStopped && streamPlayer === player && allowRecovery();
-    playbackDiagnostics.watchPlayer?.(streamPlayer, attempt);
+    playbackDiagnostics.watchPlayer?.(streamPlayer, attempt, sync => {
+      if (!playerStopped && streamPlayer === player && ownsPlayback()) reserveView.reconnect?.(sync);
+    });
     streamRateControl.watch(streamPlayer);
     streamPlayer.play();
   };

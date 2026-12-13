@@ -314,7 +314,7 @@ const playbackDiagnostics = (() => {
     persist();
   }
 
-  function watchPlayer(player, attempt) {
+  function watchPlayer(player, attempt, onSync) {
     observedPlayer = player;
     const playerId = ++playerSequence;
     // Observe public events, including playbackerror which can bypass onError
@@ -349,6 +349,10 @@ const playbackDiagnostics = (() => {
               ...(details.confidence === undefined ? {} : { confidence: details.confidence }),
               ...(details.crcPath ? { crcPath: details.crcPath, skippedFrames: details.skippedFrames } : {}) });
           }
+          // Share the live classification, never read back retained reports.
+          // Any later-frame path is ineligible for continuous analysis.
+          if (details.sync) onSync?.(details.sync === 'frames'
+            && messages.some(message => String(message).startsWith('Later-frame CRC recovery')) ? 'later frames' : details.sync);
         }
         // State events fire before the library's state getter is updated;
         // their event type identifies the target state, not playback.libraryState.

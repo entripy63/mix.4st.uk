@@ -759,6 +759,21 @@ are available. Supported interruptions can reuse older support after the fresh
 resumption gates above. The fit grows up to the selected window; shorter observed tails
 are allowed after the ten-minute minimum. Reloads start with no history.
 
+Short buffered reconnections have a narrower admission path. An owned retry may
+provisionally preserve its unpublished analysis tail, but estimates remain
+unavailable until ordinary exact frame sync, library Playing and two new advancing
+pre-append observations. Observation and receipt neighbours must remain within
+the existing 15s bound, with the same station, player, MSE source and advancing
+programme clock. Known controller writes retain their normal rate integration.
+Missing time earns no invented observations or support. Native waits, resets,
+pauses/seeks, unknown clock/rate changes, PCM/failed/later-frame sync and late or
+unverified resumption keep the conservative interruption path. A valid short
+resumption preserves the ordinary confirmation delay; it does not bypass genuine
+step/dip detection or refinement qualification. Purple dashed reconnection bands
+group attempts until library Playing or termination, separately from amber native
+waits and reset diamonds. Inspection reports duration, sync classification and
+whether a native wait was recorded, without claiming anything about audibility.
+
 ### One Reserve low estimate source
 
 The amber **Reserve low** trace is the sole source for display, manual estimates

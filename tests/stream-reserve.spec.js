@@ -1575,6 +1575,147 @@ for (const mode of ['compensate', 'correct']) test(`actual estimator and actuato
   expect(after.nominalRate).toBeCloseTo(.9998, 9);
 });
 
+async function matureReconnectionHistory(page) {
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+  await page.selectOption('#reserveScale', 'auto');
+  await page.evaluate(() => {
+    fixture.rate = 1; fixture.step = 0; fixture.jump = 0;
+    Object.defineProperty(fixture, 'time', { get: () => fixture.frozen ?? 100 + performance.now() / 1000 + fixture.jump });
+    Object.defineProperty(fixture, 'ranges', { get: () => [[0, fixture.time + 60 - performance.now() / 1000 * .00024 + fixture.step]] });
+  });
+  await page.clock.runFor(1500000);
+  const before = await page.evaluate(() => reserveView.estimate());
+  expect(before.available).toBe(true);
+  expect(before.remainingCorrectionPpm).toBeCloseTo(-240, 4);
+  return before;
+}
+
+for (const step of [0, -4]) test(`short frame-matched reconnection preserves confirmation and detects ${step}s step`, async ({ page }, testInfo) => {
+  const before = await matureReconnectionHistory(page);
+  await page.evaluate(() => { streamPlayer.state = 'retrying'; reserveView.interrupt('retry'); });
+  expect((await page.evaluate(() => reserveView.estimate())).available).toBe(false);
+  await page.clock.runFor(1500);
+  await page.evaluate(step => {
+    fixture.step = step;
+    reserveView.reconnect('frames'); reserveView.reconnect('playing'); streamPlayer.state = 'playing';
+  }, step);
+  await page.clock.runFor(5000);
+  const first = await page.evaluate(() => reserveView.estimate());
+  expect(first.available).toBe(false); // One observation cannot reopen refinement.
+  expect(first.continuity).toBe(before.continuity);
+  await page.clock.runFor(5000);
+  const resumed = await page.evaluate(() => reserveView.estimate());
+  expect(resumed.available, resumed.reason).toBe(true);
+  expect(resumed.continuity).toBe(before.continuity);
+  expect(resumed.sectionCount).toBe(before.sectionCount);
+  expect(resumed.sampleMs).toBeGreaterThan(before.sampleMs); // Fixed lag continues, not a new settling interval.
+  expect(resumed.remainingCorrectionPpm).toBeCloseTo(-240, 4);
+  await expect(page.locator('.reserve-reconnect')).toHaveCount(1);
+  await expect(page.locator('.reserve-wait, .reserve-reset')).toHaveCount(0);
+  await page.locator('#reserveGraph').focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(page.locator('#reserveEventInfo')).toContainText('frame-matched · no playback wait recorded');
+  await expect(page.locator('#reserveEventInfo')).toContainText('1.5s, resumed');
+  if (!step && testInfo.project.name === 'chromium') {
+    await page.screenshot({ path: '.amp/in/artifacts/reconnection-matched.png' });
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.keyboard.press('ArrowRight');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.screenshot({ path: '.amp/in/artifacts/reconnection-matched-narrow.png' });
+  }
+  await page.clock.runFor(600000);
+  const after = await page.evaluate(() => reserveView.estimate());
+  expect(after.available, after.reason).toBe(true);
+  expect(after.sectionCount).toBe(before.sectionCount + (step ? 1 : 0));
+  expect(after.remainingCorrectionPpm).toBeCloseTo(-240, 4); // A step must not masquerade as clock imbalance.
+  expect(await page.evaluate(() => ({ rate: aud.playbackRate, paused: aud.paused }))).toEqual({ rate: 1, paused: false });
+});
+
+test('reconnection requires timely neighbours, not two observations inside one sample interval', async ({ page }) => {
+  await matureReconnectionHistory(page);
+  await page.clock.runFor(4000); // Align exactly with the existing five-second producer/sample.
+  await page.evaluate(() => {
+    fixture.autoAppends = false; streamPlayer.state = 'retrying'; reserveView.interrupt('retry');
+  });
+  await page.clock.runFor(1500);
+  await page.evaluate(() => { reserveView.reconnect('frames'); reserveView.reconnect('playing'); streamPlayer.state = 'playing'; });
+  await page.clock.runFor(13000);
+  await page.evaluate(() => aud.dispatchEvent(new CustomEvent('reserveappend', { detail: {
+    source: fixture.source, ms: performance.now(), media: fixture.time,
+    rate: fixture.rate, reserve: fixture.ranges[0][1] - fixture.time, completionMs: 1
+  } })));
+  await page.clock.runFor(500); // First receipt exactly 15s after its preceding receipt.
+  expect((await page.evaluate(() => reserveView.estimate())).available).toBe(false);
+  await page.evaluate(() => { fixture.autoAppends = true; });
+  await page.clock.runFor(5000);
+  const resumed = await page.evaluate(() => reserveView.estimate());
+  expect(resumed.available, resumed.reason).toBe(true);
+  expect(resumed.remainingCorrectionPpm).toBeCloseTo(-240, 4);
+});
+
+for (const fault of ['pcm', 'failed', 'later frames', 'unverified', 'waiting', 'reset',
+  'clock jump', 'source', 'player', 'rate', 'late', 'missing', 'frozen']) {
+  test(`reconnection cannot shortcut analysis after ${fault}`, async ({ page }) => {
+    const before = await matureReconnectionHistory(page);
+    await page.evaluate(() => { streamPlayer.state = 'retrying'; reserveView.interrupt('retry'); });
+    await page.clock.runFor(fault === 'late' ? 15001 : 1500);
+    await page.evaluate(fault => {
+      if (['pcm', 'failed', 'later frames'].includes(fault)) reserveView.reconnect(fault);
+      else if (fault !== 'unverified') reserveView.reconnect('frames');
+      if (fault === 'waiting') aud.dispatchEvent(new Event('waiting'));
+      if (fault === 'reset') { reserveView.interrupt('buffer-reset'); aud.dispatchEvent(new Event('emptied')); }
+      if (fault === 'clock jump') fixture.jump = 50;
+      if (fault === 'source') fixture.source = 'blob:unowned';
+      if (fault === 'player') streamPlayer = { state: 'playing', playbackMethod: 'mediasource' };
+      if (fault === 'rate') { fixture.rate = .9999; aud.dispatchEvent(new Event('ratechange')); }
+      if (fault === 'missing') fixture.autoAppends = false;
+      if (fault === 'frozen') fixture.frozen = fixture.time;
+      reserveView.reconnect('playing'); streamPlayer.state = 'playing';
+    }, fault);
+    await page.clock.runFor(20000);
+    const blocked = await page.evaluate(() => reserveView.estimate());
+    expect(blocked.available, `${fault} must not admit a short resumption`).toBe(false);
+    if (!['clock jump', 'source', 'player', 'rate'].includes(fault)) {
+      expect(blocked.continuity).toBe(before.continuity);
+      expect(blocked.supportedGap).toBe(true);
+    }
+  });
+}
+
+test('reconnection markers group attempts, distinguish waits/resets and close terminal failures', async ({ page }, testInfo) => {
+  await matureReconnectionHistory(page);
+  await page.selectOption('#reserveHistory', '0.25');
+  await page.evaluate(() => { streamPlayer.state = 'retrying'; reserveView.interrupt('retry'); });
+  await page.clock.runFor(5000);
+  await page.evaluate(() => reserveView.interrupt('retry'));
+  await page.clock.runFor(5000);
+  await page.locator('#reserveGraph').focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(page.locator('.reserve-reconnect')).toHaveCount(1);
+  await expect(page.locator('#reserveEventInfo')).toContainText('ongoing');
+  if (testInfo.project.name === 'chromium') await page.screenshot({ path: '.amp/in/artifacts/reconnection-ongoing.png' });
+  await page.evaluate(() => {
+    aud.readyState = 2; aud.dispatchEvent(new Event('waiting'));
+    aud.dispatchEvent(new Event('emptied')); reserveView.reconnect('failed');
+  });
+  await page.clock.runFor(5000);
+  await page.evaluate(() => { streamPlayer.state = 'stopped'; fixture.paused = true; });
+  await page.clock.runFor(5000);
+  await page.keyboard.press('ArrowLeft');
+  await expect(page.locator('.reserve-reconnect, .reserve-wait, .reserve-reset')).toHaveCount(3);
+  const details = await page.locator('#reserveEventInfo').innerText();
+  expect(details).toContain('sync failed · playback wait recorded');
+  expect(details).toContain('player stopped'); expect(details).not.toContain('ongoing');
+  expect(details).toContain('Buffer reset:'); expect(details).toContain('Waiting:');
+  if (testInfo.project.name === 'chromium') await page.screenshot({ path: '.amp/in/artifacts/reconnection-failed.png' });
+  await page.clock.runFor(30000);
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('#reserveEventInfo')).toHaveText(details);
+  await page.evaluate(() => { state.streamUrl = 'https://example.invalid/new'; });
+  await page.clock.runFor(5000);
+  await expect(page.locator('.reserve-reconnect, .reserve-wait, .reserve-reset')).toHaveCount(0);
+});
+
 for (const nominal of [-200, 0]) for (const kind of ['buffered', 'reset', 'loading replacements']) {
   test(`mature amber history survives ${kind} interruption at ${nominal}ppm without cold settling`, async ({ page }, testInfo) => {
     test.setTimeout(90000);

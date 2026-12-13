@@ -32,7 +32,9 @@ const reserveView = (() => {
   const analyses = { amber: new ReserveAnalysis() };
   const gaps = { amber: null };
   let analysisPlayer = null, recordedRate = aud.playbackRate;
+  let reconnecting = null, resumption = null;
   function beginGap(name, reason, named = false, replacement = false) {
+    resumption = null;
     const now = performance.now(), analysis = analyses[name];
     if (gaps[name] && !gaps[name].named && now - gaps[name].since > 120000) {
       analysis.reset(false, 'unclassified-gap-expired'); gaps[name] = null;
@@ -51,6 +53,26 @@ const reserveView = (() => {
       allowPlayer: gaps[name].allowPlayer || replacement === 'player', automaticPause: true });
   }
   function interruptAnalysis(reason = 'source-or-media-state') {
+    if (reason === 'retry' && hasPlayed && currentStation() === station) {
+      if (!reconnecting) {
+        reconnecting = { type: 'reconnect', ms: performance.now(), wallMs: Date.now(),
+          endMs: null, sync: null, waited: !!waiting };
+        events.push(reconnecting);
+      }
+      reconnecting.sync = null;
+      if (!gaps.amber && !state.userPausedStream && !aud.paused && !aud.seeking && !aud.srcObject
+        && aud.readyState >= 3 && streamPlayer === analysisPlayer
+        && streamPlayer?.playbackMethod === 'mediasource' && aud.currentSrc === source
+        && aud.playbackRate === recordedRate && !reconnecting.waited
+        && analyses.amber.last && performance.now() - analyses.amber.last.receiptMs <= 15000) {
+        // Preserve the unpublished tail provisionally. Nothing can consume it
+        // until exact frame sync and two genuinely fresh advancing observations.
+        resumption = { event: reconnecting, last: resumption?.last ?? analyses.amber.last,
+          player: streamPlayer, source, synced: false, played: false, points: [] };
+        return;
+      }
+    }
+    resumption = null;
     if (['retry', 'buffer-reset'].includes(reason) && hasPlayed && currentStation() === station
       && !state.userPausedStream && !aud.seeking && !aud.srcObject
       && (streamPlayer?.playbackMethod === 'mediasource'
@@ -63,6 +85,20 @@ const reserveView = (() => {
       for (const [name, analysis] of Object.entries(analyses)) { analysis.reset(false, reason); gaps[name] = null; }
     }
     recordedRate = aud.playbackRate;
+  }
+  // Called from the owned library event boundary, not from saved diagnostics.
+  function reconnect(type) {
+    if (!reconnecting || currentStation() !== station) return;
+    if (['playing', 'player stopped', 'backend changed', 'paused', 'seek', 'ended'].includes(type)) {
+      Object.assign(reconnecting, { endMs: performance.now(), endWallMs: Date.now(), reason: type });
+      reconnecting = null;
+      if (resumption && type === 'playing') resumption.played = true;
+      else if (resumption) beginGap('amber', 'retry', true);
+    } else {
+      reconnecting.sync = type;
+      if (resumption && type === 'frames') resumption.synced = true;
+      else if (resumption) beginGap('amber', 'retry', true);
+    }
   }
   // The actuator supplies the exact media-clock position of its known writes;
   // asynchronously delivered native ratechange events cannot reconstruct ramps.
@@ -108,6 +144,10 @@ const reserveView = (() => {
   function observeEvent(type) {
     // Initial loading and a newly selected station are not recovery failures.
     if (!hasPlayed || currentStation() !== station) return;
+    if (['waiting', 'pause', 'seeking', 'emptied', 'error', 'ended', 'loadstart'].includes(type)) {
+      if (type === 'waiting' && (reconnecting || resumption)) (reconnecting || resumption.event).waited = true;
+      if (resumption) beginGap('amber', `media:${type}`, true);
+    }
     const now = performance.now();
     const native = !aud.srcObject && !String(aud.currentSrc || aud.src).startsWith('data:')
       && streamPlayer?.playbackMethod === 'mediasource';
@@ -118,6 +158,9 @@ const reserveView = (() => {
     if (type === 'emptied' && (native || rows.at(-1)?.rate != null)) {
       events.push({ type: 'reset', ms: now, wallMs: Date.now() });
     }
+    if (type === 'pause' && !Object.values(gaps).some(gap => gap?.automaticPause)) reconnect('paused');
+    if (type === 'seeking') reconnect('seek');
+    if (type === 'ended') reconnect('ended');
     if (['playing', 'pause', 'seeking', 'ended', 'error'].includes(type)) finishWait(type, now);
   }
 
@@ -126,7 +169,7 @@ const reserveView = (() => {
     const selected = currentStation();
     if (selected !== station) {
       rows.length = 0; cursor = null; source = null; segment++; appendLow = null; viewEnd = null;
-      events.length = 0; waiting = null; hasPlayed = false; droppedThrough = null;
+      events.length = 0; waiting = null; reconnecting = null; hasPlayed = false; droppedThrough = null;
       station = selected;
       lastEstimate = null;
       interruptAnalysis();
@@ -179,12 +222,17 @@ const reserveView = (() => {
         appendCompletionMs: appended?.completionMs ?? null,
         eligible: running && !interrupted && aud.readyState >= 3 && streamPlayer.state === 'playing' });
       const row = rows.at(-1);
+      if (resumption && (!running || interrupted || aud.readyState < 3
+        || now - (resumption.points.at(-1) ?? resumption.last).receiptMs > 15000 || media <= resumption.last.media)) {
+        beginGap('amber', 'retry', true);
+      }
       for (const [name, analysis] of Object.entries(analyses)) {
         const valid = row.eligible && row.reserve > 0 && media > 0 && appended;
         if (gaps[name] && !gaps[name].named && now - gaps[name].since > 120000) {
           analysis.reset(false, 'unclassified-gap-expired'); gaps[name] = null;
         }
         if (!valid) {
+          if (resumption) continue;
           if (running || gaps[name]?.automaticPause) beginGap(name, 'missing-input');
           if (gaps[name]) {
             if (gaps[name].priming) { analysis.interrupt(gaps[name].since, gaps[name].reason); gaps[name].priming = false; }
@@ -197,6 +245,21 @@ const reserveView = (() => {
           reserve: appended.reserve, media: appended.media,
           rate: ppm(appended.rate), context: estimateEpoch
         };
+        if (resumption) {
+          if (!resumption.synced || !resumption.played || point.ms < resumption.event.endMs) continue;
+          const previous = resumption.points.at(-1) ?? resumption.last;
+          if (point.ms <= previous.ms || point.ms - previous.ms > 15000 || point.media <= previous.media) {
+            beginGap(name, 'retry', true);
+          } else {
+            resumption.points.push(point);
+            if (resumption.points.length < 2) continue;
+            // No interpolation or extra support: the ordinary detector still
+            // adjudicates real steps/dips across these original observations.
+            for (const fresh of resumption.points) analysis.push(fresh);
+            resumption = null;
+            continue;
+          }
+        }
         const gap = gaps[name];
         if (gap) {
           const previous = gap.previous;
@@ -227,16 +290,19 @@ const reserveView = (() => {
       if (rows.at(-1).eligible && reserve !== null) hasPlayed = true;
       // An emptied source or temporary startup placeholder is not proof of a
       // backend switch: a wait may legitimately continue across buffer resets.
-      if (!streamPlayer || ['stopping', 'stopped'].includes(streamPlayer.state)) finishWait('player stopped', now);
-      else if (streamPlayer?.playbackMethod && streamPlayer.playbackMethod !== 'mediasource') finishWait('backend changed', now);
+      if (!streamPlayer || ['stopping', 'stopped'].includes(streamPlayer.state)) {
+        finishWait('player stopped', now); reconnect('player stopped');
+      } else if (streamPlayer?.playbackMethod && streamPlayer.playbackMethod !== 'mediasource') {
+        finishWait('backend changed', now); reconnect('backend changed');
+      }
       const oldest = rows[0].ms;
       for (let i = events.length - 1; i >= 0; i--) {
-        if (events[i] !== waiting && (events[i].endMs ?? events[i].ms) < oldest) events.splice(i, 1);
+        if (events[i] !== waiting && events[i] !== reconnecting && (events[i].endMs ?? events[i].ms) < oldest) events.splice(i, 1);
       }
       // Keep an ongoing interval even during an event storm. Disclose count loss
       // rather than silently presenting an incomplete event history as complete.
       while (events.length > 2000) {
-        const [removed] = events.splice(events[0] === waiting ? 1 : 0, 1);
+        const [removed] = events.splice(events.findIndex(event => event !== waiting && event !== reconnecting), 1);
         droppedThrough = Math.max(droppedThrough ?? 0, removed.endMs ?? removed.ms);
       }
       if (droppedThrough < oldest) droppedThrough = null;
@@ -282,8 +348,14 @@ const reserveView = (() => {
   function estimate(estimateSource = 'amber') {
     if (estimateSource !== 'amber') throw new Error('Reserve low is the only estimate source.');
     const minutes = analyses[estimateSource].maxMinutes;
+    if (resumption && (performance.now() - (resumption.points.at(-1) ?? resumption.last).receiptMs > 15000
+      || streamPlayer !== resumption.player || aud.currentSrc !== resumption.source
+      || currentStation() !== station || aud.paused || aud.seeking || aud.ended || aud.srcObject
+      || state.userPausedStream || aud.readyState < 3 || aud.playbackRate !== recordedRate)) {
+      beginGap(estimateSource, 'retry', true);
+    }
     const reason = observationReason();
-    if (reason && !gaps[estimateSource] && currentStation() === station && hasPlayed
+    if (reason && !resumption && !gaps[estimateSource] && currentStation() === station && hasPlayed
       && streamPlayer === analysisPlayer && aud.playbackRate === recordedRate && !aud.paused
       && !aud.ended && !aud.seeking && !state.userPausedStream && !aud.srcObject
       && streamPlayer?.playbackMethod === 'mediasource') beginGap(estimateSource, 'missing-input');
@@ -298,6 +370,10 @@ const reserveView = (() => {
       supportedGap: !!gaps[estimateSource] && analysis.clean.length > 0,
       interruption: gaps[estimateSource] && { reason: gap.reason,
         ageSeconds: (performance.now() - gap.since) / 1000, resuming: gap.readyAt !== null } });
+    if (resumption) Object.assign(result, { available: false, reason: 'Validating frame-matched reconnection.',
+      supportedGap: analysis.clean.length > 0,
+      interruption: { reason: 'retry', ageSeconds: (performance.now() - resumption.event.ms) / 1000,
+        resuming: resumption.played && resumption.synced } });
     const recovery = typeof streamRateControl === 'undefined' ? null : streamRateControl.status().recovery;
     // The fit already accounts for actual rate history, including recovery ramps.
     // Keep the normal baseline and continuity metadata even through analysis gaps.
@@ -405,19 +481,23 @@ const reserveView = (() => {
       `<text class="${className}" x="${xx}" y="${yy}" text-anchor="${anchor}">${label}</text>`;
     let svg = text(plotLeft, 14, 'Reserve low (s)', 'start', 'reserve-axis')
       + text(right, 14, 'Rate (ppm)', 'end', 'reserve-rate-axis');
-    const visibleEvents = events.filter(event => event.ms <= to && (event.endMs ?? (event.type === 'waiting' ? now : event.ms)) >= from);
+    const visibleEvents = events.filter(event => event.ms <= to && (event.endMs ?? (event.type !== 'reset' ? now : event.ms)) >= from);
     const describeEvent = event => {
       const start = clockFormat.format(event.wallMs);
       if (event.type === 'reset') return `Buffer reset: ${start}`;
       const elapsed = (event.endMs ?? now) - event.ms;
       const duration = elapsed < 1000 ? `${Math.round(elapsed)}ms` : `${(elapsed / 1000).toFixed(1)}s`;
       const reason = { playing: 'resumed', pause: 'paused', seeking: 'seek' }[event.reason] || event.reason;
+      if (event.type === 'reconnect') return `Reconnection: ${start} — ${event.endMs === null ? 'ongoing' : clockFormat.format(event.endWallMs)}`
+        + ` (${duration}${reason ? ', ' + reason : ''}) · `
+        + ({ frames: 'frame-matched', pcm: 'PCM sync', failed: 'sync failed', 'later frames': 'later-frame sync' }[event.sync] || 'sync unverified')
+        + (event.waited ? ' · playback wait recorded' : ' · no playback wait recorded');
       return `Waiting: ${start} — ${event.endMs === null ? 'ongoing' : clockFormat.format(event.endWallMs)}`
         + ` (${duration}${reason ? ', ' + reason : ''})`;
     };
     // Merge overlapping screen bands only for drawing; retain every interval and
     // its real timestamps for inspection. A subpixel wait still gets a 2px mark.
-    const bands = [], resets = new Map();
+    const bands = [], reconnectBands = [], resets = new Map();
     for (const event of visibleEvents) {
       const xx = Math.max(plotLeft, x(event.ms));
       if (event.type === 'reset') {
@@ -425,14 +505,17 @@ const reserveView = (() => {
         if (!resets.has(column)) resets.set(column, []);
         resets.get(column).push(event);
       } else {
-        const end = Math.min(right, Math.max(xx + 2, x(event.endMs ?? now)));
-        const band = bands.at(-1);
-        const left = Math.min(xx, right - 2);
+        const groups = event.type === 'reconnect' ? reconnectBands : bands;
+        const minimumWidth = event.type === 'reconnect' ? 4 : 2;
+        const end = Math.min(right, Math.max(xx + minimumWidth, x(event.endMs ?? now)));
+        const band = groups.at(-1);
+        const left = Math.min(xx, right - minimumWidth);
         if (band && left <= band.end) band.end = Math.max(band.end, end);
-        else bands.push({ left, end });
+        else groups.push({ left, end });
       }
     }
     for (const band of bands) svg += `<rect class="reserve-wait" x="${band.left}" y="24" width="${band.end - band.left}" height="130"/>`;
+    for (const band of reconnectBands) svg += `<rect class="reserve-reconnect" role="img" aria-label="Reconnection (inspect for details)" x="${band.left}" y="24" width="${band.end - band.left}" height="130"/>`;
     // One timeline and plot area; independent, colour-matched axes. Equal
     // heights of differently scaled traces do not imply equal quantities.
     for (let i = 0; i <= 6; i++) {
@@ -515,7 +598,7 @@ const reserveView = (() => {
         + (row.imbalance == null ? ' · imbalance unavailable' : ` · imbalance ${signed(row.imbalance)}ppm`)
         + (!row.running ? ' · interrupted' : '');
       const nearby = visibleEvents.filter(event => {
-        const end = event.endMs ?? (event.type === 'waiting' ? now : event.ms);
+        const end = event.endMs ?? (event.type !== 'reset' ? now : event.ms);
         return x(event.ms) <= x(time) + 6 && x(end) >= x(time) - 6;
       });
       const retainedEvents = new Set(events);
@@ -645,5 +728,5 @@ const reserveView = (() => {
       if (type === 'ratechange' || wasWaiting && !waiting) render();
     }));
   setInterval(sample, 5000);
-  return { show, estimate, averagingHours, rateChange, interrupt: interruptAnalysis };
+  return { show, estimate, averagingHours, rateChange, interrupt: interruptAnalysis, reconnect };
 })();
