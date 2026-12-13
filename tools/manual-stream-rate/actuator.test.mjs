@@ -108,6 +108,339 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
 }
 
 const HOUR = 3600000;
+// Public-controller fixture: a stable nominal source, independently adjustable
+// evidence and reserve levels. No controller internals are read or modified.
+async function refinementHarness(remaining = -100, baseline = -100) {
+  const h = harness({ balancePpm: baseline + remaining }); await h.start();
+  h.run(`streamRateControl.correct(${baseline})`); h.playFor(120000, 10, 10);
+  h.run(`window.refinementInput = {};
+    window.refinementEvents = [];
+    window.addEventListener('streamratecontrolrefined', () => window.refinementEvents.push(streamRateControl.status()));
+    {
+      const provider = reserveView.estimate;
+      reserveView.estimate = (...args) => ({ ...provider(...args), ...window.refinementInput });
+    }
+    streamRateControl.recovery(true, { refine: true });`);
+  return h;
+}
+function nextRefinement(h, reserve = 10) {
+  const delay = h.status().recovery.refinement.nextCheckMs - h.run('performance.now()');
+  h.playFor(Math.max(1000, delay), reserve, reserve);
+  return h.status().recovery;
+}
+
+test('independent refinement uses strict bidirectional tiers and slews once per opportunity', async () => {
+  for (const sign of [-1, 1]) for (const [magnitude, step] of [[25, 0], [25.001, 25],
+    [75, 25], [75.001, 50], [150, 50], [150.001, 100], [300, 100], [300.001, 200]]) {
+    const baseline = sign > 0 ? -400 : 0;
+    const h = await refinementHarness(sign * magnitude, baseline);
+    nextRefinement(h); // Fifteen minutes alone cannot qualify thirty-minute evidence.
+    assert.ok(Math.abs(h.status().recovery.baselinePpm - baseline) < 1e-6);
+    const r = nextRefinement(h), q = r.refinementQualification;
+    assert.equal(q.decisionSource, 'scheduled');
+    assert.equal(q.requestedStepPpm, step, `${sign * magnitude}: ${JSON.stringify(q)}`);
+    assert.equal(q.applied, !!step);
+    assert.ok(Math.abs(r.baselinePpm - (baseline + sign * step)) < 1e-6);
+    assert.equal(r.refinementPending, !!step);
+    assert.equal(h.run('window.refinementEvents.length'), step ? 1 : 0);
+    if (!step) continue;
+    assert.equal(r.refinement.lastSettledMs, null, 'Acceptance is not settlement');
+    const first = h.status().actual, start = h.writes.length;
+    h.playFor(45000, 10, 10);
+    let previous = first;
+    for (const write of h.writes.slice(start)) {
+      assert.ok(Math.abs(write.rate - previous) <= 4.9e-6 + 1e-12);
+      previous = write.rate;
+    }
+    assert.equal(h.status().recovery.refinementPending, false);
+    assert.ok(Math.abs(h.status().actual - (1 + (baseline + sign * step) / 1e6)) < 1e-12);
+    assert.equal(h.run('window.refinementEvents.length'), 1);
+  }
+});
+
+test('independent refinement freezes its post-step cooldown only at actual settlement', async () => {
+  for (const [remaining, hours] of [[-100, 4], [-200, 3], [-50, 6], [-75, 4], [-150, 3]]) {
+    const h = await refinementHarness(remaining, 0);
+    nextRefinement(h); nextRefinement(h);
+    assert.equal(h.status().recovery.refinement.lastSettledMs, null);
+    h.playFor(50000, 10, 10);
+    const f = h.status().recovery.refinement;
+    assert.equal(f.minimumWaitHours, hours, `${remaining}: ${JSON.stringify(f)}`);
+    const settled = f.lastSettledMs;
+    nextRefinement(h);
+    assert.equal(h.status().recovery.refinement.lastSettledMs, settled, 'Blocked checks do not renew cooldown');
+    assert.equal(h.run('window.refinementEvents.length'), 1);
+    // A larger later residual cannot shorten the frozen minimum.
+    h.run('window.refinementInput.remainingCorrectionPpm = -1000');
+    nextRefinement(h);
+    assert.equal(h.status().recovery.refinement.minimumWaitHours, hours);
+    assert.equal(h.status().recovery.refinement.lastSettledMs, settled);
+    if (hours === 3) {
+      h.run('window.refinementInput.remainingCorrectionPpm = -30');
+      nextRefinement(h); nextRefinement(h); nextRefinement(h);
+      const later = h.status().recovery.refinement;
+      assert.equal(later.minimumWaitHours, 3);
+      assert.equal(later.lastSettledMs, settled);
+      const expected = 4 * 3600 - (h.run('performance.now()') - settled) / 1000;
+      assert.ok(Math.abs(later.cooldownRemainingSeconds - expected) < 1e-6,
+        'A smaller later residual lengthens the effective wait to four hours');
+      h.run('window.refinementInput.remainingCorrectionPpm = 0');
+      nextRefinement(h); nextRefinement(h);
+      const zero = h.status().recovery;
+      assert.equal(zero.refinementQualification.requestedStepPpm, 0);
+      assert.equal(zero.refinement.lastSettledMs, settled);
+      assert.ok(Math.abs(zero.refinement.cooldownRemainingSeconds - expected + 1800) < 1e-6,
+        'Zero-step opportunities do not restart or lengthen the existing cooldown');
+      assert.equal(h.run('window.refinementEvents.length'), 1);
+    }
+  }
+});
+
+test('independent refinement cooldown uses the residual after an authority-clipped step', async () => {
+  for (const [baseline, remaining, applied, hours] of [[-465, -100, 10, 3], [-470, -50, 5, 4], [-465, -30, 10, 6]]) {
+    const h = await refinementHarness(remaining, baseline);
+    nextRefinement(h);
+    const q = nextRefinement(h).refinementQualification;
+    assert.equal(q.applied, true);
+    assert.ok(Math.abs(q.appliedStepPpm - applied) < 1e-6);
+    assert.equal(h.status().recovery.refinement.lastSettledMs, null);
+    h.playFor(15000, 10, 10);
+    assert.equal(h.status().recovery.refinement.minimumWaitHours, hours);
+    assert.equal(h.status().recovery.refinementPending, false);
+    assert.ok(Math.abs(h.status().recovery.baselinePpm + 475) < 1e-6);
+  }
+});
+
+test('independent refinement rejects missing, held, future, stale, unstable and changed-identity support', async () => {
+  const patches = ['{ available: false, supportedGap: true }', '{ sampleMs: -1 }',
+    '{ sampleMs: performance.now() + 1 }', '{ sampleMs: performance.now() - 285001 }',
+    '{ observedMinutes: 29.999 }', '{ continuity: "replacement" }', '{ remainingCorrectionPpm: 100 }'];
+  for (const patch of patches) {
+    const h = await refinementHarness(); nextRefinement(h);
+    h.playFor(13 * 60000, 10, 10);
+    h.run(`window.refinementInput = ${patch}`);
+    nextRefinement(h);
+    assert.equal(h.status().recovery.refinementQualification.applied, false, patch);
+    assert.ok(Math.abs(h.status().recovery.baselinePpm + 100) < 1e-6, patch);
+    assert.equal(h.status().recovery.refinement.lastSettledMs, null, patch);
+    assert.equal(h.run('window.refinementEvents.length'), 0, patch);
+  }
+});
+
+test('independent refinement cannot apply during reserve entry, recovery, building or manual ownership', async () => {
+  for (const owner of ['entry', 'recovery', 'building', 'manual']) {
+    const h = await refinementHarness(); nextRefinement(h);
+    if (owner === 'building') h.run('streamRateControl.reserveBuilding()');
+    if (owner === 'manual') h.run('streamRateControl.correct(0)');
+    if (owner === 'entry') {
+      h.playFor(14 * 60000, 10, 10); nextRefinement(h, 7);
+    } else nextRefinement(h, owner === 'recovery' ? 7 : 10);
+    assert.ok(Math.abs(h.status().recovery.baselinePpm + 100) < 1e-6, owner);
+    assert.equal(h.status().recovery.refinementQualification.applied, false, owner);
+    assert.equal(h.run('window.refinementEvents.length'), 0, owner);
+  }
+});
+
+test('independent refinement completion neither applies nor throws away valid short settling evidence', async () => {
+  const h = await refinementHarness(-200, 0);
+  h.playFor(70000, 10, 10);
+  nextRefinement(h, 7);
+  assert.equal(h.status().recovery.mode, 'recovery');
+  h.playFor(12 * 60000, 7, 7);
+  const decision = h.status().recovery.refinementQualification;
+  h.playFor(150000, 10, 10);
+  assert.equal(h.status().recovery.mode, 'baseline');
+  assert.equal(h.status().recovery.baselinePpm, 0);
+  assert.equal(h.status().recovery.refinementQualification.ms, decision.ms);
+  assert.equal(h.run('window.refinementEvents.length'), 0);
+  const r = nextRefinement(h);
+  assert.equal(r.refinementQualification.applied, true, JSON.stringify(r.refinementQualification));
+  assert.equal(r.refinementQualification.decisionSource, 'scheduled');
+  assert.ok(r.refinementQualification.supportedMinutes >= 23);
+  assert.ok(Math.abs(r.baselinePpm + 100) < 1e-6);
+});
+
+test('independent refinement respects session and absolute floors and the normal-speed ceiling', async () => {
+  for (const [baseline, remaining, expected] of [[-465, -320, -475], [-490, -320, -490],
+    [-50, 320, 0], [0, 320, 0]]) {
+    const h = await refinementHarness(remaining, baseline);
+    nextRefinement(h); nextRefinement(h);
+    assert.ok(Math.abs(h.status().recovery.baselinePpm - expected) < 1e-6);
+    assert.equal(h.status().recovery.refinementQualification.authorityLimited, true);
+  }
+  const h = await refinementHarness(-1000, 0);
+  h.playFor(8 * HOUR, 10, 10);
+  assert.ok(Math.abs(h.status().recovery.baselinePpm + 300) < 1e-6);
+  assert.equal(h.status().recovery.refinementQualification.reason, 'authority-exhausted');
+  assert.equal(h.run('window.refinementEvents.length'), 2);
+  await h.stop(); await h.run('streamPlay("http://localhost/stream", "same")'); h.playFor(2000, 10);
+  assert.ok(Math.abs(h.status().recovery.learnedPpm + 300) < 1e-6, 'Restart does not renew the session budget');
+  h.run('streamRateControl.selectStation("http://localhost/other")');
+  assert.equal(h.status().recovery, null);
+});
+
+test('independent refinement waits six settled hours before reversing direction', async () => {
+  const h = await refinementHarness(-200, 0);
+  nextRefinement(h); nextRefinement(h); h.playFor(50000, 10, 10);
+  const settled = h.status().recovery.refinement.lastSettledMs;
+  h.run(`window.refinementInput = { nominalRate: 1, remainingCorrectionPpm: 100 };`);
+  while (h.status().recovery.refinement.nextCheckMs < settled + 6 * HOUR) {
+    nextRefinement(h);
+    assert.equal(h.run('window.refinementEvents.length'), 1);
+    assert.equal(h.status().recovery.refinement.lastSettledMs, settled);
+  }
+  nextRefinement(h);
+  assert.equal(h.run('window.refinementEvents.length'), 2);
+  assert.equal(h.status().recovery.refinementQualification.direction, 'increase');
+});
+
+test('independent refinement cycle guard uses closed hourly means and withdraws on changed evidence', async () => {
+  const h = await refinementHarness(0, -200);
+  h.run(`{
+    const provider = reserveView.estimate;
+    reserveView.estimate = (...args) => {
+      const ppm = Math.floor(performance.now() / 3600000) % 2 ? -100 : 100;
+      return { ...provider(...args), nominalRate: 1 + (-200 + ppm) / 1e6,
+        remainingCorrectionPpm: ppm, ...window.refinementInput };
+    };
+  }
+  streamRateControl.reserveBuilding();`);
+  h.playFor(24.5 * HOUR, 10, 10);
+  const guard = h.status().recovery.refinement.guard;
+  assert.equal(guard.held, true, JSON.stringify(guard));
+  assert.ok(guard.hours >= 20 && guard.hours <= 24);
+  assert.ok(guard.supportedHours >= 20 && guard.quarterHours.every(hours => hours >= 4));
+  assert.ok(guard.minimumPpm < -25 && guard.maximumPpm > 25 && Math.abs(guard.meanPpm) <= 50);
+  assert.equal(h.run('window.refinementEvents.length'), 0);
+  h.run('streamRateControl.reserveBuilding(false)'); h.playFor(350000, 30, 30);
+  nextRefinement(h, 30);
+  assert.equal(h.status().recovery.refinement.guard.held, true);
+  assert.equal(h.status().recovery.refinementQualification.applied, false);
+  h.run('window.refinementInput = { continuity: "new-analysis", available: false, supportedGap: false }');
+  nextRefinement(h, 30);
+  assert.equal(h.status().recovery.refinement.guard.held, false);
+  assert.equal(h.status().recovery.refinementQualification.applied, false);
+  assert.equal(h.run('window.refinementEvents.length'), 0);
+});
+
+test('independent refinement cycle guard enforces hourly coverage, quarter coverage and mean boundaries', async () => {
+  for (const [scenario, offset, amplitude, held, reason] of [
+    ['full', 50, 100, true, 'balanced-enough'], ['full', 50.001, 100, false, 'mean-outside-allowance'],
+    ['full', -50, 100, true, 'balanced-enough'], ['full', -50.001, 100, false, 'mean-outside-allowance'],
+    ['full', 0, 25, false, 'no-bracket'], ['full', 0, 26, true, 'balanced-enough'],
+    ['short-half', 0, 100, false, 'insufficient-support'],
+    ['short-hour', 0, 100, false, 'insufficient-support'],
+    ['admitted-hour', 0, 100, false, 'insufficient-support'],
+    ['under-twenty', 0, 100, false, 'insufficient-support'],
+    ['twenty-hours', 0, 100, true, 'balanced-enough'],
+    ['short-quarter', 0, 100, false, 'insufficient-support']
+  ]) {
+    const h = await refinementHarness(0, -200);
+    h.run(`{
+      const provider = reserveView.estimate;
+      reserveView.estimate = (...args) => {
+        const hours = performance.now() / 3600000, minute = hours % 1 * 60;
+        const ppm = ${offset} + (Math.floor(hours) % 2 ? -${amplitude} : ${amplitude});
+        const firstEnd = { 'short-hour': 21, 'admitted-hour': 22, 'under-twenty': 25, 'twenty-hours': 26 }[${JSON.stringify(scenario)}];
+        const available = ${JSON.stringify(scenario)} === 'short-half' ? minute >= 15
+          : firstEnd ? minute < firstEnd || minute >= 31 && minute < (${JSON.stringify(scenario)} === 'admitted-hour'
+            || ${JSON.stringify(scenario)} === 'short-hour' ? 56 : 57)
+            : ${JSON.stringify(scenario)} === 'short-quarter' ? !(hours >= 6 && hours < 9) : true;
+        return { ...provider(...args), nominalRate: 1 + (-200 + ppm) / 1e6,
+          remainingCorrectionPpm: ppm, available, supportedGap: true };
+      };
+    }
+    streamRateControl.reserveBuilding();`);
+    h.playFor(23.75 * HOUR, 10, 10);
+    assert.equal(h.status().recovery.refinement.guard.held, false, 'A complete day of age is mandatory');
+    // At 25h the retained closed day excludes the partial startup hour.
+    h.playFor(1.25 * HOUR, 10, 10);
+    const g = h.status().recovery.refinement.guard;
+    assert.equal(g.held, held, `${scenario}/${offset}/${amplitude}: ${JSON.stringify(g)}`);
+    assert.equal(g.reason, reason, JSON.stringify(g));
+    if (scenario === 'full') {
+      assert.equal(g.hours, 24);
+      assert.ok(Math.abs(g.supportedHours - 24) < 1e-9);
+      assert.ok(Math.abs(g.meanPpm - offset) < 1e-6);
+    } else if (scenario === 'short-quarter') {
+      assert.ok(g.supportedHours >= 20);
+      assert.ok(g.quarterHours.some(hours => hours < 4));
+    } else if (['admitted-hour', 'under-twenty', 'twenty-hours'].includes(scenario)) {
+      assert.equal(g.hours, 24);
+      const expected = scenario === 'admitted-hour' ? 18 : scenario === 'under-twenty' ? 19.6 : 20;
+      assert.ok(Math.abs(g.supportedHours - expected) < 1e-9, JSON.stringify(g));
+    } else assert.equal(g.hours, 0, 'A deficient hour must not contribute partial credit');
+    assert.equal(h.run('window.refinementEvents.length'), 0);
+    if (scenario === 'full' && offset === 0 && amplitude === 26) {
+      h.run(`{
+        const provider = reserveView.estimate;
+        reserveView.estimate = (...args) => ({ ...provider(...args), available: false, supportedGap: true });
+      }`);
+      h.playFor(6 * HOUR, 10, 10);
+      assert.equal(h.status().recovery.refinement.guard.held, false);
+      assert.ok(h.status().recovery.refinement.guard.supportedHours < 20);
+      assert.equal(h.status().recovery.refinementQualification.applied, false);
+      assert.equal(h.run('window.refinementEvents.length'), 0);
+    }
+  }
+});
+
+test('independent refinement patient surplus can bypass a cycle hold without a second writer', async () => {
+  const h = await refinementHarness(10, -400);
+  h.run(`{
+    const provider = reserveView.estimate;
+    reserveView.estimate = (...args) => {
+      const ppm = 10 + (Math.floor(performance.now() / 3600000) % 2 ? -100 : 100)
+        + (Math.floor(performance.now() / 60000) % 2 ? -40 : 40);
+      const baseline = streamRateControl.status().recovery.baselinePpm;
+      return { ...provider(...args), nominalRate: 1 + (-400 + ppm) / 1e6,
+        remainingCorrectionPpm: -400 + ppm - baseline };
+    };
+  }`);
+  h.playFor(47 * HOUR, 400, 400);
+  assert.equal(h.status().recovery.refinement.guard.held, true);
+  assert.equal(h.run('window.refinementEvents.length'), 0);
+  h.playFor(1.5 * HOUR, 400, 400);
+  const accepted = JSON.parse(h.run('JSON.stringify(window.refinementEvents)'));
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].recovery.refinement.guard.held, true);
+  assert.equal(accepted[0].recovery.refinementQualification.decisionSource, 'patient-surplus');
+  assert.equal(accepted[0].recovery.refinementQualification.requestedStepPpm, 25);
+  assert.ok(Math.abs(h.status().recovery.baselinePpm + 375) < 1e-6);
+  assert.ok(h.status().recovery.refinement.lastSettledMs > 0);
+  assert.equal(h.status().recovery.refinement.guard.held, true, 'Known baseline changes retain the nominal day');
+  assert.ok(Math.abs(h.status().recovery.refinement.guard.meanPpm + 15) < 1);
+});
+
+test('independent refinement high-headroom arbitration has one ordinary or patient writer', async () => {
+  for (const ordinary of [false, true]) {
+    const h = await refinementHarness(175, -400);
+    h.run(`{
+      const provider = reserveView.estimate, origin = performance.now();
+      reserveView.estimate = (...args) => {
+        const elapsed = performance.now() - origin;
+        // Long support is positive but deliberately unsettled. Only the
+        // ordinary control becomes stable in the final half hour.
+        const remaining = ${ordinary} && elapsed >= 47.5 * 3600000 ? 175
+          : 175 + (Math.floor(elapsed / 300000) % 2 ? 40 : -40);
+        return { ...provider(...args), nominalRate: 1 + (-400 + remaining) / 1e6,
+          remainingCorrectionPpm: remaining };
+      };
+    }`);
+    h.playFor(48 * HOUR + 30 * 60000, 400, 400);
+    assert.equal(h.run('window.refinementEvents.length'), 1, JSON.stringify(h.status().recovery));
+    const q = h.status().recovery.refinementQualification;
+    // The latest scheduled decision can already be cooldown-blocked; inspect
+    // the public notification snapshot for the accepted owner and tier.
+    const accepted = JSON.parse(h.run('JSON.stringify(window.refinementEvents[0].recovery.refinementQualification)'));
+    assert.equal(accepted.decisionSource, ordinary ? 'scheduled' : 'patient-surplus');
+    assert.equal(accepted.requestedStepPpm, ordinary ? 100 : 75);
+    assert.equal(accepted.applied, true);
+    assert.equal(q.applied, false, 'A later opportunity cannot reuse accepted evidence');
+    assert.ok(Math.abs(h.status().recovery.baselinePpm - (ordinary ? -300 : -325)) < 1e-6);
+  }
+});
+
 async function surplusHarness(remaining = 175, baseline = -400, refine = true) {
   const h = harness({ balancePpm: baseline + remaining }); await h.start();
   h.run(`streamRateControl.correct(${baseline})`);
@@ -117,15 +450,36 @@ async function surplusHarness(remaining = 175, baseline = -400, refine = true) {
   return h;
 }
 
+async function patientHarness(remaining = 175, baseline = -400) {
+  const h = await surplusHarness(remaining, baseline);
+  h.run(`{
+    const provider = reserveView.estimate;
+    reserveView.estimate = (...args) => {
+      const basis = provider(...args);
+      const variation = Math.floor(performance.now() / 60000) % 2 ? 40 : -40;
+      // Patient evidence may qualify despite an unstable short window. Keep
+      // nominal and remaining values consistent as accepted baselines change.
+      return { ...basis, nominalRate: basis.nominalRate + variation / 1e6,
+        remainingCorrectionPpm: basis.remainingCorrectionPpm + variation };
+    };
+  }`);
+  return h;
+}
+
 async function buildingHarness(remaining = 0, baseline = -250, reserve = 10) {
   const h = await surplusHarness(remaining, baseline);
+  h.run(`window.builderWarming = true;
+    {
+      const provider = reserveView.estimate;
+      reserveView.estimate = (...args) => ({ ...provider(...args), observedMinutes: window.builderWarming ? 29 : 45 });
+    }`);
   h.playFor(31 * 60000, reserve, reserve);
-  h.run('streamRateControl.reserveBuilding()');
+  h.run('window.builderWarming = false; streamRateControl.reserveBuilding()');
   h.playFor(5000, reserve, reserve);
   return h;
 }
 
-test('successful early and emergency builds refine once at handback and promote after settling', async () => {
+test('successful early and emergency builds return to the unchanged baseline and promote after settling', async () => {
   const h = harness({ balancePpm: -320 }); await h.start();
   h.run(`{
       const provider = reserveView.estimate;
@@ -141,115 +495,40 @@ test('successful early and emergency builds refine once at handback and promote 
   assert.equal(h.status().actual, .99);
   h.playFor(10000, 40, 40);
   assert.equal(h.status().recovery.building.phase, 'returning');
-  assert.equal(h.status().target, .9998, 'Withdraw directly towards the provisional refinement');
+  assert.equal(h.status().target, 1, 'Completion returns to the accepted baseline');
   const withdrawalStart = h.writes.length;
   h.playFor(150000, 40, 40);
   assert.equal(h.status().recovery.baselinePpm, 0, 'The withdrawal ramp cannot apply learning');
   for (let i = 0; i < 180 && h.status().recovery.building.active; i++) h.playFor(1000, 40, 40);
   const completed = h.status();
   assert.equal(completed.recovery.building.active, false);
-  assert.ok(Math.abs(completed.recovery.baselinePpm + 200) < 1e-6);
-  assert.equal(completed.target, .9998, 'The sampling callback must not restore the old baseline target');
-  assert.equal(completed.actual, .9998, 'Handback already sits at the refined destination');
-  assert.ok(h.writes.slice(withdrawalStart).every(p => p.rate <= .9998), 'Never visit the old zero-ppm baseline');
+  assert.equal(completed.recovery.baselinePpm, 0);
+  assert.equal(completed.target, 1);
+  assert.equal(completed.actual, 1);
+  assert.ok(h.writes.slice(withdrawalStart).every(p => p.rate <= 1));
   assert.equal(completed.recovery.reference, 10, 'Refinement cannot grant reserve-reference promotion');
-  assert.equal(completed.recovery.refinementQualification.completionSource, 'building');
-  assert.equal(completed.recovery.refinementQualification.decisionSource, 'fresh');
-  assert.equal(h.run('window.refinements.length'), 1);
-  assert.equal(h.run('window.refinements[0].target'), .9998, 'Notification observes the installed target');
+  assert.equal(completed.recovery.refinementQualification.decisionSource, 'scheduled');
+  assert.equal(h.run('window.refinements.length'), 0);
   h.playFor(1000, 40, 40);
-  assert.equal(h.status().actual, .9998, 'Handback needs no second correction ramp');
+  assert.equal(h.status().actual, 1, 'Handback needs no second correction ramp');
   h.playFor(150000, 40, 40);
-  assert.equal(h.status().actual, .9998);
+  assert.equal(h.status().actual, 1);
   assert.equal(h.status().recovery.reference, 40);
   assert.equal(h.status().recovery.low.reference, 40);
-  assert.equal(h.run('window.refinements.length'), 1);
-  // Low reserve also starts ordinary recovery while the emergency builder owns
-  // the rate. Its completion must not create a second refinement opportunity.
+  assert.equal(h.run('window.refinements.length'), 0);
+  // Emergency building displaces ordinary recovery, rather than hiding an
+  // episode that could resume after the builder hands back.
   h.playFor(31 * 60000, 15, 15);
-  assert.equal(h.status().recovery.mode, 'recovery');
+  assert.equal(h.status().recovery.mode, 'baseline');
   assert.equal(h.status().recovery.building.active, true);
-  assert.equal(h.status().recovery.building.baselineRate, .9998, 'The emergency attempt uses the refined baseline');
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 200) < 1e-6);
+  assert.equal(h.status().recovery.building.baselineRate, 1);
+  assert.equal(h.status().recovery.baselinePpm, 0);
   h.playFor(350000, 40, 40);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 250) < 1e-6);
-  assert.equal(h.status().recovery.refinementQualification.requestedStepPpm, 50);
-  assert.equal(h.run('window.refinements.length'), 2);
+  assert.equal(h.status().recovery.baselinePpm, 0);
+  assert.equal(h.status().recovery.mode, 'baseline');
+  assert.equal(h.run('window.refinements.length'), 0);
   h.playFor(120000, 40, 40);
-  assert.equal(h.run('window.refinements.length'), 2);
-});
-
-test('builder returns directly to a growth refinement, with fresh surplus support afterward', async () => {
-  const h = await surplusHarness(180, -300);
-  h.playFor(48 * HOUR + 350000, 10, 10);
-  assert.equal(h.status().recovery.surplus.reason, 'insufficient-headroom');
-  h.run('streamRateControl.reserveBuilding()');
-  h.playFor(5000, 10, 10);
-  h.run(`window.refinements = [];
-    window.addEventListener('streamratecontrolrefined', () => window.refinements.push(streamRateControl.status()));`);
-  h.playFor(31 * 60000, 10, 10);
-  assert.ok(Math.abs(h.status().actual - .9897) < 1e-12);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 300) < 1e-6);
-  h.playFor(10000, 40, 40);
-  assert.equal(h.status().target, .9998);
-  const withdrawalStart = h.writes.length;
-  h.playFor(150000, 40, 40);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 300) < 1e-6, 'No learning during withdrawal');
-  for (let i = 0; i < 180 && h.status().recovery.building.active; i++) h.playFor(1000, 40, 40);
-  const completed = h.status();
-  assert.equal(completed.recovery.building.active, false);
-  assert.ok(Math.abs(completed.recovery.baselinePpm + 200) < 1e-6);
-  assert.equal(completed.target, .9998);
-  assert.equal(completed.actual, .9998, 'Return to the proposed baseline before committing it');
-  const withdrawal = h.writes.slice(withdrawalStart);
-  assert.ok(withdrawal.every((p, i) => p.rate <= .9998 && (!i || p.rate >= withdrawal[i - 1].rate)),
-    'Growth refinement uses one uninterrupted upward ramp');
-  assert.ok(withdrawal.every((p, i) => !i || p.rate - withdrawal[i - 1].rate <= (p.now - withdrawal[i - 1].now) / 1000 / 30000 + 1e-12),
-    'Withdrawal retains the five-minute full-range slew limit');
-  assert.equal(completed.recovery.reference, 10);
-  const q = completed.recovery.refinementQualification;
-  assert.equal(q.direction, 'increase');
-  assert.equal(q.requestedStepPpm, 100);
-  assert.ok(Math.abs(q.baselineDeltaPpm - 100) < 1e-6);
-  assert.equal(h.run('window.refinements.length'), 1);
-  assert.equal(h.run('window.refinements[0].target'), .9998);
-  h.playFor(1000, 40, 40);
-  assert.equal(h.status().actual, .9998);
-  h.playFor(150000, 40, 40);
-  assert.equal(h.status().recovery.reference, 30, 'Promotion uses the configured target, not the latest reserve');
-  h.playFor(HOUR, 400, 400);
-  assert.equal(h.run('window.refinements.length'), 1, 'No second decision or immediate surplus release');
-  assert.equal(h.status().recovery.lastSurplusRelease, null);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 200) < 1e-6,
-    'Old two-day support cannot authorize a release from the new baseline');
-});
-
-test('builder growth refinement mirrors exact tiers and caps release at normal speed', async () => {
-  for (const [remaining, step] of [[25, 0], [25.001, 25], [75, 25], [75.001, 50],
-    [150, 50], [150.001, 100], [300, 100], [300.001, 200]]) {
-    const h = await buildingHarness(remaining, -400);
-    h.playFor(350000, 40, 40);
-    const q = h.status().recovery.refinementQualification;
-    assert.equal(q.requestedStepPpm, step, `Remaining ${remaining}`);
-    assert.ok(Math.abs(h.status().recovery.baselinePpm - (-400 + step)) < 1e-6);
-    assert.equal(q.applied, !!step);
-    assert.equal(q.authorityLimited, false);
-    assert.equal(q.normalSpeedLimited, false);
-  }
-  for (const initial of [-50, 0]) {
-    const h = await buildingHarness(320, initial);
-    h.playFor(350000, 40, 40);
-    const q = h.status().recovery.refinementQualification;
-    assert.ok(Math.abs(h.status().recovery.baselinePpm) < 1e-6);
-    assert.equal(q.direction, 'increase');
-    assert.equal(q.requestedStepPpm, 200);
-    assert.ok(Math.abs(q.appliedStepPpm + initial) < 1e-6);
-    assert.equal(q.authorityLimited, true);
-    assert.equal(q.normalSpeedLimited, true);
-    assert.equal(q.reason, initial < 0 ? 'applied' : 'normal-speed-limit');
-    assert.equal(q.applied, initial < 0);
-    assert.ok(h.status().target <= 1);
-  }
+  assert.equal(h.run('window.refinements.length'), 0);
 });
 
 test('builder handback rejects unqualified fresh evidence without delaying withdrawal', async () => {
@@ -272,30 +551,22 @@ test('builder handback rejects unqualified fresh evidence without delaying withd
     assert.equal(h.status().recovery.building.active, false, fault);
     assert.ok(Math.abs(h.status().recovery.baselinePpm - initial) < 1e-6, fault);
     assert.equal(h.status().actual, 1 + initial / 1e6, fault);
-    const q = h.status().recovery.refinementQualification;
-    assert.equal(q.applied, false, fault);
-    assert.equal(q.completionSource, 'building', fault);
-    assert.equal(q.decisionSource, 'fresh', fault);
-    assert.equal(q.reason, {
-      unavailable: 'estimate-unavailable', stale: 'estimate-stale', future: 'estimate-future',
-      invalid: 'estimate-invalid', insufficient: 'insufficient-settling-support',
-      unstable: 'estimate-unstable', 'non-depleting': 'within-deadband-or-not-depleting'
-    }[fault], fault);
+    assert.equal(h.run('streamRateControl.report().events.some(e => e.type === "reserve-baseline-refined")'), false, fault);
   }
 });
 
 test('cancelled builds cannot refine despite mature evidence in either direction', async () => {
-  for (const remaining of [-320, 180]) for (const command of ['reserveBuilding(false)', 'recovery(true, { refine: false })',
+  for (const remaining of [-320, 180]) for (const command of ['reserveBuilding(false)',
     'recovery(false)', 'correct(0)', 'normal()', 'disable()', 'station']) {
     const initial = remaining > 0 ? -300 : 0;
     const h = await buildingHarness(remaining, initial);
     h.playFor(305000, 10, 10);
     // These two commands deliberately require a settled applied rate; keep
     // their existing cancellation coverage at the full builder slowdown.
-    if (!['recovery(true, { refine: false })', 'correct(0)'].includes(command)) {
+    if (command !== 'correct(0)') {
       h.playFor(10000, 40, 40);
       assert.equal(h.status().recovery.building.phase, 'returning');
-      assert.notEqual(h.status().target, 1 + initial / 1e6, 'A refinement destination is already pending');
+      assert.equal(h.status().target, 1 + initial / 1e6, 'Withdrawal uses the accepted baseline');
     }
     if (command === 'station') h.run('streamRateControl.selectStation("https://example.test/another")');
     else h.run(`streamRateControl.${command}`);
@@ -317,7 +588,7 @@ test('withdrawal discards invalidated decisions and cannot acquire a late refine
     const h = await buildingHarness(-320, 0);
     h.playFor(305000, 10, 10);
     h.playFor(10000, 40, 40);
-    assert.equal(h.status().target, .9998);
+    assert.equal(h.status().target, 1);
     h.run(`window.savedEstimate = reserveView.estimate;
       reserveView.estimate = () => ({ ...window.savedEstimate('amber'), ...${patch} });`);
     h.playFor(10000, 40, 40);
@@ -331,49 +602,13 @@ test('withdrawal discards invalidated decisions and cannot acquire a late refine
   const h = await buildingHarness(-320, 0);
   h.playFor(305000, 10, 10);
   h.playFor(10000, 40, 40);
-  assert.equal(h.status().target, .9998);
+  assert.equal(h.status().target, 1);
   h.playFor(70000, 7, 7);
   assert.equal(h.status().recovery.building.phase, 'building');
   assert.equal(h.status().recovery.baselinePpm, 0, 'Restarted building cannot commit the old proposal');
   h.playFor(350000, 40, 40);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 200) < 1e-6);
-  assert.equal(h.run('streamRateControl.report().events.filter(e => e.type === "reserve-baseline-refined").length'), 1);
-});
-
-test('builder refinement shares cumulative learning and absolute headroom limits', async () => {
-  for (const initial of [0, -460]) {
-    const h = await buildingHarness(-1000, initial);
-    for (const expected of initial === 0 ? [-200, -300, -300] : [-475, -475]) {
-      h.playFor(31 * 60000, 10, 10);
-      h.playFor(350000, 40, 40);
-      assert.equal(h.status().recovery.building.active, false);
-      assert.ok(Math.abs(h.status().recovery.baselinePpm - expected) < 1e-6);
-      assert.equal(h.status().recovery.refinementQualification.completionSource, 'building');
-      h.playFor(150000, 40, 40);
-      assert.ok(Math.abs(h.status().actual - (1 + expected / 1e6)) < 1e-12);
-    }
-    assert.equal(h.status().recovery.refinementQualification.reason, 'authority-exhausted');
-  }
-  const h = await buildingHarness(-1000, 0);
-  for (const expected of [-200, -300]) {
-    h.playFor(31 * 60000, 10, 10); h.playFor(350000, 40, 40);
-    assert.ok(Math.abs(h.status().recovery.baselinePpm - expected) < 1e-6);
-    h.playFor(150000, 40, 40);
-  }
-  h.run(`window.nominalPpm = -120;
-    window.originalEstimate = reserveView.estimate;
-    reserveView.estimate = (...args) => ({ ...window.originalEstimate(...args),
-      nominalRate: 1 + window.nominalPpm / 1e6,
-      remainingCorrectionPpm: window.nominalPpm - streamRateControl.status().recovery.baselinePpm });`);
-  h.playFor(31 * 60000, 10, 10); h.playFor(350000, 40, 40);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 200) < 1e-6);
-  assert.equal(h.status().recovery.initialBaselinePpm, 0);
-  h.playFor(150000, 40, 40);
-  h.run('window.nominalPpm = -1000');
-  h.playFor(31 * 60000, 10, 10); h.playFor(350000, 40, 40);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 300) < 1e-6,
-    'Releasing slowdown cannot move the original learning floor');
-  assert.equal(h.status().recovery.refinementQualification.authorityLimited, true);
+  assert.equal(h.status().recovery.baselinePpm, 0);
+  assert.equal(h.run('streamRateControl.report().events.filter(e => e.type === "reserve-baseline-refined").length'), 0);
 });
 
 test('gradual building is opt-in, ramps for five minutes and protects a thirty-second reference', async () => {
@@ -583,11 +818,11 @@ test('gradual building uses measured reserve through estimate failures and yield
       h.aud.readyState = 4;
       h.playFor(1000, 10, 10);
     }
-    const cancelled = ['disable', 'refine-off'].includes(fault);
+    const cancelled = fault === 'disable';
     h.playFor(310000, 10, 10);
     assert.equal(h.status().recovery.building.active, !cancelled, fault);
     if (!cancelled) {
-      if (fault !== 'waiting') assert.equal(h.status().recovery.building.returnGainSeconds, 0, fault);
+      if (!['waiting', 'refine-off'].includes(fault)) assert.equal(h.status().recovery.building.returnGainSeconds, 0, fault);
       h.playFor(10000, 30, 30);
       assert.equal(h.status().recovery.building.phase, 'returning', fault);
       h.playFor(305000, 30, 30);
@@ -599,48 +834,23 @@ test('gradual building uses measured reserve through estimate failures and yield
   }
 });
 
-test('gradual building hands useful slowdown to recovery and cannot earn refinement', async () => {
-  const h = await buildingHarness(-100, -200);
-  h.playFor(150000, 10, 10);
-  assert.equal(h.status().recovery.building.active, true);
-  h.run('streamRateControl.reserveBuilding(false)');
-  h.playFor(305000, 10, 7); // Low channel must survive every ramp write.
-  assert.equal(h.status().recovery.mode, 'recovery');
-  assert.equal(h.status().recovery.lastDecisionSource, 'low');
-  assert.equal(h.status().recovery.building.phase, 'handover');
-  assert.equal(h.status().recovery.refinementPending, false);
-  const held = h.status().actual;
-  assert.ok(held < .995);
-  h.playFor(60000, 9, 9);
-  assert.equal(h.status().actual, held);
-  await h.stop();
-  h.event('loadstart'); // Decoder reset can report several boundaries at 1x.
-  await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.advance(1000);
-  h.playFor(70000, 9, 9);
-  assert.equal(h.status().actual, held, 'Replacement must retain the stronger earned slowdown');
-  h.playFor(40000, 30, 30);
-  assert.equal(h.status().recovery.building.phase, 'returning');
-  assert.ok(h.status().actual - held < .0002);
-  h.playFor(305000, 30, 30);
-  assert.equal(h.status().recovery.mode, 'baseline');
-  assert.equal(h.status().recovery.refinementQualification.applied, false);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 200) < 1e-6);
-  assert.equal(h.status().recovery.completionThreshold, 10);
-  assert.equal(h.status().recovery.lastSurplusRelease, null);
-  h.playFor(305000, 7, 7); h.playFor(160000, 10, 10);
-  assert.equal(h.status().recovery.refinementQualification.reason, 'insufficient-settling-support');
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 200) < 1e-6);
-});
-
-test('gradual building handover increases insufficient slowdown without changing the baseline', async () => {
-  const h = await buildingHarness();
-  h.run('streamRateControl.reserveBuilding(false)');
+test('builder displaces an unfinished recovery ramp and hands back without hidden recovery resurrection', async () => {
+  const h = await refinementHarness(-200, -200);
+  h.playFor(70000, 10, 10);
   h.playFor(305000, 7, 7);
-  assert.equal(h.status().recovery.building.phase, 'handover');
-  h.playFor(20000, 7, 7);
-  assert.ok(Math.abs(h.status().actual - .99945) < 1e-12);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 250) < 1e-6);
-  assert.equal(h.status().recovery.refinementPending, false);
+  assert.equal(h.status().recovery.mode, 'recovery');
+  assert.ok(h.status().actual > h.status().target, 'Recovery is still ramping');
+  const before = h.status().actual;
+  h.run('streamRateControl.reserveBuilding()'); h.playFor(5000, 7, 7);
+  assert.equal(h.status().recovery.building.active, true);
+  assert.equal(h.status().recovery.mode, 'baseline');
+  assert.ok(Math.abs(h.status().actual - before) <= 5 * .01 / 300 + 1e-12);
+  h.playFor(305000, 7, 7); h.playFor(350000, 30, 30);
+  assert.equal(h.status().recovery.building.active, false);
+  assert.equal(h.status().recovery.mode, 'baseline');
+  assert.ok(Math.abs(h.status().actual - .9998) < 1e-12);
+  assert.ok(Math.abs(h.status().recovery.baselinePpm + 200) < 1e-6);
+  assert.equal(h.run('window.refinementEvents.length'), 0);
 });
 
 test('gradual building predicts withdrawal gain, turns early for small deficits and commits to return', async () => {
@@ -695,7 +905,7 @@ test('aborted building remains enabled and retries only after fresh low-reserve 
   const h = await buildingHarness(0, -250);
   const startedAt = h.status().recovery.building.startedAt;
   h.playFor(305000, 10, 10);
-  h.run('streamRateControl.recovery(true, { refine: false })');
+  h.run('streamRateControl.recovery(false)');
   h.playFor(5000, 10, 10);
   assert.equal(h.status().recovery.building.enabled, true);
   assert.equal(h.status().recovery.building.aborted, true);
@@ -731,7 +941,7 @@ test('aborted high-target building stays available for a later drop and explicit
     const h = await surplusHarness(0, -250);
     h.run('streamRateControl.reserveBuilding(true, { targetSeconds: 60, emergencyBelowSeconds: 40 })');
     h.playFor(305000, 50, 50);
-    h.run('streamRateControl.recovery(true, { refine: false })');
+    h.run('streamRateControl.recovery(false)');
     h.playFor(350000, 50, 50);
     assert.equal(h.status().recovery.building.active, false);
     assert.equal(h.status().recovery.building.enabled, true);
@@ -761,7 +971,7 @@ test('aborted high-target building stays available for a later drop and explicit
 });
 
 test('aborting for missing prerequisites preserves building enablement without accumulating retry credit', async () => {
-  for (const command of ['recovery(true, { refine: false })', 'recovery(false)']) {
+  for (const command of ['correct(0)', 'recovery(false)']) {
     const h = await buildingHarness();
     h.playFor(305000, 10, 10);
     h.run(`streamRateControl.${command}`);
@@ -770,6 +980,11 @@ test('aborting for missing prerequisites preserves building enablement without a
     assert.equal(h.status().recovery.building.active, false, command);
     h.playFor(300000, 7, 7);
     assert.equal(h.status().recovery.building.active, false, command);
+    if (command === 'correct(0)') {
+      h.run(`streamRateControl.correct((1 + streamRateControl.status().recovery.baselinePpm / 1e6
+        - streamRateControl.status().actual) * 1e6)`);
+      h.playFor(2200000, 7, 7);
+    }
     h.run('streamRateControl.recovery(true, { refine: true })');
     h.playFor(55000, 7, 7);
     assert.equal(h.status().recovery.building.active, false, command);
@@ -804,7 +1019,8 @@ test('a sixty-second build completes beyond two hours after reconnection loses e
   assert.ok(reserve >= 59.99 && reserve < 61.6, reserve);
   assert.equal(h.status().recovery.building.active, false);
   assert.equal(h.status().recovery.building.startedAt, startedAt);
-  assert.equal(h.status().recovery.refinementQualification.completionSource, 'building');
+  assert.equal(h.status().recovery.baselinePpm, 0);
+  assert.equal(h.status().actual, 1);
 });
 
 test('aborted builds withdraw to the live ordinary destination without refinement or premature retry', async () => {
@@ -818,22 +1034,24 @@ test('aborted builds withdraw to the live ordinary destination without refinemen
     const entryReserve = transition === 'enter' ? 7 : low;
     h.playFor(240000, entryReserve, entryReserve);
     assert.equal(h.status().recovery.building.enabled, true);
-    h.run('streamRateControl.recovery(true, { refine: false })');
+    h.run('streamRateControl.reserveBuilding(false)');
     h.playFor(6000, entryReserve, entryReserve);
     assert.equal(h.status().recovery.building.aborted, true);
     assert.equal(h.status().recovery.building.reachedTarget, false);
-    assert.equal(h.status().recovery.building.enabled, true);
-    assert.equal(h.status().recovery.building.reason, 'refinement-disabled');
-    const destination = transition === 'complete' ? .99945 : .99975;
+    assert.equal(h.status().recovery.building.enabled, false);
+    assert.equal(h.status().recovery.building.reason, 'disabled');
+    const destination = .99975;
     assert.ok(Math.abs(h.status().target - destination) < 1e-12);
     const first = h.status().actual;
     const withdrawalStart = h.writes.length;
     assert.ok(first < .991, 'Aborting installs a destination without jumping the applied rate');
-    if (transition === 'enter') h.playFor(310000, 7, 7);
+    if (transition === 'enter') h.playFor(620000, 7, 7);
     else if (transition === 'complete') h.playFor(310000, 10.25, 10.25);
     else h.playFor(310000, 10, 10);
-    const expected = transition === 'enter' ? .9995 : .99975;
-    assert.ok(Math.abs(h.status().actual - expected) < 1e-12, transition);
+    // Fresh nominal -250ppm support sizes ordinary recovery with its 300ppm
+    // margin; successful builder handback itself still changes no baseline.
+    const expected = transition === 'enter' ? .99945 : .99975;
+    assert.ok(Math.abs(h.status().actual - expected) < 1e-12, `${transition}: ${JSON.stringify(h.status())}`);
     assert.equal(h.status().recovery.building.active, false, transition);
     assert.equal(h.status().recovery.building.aborted, true);
     assert.ok(Math.abs(h.status().recovery.baselinePpm + 250) < 1e-6);
@@ -845,7 +1063,7 @@ test('aborted builds withdraw to the live ordinary destination without refinemen
     }
     assert.equal(h.status().recovery.reference, 10);
     assert.equal(h.status().recovery.refinementQualification.applied, false);
-    h.run('streamRateControl.recovery(true, { refine: true })');
+    h.run('streamRateControl.reserveBuilding(true)');
     h.playFor(70000, 7, 7);
     assert.equal(h.status().recovery.building.active, true);
     assert.equal(h.status().recovery.building.aborted, false);
@@ -870,18 +1088,18 @@ test('gradual building preserves the slew when recovery or rate control is disab
 
 test('gradual building pauses withdrawal on low reserve and resumes same-station replacement safely', async () => {
   const h = await buildingHarness(); h.playFor(305000, 10, 10);
-  h.run('streamRateControl.reserveBuilding(false)'); h.playFor(60000, 10, 10);
+  h.playFor(10000, 30, 30); h.playFor(60000, 30, 30);
   h.playFor(10000, 7, 7);
-  const held = h.status().actual; h.playFor(60000, 7, 7);
+  const held = h.status().actual; h.playFor(30000, 7, 7);
   assert.equal(h.status().actual, held);
   await h.stop();
   assert.equal(h.status().recovery.building.active, true);
   await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.advance(1000);
   assert.equal(h.status().actual, held);
-  h.playFor(310000, 10, 10);
+  h.playFor(310000, 30, 30);
   assert.equal(h.status().actual, .99975);
   assert.equal(h.status().recovery.building.active, false);
-  assert.equal(h.status().recovery.building.enabled, false);
+  assert.equal(h.status().recovery.building.enabled, true);
 });
 
 test('gradual building starts after fresh reference acquisition without balance evidence', async () => {
@@ -948,12 +1166,12 @@ test('gradual building skips natural reserve and preserves higher references acr
 test('gradual building emergency takes over ordinary recovery after one sustained low minute', async () => {
   const h = await buildingHarness(-100, -200);
   h.playFor(305000, 10, 10); h.playFor(400000, 30, 30);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 250) < 1e-6, 'The initial build earns one 50ppm refinement');
+  assert.ok(Math.abs(h.status().recovery.baselinePpm + 200) < 1e-6, 'The initial build does not refine');
   assert.equal(h.status().recovery.reference, 30);
   h.playFor(305000, 27, 27);
   assert.equal(h.status().recovery.mode, 'recovery');
   assert.equal(h.status().recovery.building.active, false);
-  assert.equal(h.status().recovery.refinementPending, true);
+  assert.equal(h.status().recovery.refinementPending, false);
   h.playFor(150000, 27, 27);
   h.playFor(120000, 20, 20);
   assert.equal(h.status().recovery.building.active, false, 'Exactly twenty is not emergency entry');
@@ -971,7 +1189,7 @@ test('gradual building emergency takes over ordinary recovery after one sustaine
   h.playFor(400000, 30, 30);
   assert.equal(h.status().recovery.mode, 'baseline');
   assert.equal(h.status().recovery.building.active, false);
-  assert.equal(h.status().actual, .99975);
+  assert.equal(h.status().actual, .9998);
   assert.equal(h.status().recovery.refinementQualification.applied, false);
   assert.equal(h.status().recovery.lastSurplusRelease, null);
   h.playFor(55000, 19, 19);
@@ -1036,7 +1254,7 @@ test('surplus release earns 48h support, respects graduated tiers and never spee
     [99.99, -400, 25], [100, -400, 50], [175, -400, 75], [200, -400, 100],
     [399.99, -400, 175], [400, -400, 200], [800, -400, 200], [400, -30, 30]
   ]) {
-    const h = await surplusHarness(remaining, baseline);
+    const h = await patientHarness(remaining, baseline);
     h.playFor(47 * HOUR, 350, 350);
     assert.equal(h.status().recovery.lastSurplusRelease, null);
     h.run('window.addEventListener("streamratecontrolrefined", () => window.surplusCheckpoint = true)');
@@ -1059,7 +1277,7 @@ test('surplus release earns 48h support, respects graduated tiers and never spee
 });
 
 test('surplus headroom is fresh Reserve low, retains earlier support and leaves recovery available', async () => {
-  const h = await surplusHarness();
+  const h = await patientHarness();
   h.playFor(49 * HOUR, 400, 300);
   assert.equal(h.status().recovery.lastSurplusRelease, null);
   assert.equal(h.status().recovery.surplus.reason, 'insufficient-headroom');
@@ -1078,7 +1296,7 @@ test('surplus headroom is fresh Reserve low, retains earlier support and leaves 
 
 test('surplus rejects held evidence, unsupported identities, missing half support and manual opt-out', async () => {
   for (const fault of ['held', 'gap', 'identity', 'permission', 'clock']) {
-    const h = await surplusHarness();
+    const h = await patientHarness();
     h.playFor(24 * HOUR, 350, 350);
     h.run('window.savedEstimate = reserveView.estimate; window.savedStamp = performance.now() - 180000');
     if (fault === 'held') h.run(`reserveView.estimate = () => ({ ...window.savedEstimate('amber'), sampleMs: window.savedStamp })`);
@@ -1098,7 +1316,7 @@ test('surplus rejects held evidence, unsupported identities, missing half suppor
 });
 
 test('a short interruption between surplus samples earns no bridged time but retains earlier evidence', async () => {
-  const h = await surplusHarness();
+  const h = await patientHarness();
   h.playFor(47 * HOUR, 350, 350);
   h.event('waiting');
   h.playFor(2 * HOUR, 350, 350);
@@ -1110,12 +1328,16 @@ test('a short interruption between surplus samples earns no bridged time but ret
 
 test('surplus uses time-weighted history, not the latest cycle phase, and accepts adequate gapped support', async () => {
   for (const scenario of ['cycle', 'small-gap', 'unbalanced-coverage', 'recovery-priority']) {
-    const h = await surplusHarness();
+    const h = await patientHarness();
     if (scenario === 'cycle') {
       h.run(`window.savedEstimate = reserveView.estimate;
         window.balanceStart = performance.now();
-        reserveView.estimate = () => ({ ...window.savedEstimate('amber'), remainingCorrectionPpm:
-          Math.sin((performance.now() - window.balanceStart) / 86400000 * Math.PI * 2) * 100 })`);
+        reserveView.estimate = () => {
+          const ppm = Math.sin((performance.now() - window.balanceStart) / 86400000 * Math.PI * 2) * 100
+            + (Math.floor(performance.now() / 60000) % 2 ? 40 : -40);
+          return { ...window.savedEstimate('amber'), remainingCorrectionPpm: ppm,
+            nominalRate: 1 + (-400 + ppm) / 1e6 };
+        }`);
       h.playFor(49 * HOUR, 350, 350);
       assert.equal(h.status().recovery.lastSurplusRelease, null);
       assert.equal(h.status().recovery.surplus.reason, 'not-growing');
@@ -1148,7 +1370,7 @@ test('surplus uses time-weighted history, not the latest cycle phase, and accept
 });
 
 test('seven-day surplus feedback releases patiently and resets support after every accepted baseline', async () => {
-  const h = await surplusHarness(400);
+  const h = await patientHarness(400);
   let reserve = 350;
   const releases = new Map();
   for (let hour = 0; hour < 7 * 24; hour++) {
@@ -1561,7 +1783,9 @@ test('recovery authority uses settled full balance, bounded independently of the
   ]) {
     const h = await recoveryHarness(baseline, { balancePpm });
     h.run('streamRateControl.recovery(true, { refine: true })');
-    h.playFor(31 * 60000, 10, 10);
+    // Earn the final five minutes under pending low-reserve entry so the
+    // independent thirty-minute opportunity cannot adjust this sizing fixture.
+    h.playFor(25 * 60000, 10, 10);
     assert.equal(h.status().recovery.authority, null);
     h.playFor(300000, 7, 7);
     assert.equal(h.status().recovery.mode, 'baseline');
@@ -1593,13 +1817,13 @@ test('recovery authority falls back without delaying entry when evidence cannot 
   ]) {
     const h = await recoveryHarness(0, { balancePpm: -260 });
     h.run(`{
-      const provider = reserveView.estimate, held = performance.now();
+      const provider = reserveView.estimate;
       reserveView.estimate = (...args) => {
         const basis = { ...provider(...args) };
         switch (${JSON.stringify(fault)}) {
           case 'unavailable': basis.available = false; break;
           case 'support': basis.observedMinutes = 29.999; break;
-          case 'held': basis.sampleMs = held; break;
+          case 'held': basis.sampleMs = Math.floor(performance.now() / 240000) * 240000; break;
           case 'unstable': basis.remainingCorrectionPpm += Math.floor(performance.now() / 60000) % 2 ? 51 : -51; break;
           case 'stale': basis.sampleMs = performance.now() - 285001; break;
           case 'fresh-boundary': basis.sampleMs = performance.now() - 285000; break;
@@ -1612,7 +1836,7 @@ test('recovery authority falls back without delaying entry when evidence cannot 
       };
     }`);
     if (fault !== 'disabled') h.run('streamRateControl.recovery(true, { refine: true })');
-    h.playFor(fault === 'early' ? 70000 : 31 * 60000, 10, 10);
+    h.playFor(fault === 'early' ? 70000 : 25 * 60000, 10, 10);
     h.playFor(305000, 7, 7);
     assert.equal(h.status().recovery.mode, 'recovery', fault);
     assert.equal(h.status().recovery.authority.reason, reason, fault);
@@ -1624,7 +1848,7 @@ test('recovery authority falls back without delaying entry when evidence cannot 
 
 test('recovery retains episode authority through interrupted ramps and new decoders, then chooses afresh', async () => {
   const h = await recoveryHarness(0, { balancePpm: -600 });
-  h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(31 * 60000, 10, 10);
+  h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(25 * 60000, 10, 10);
   h.playFor(305000, 7, 7); h.playFor(40000, 7, 7);
   const interrupted = h.aud.playbackRate;
   assert(interrupted > .99925 && interrupted < 1);
@@ -1663,7 +1887,7 @@ test('recovery retains episode authority through interrupted ramps and new decod
 test('wider automatic recovery preserves manual limits and smooth normal or disabled release', async () => {
   for (const action of ['normal', 'disable', 'correct']) {
     const h = await recoveryHarness(0, { balancePpm: -600 });
-    h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(31 * 60000, 10, 10);
+    h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(25 * 60000, 10, 10);
     h.playFor(305000, 7, 7); h.playFor(160000, 7, 7);
     assert.equal(h.aud.playbackRate, .99925);
     const start = h.writes.length;
@@ -1747,10 +1971,10 @@ test('hybrid completion cannot borrow current credit through a transient missing
   h.playFor(6000, 12.25);
   assert.equal(h.status().recovery.mode, 'baseline', JSON.stringify(h.status().recovery));
   assert.equal(h.status().recovery.lastDecisionSource, 'current-fallback');
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 100) < 1e-6);
+  assert.equal(h.status().recovery.baselinePpm, 0, 'Completion does not learn');
   h.playFor(120000, 12, 10);
   const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
-  assert.equal(report.events.filter(e => e.type === 'reserve-baseline-refined').length, 1);
+  assert.equal(report.events.filter(e => e.type === 'reserve-baseline-refined').length, 0);
   assert.equal(report.events.filter(e => e.type === 'correct' && e.reserveMode === 'baseline').length, 1);
 });
 
@@ -1798,29 +2022,16 @@ test('missing, stale, repeated and wrong-source/rate lows cannot preserve entry 
   }
 });
 
-async function provisionalHarness(baseline = 0, balancePpm = baseline - 200) {
-  const h = await recoveryHarness(baseline, { balancePpm });
-  h.run(`{
-    const provider = reserveView.estimate;
-    globalThis.provisionalInput = {};
-    reserveView.estimate = (...args) => ({ ...provider(...args), ...provisionalInput });
-  }`);
-  h.run('streamRateControl.recovery(true, { refine: true })');
-  h.playFor(66000, 10); h.playFor(305000, 7); h.playFor(2100000, 7);
-  return h;
-}
-
-test('changing the averaging window discards old settling and provisional approval but not recovery', async () => {
+test('changing the averaging window discards old settling but not recovery', async () => {
   for (const unavailable of [false, true]) {
-    const h = await provisionalHarness();
-    assert.ok(h.status().recovery.provisionalQualification);
+    const h = await refinementHarness(-200, 0);
+    h.playFor(70000, 10, 10); nextRefinement(h, 7);
     const reference = h.status().recovery.reference;
-    h.run(`provisionalInput = { windowMinutes: 240, available: ${!unavailable}, supportedGap: ${unavailable} }`);
+    h.run(`window.refinementInput = { windowMinutes: 240, available: ${!unavailable}, supportedGap: ${unavailable} }`);
     h.playFor(5000, 7);
-    assert.equal(h.status().recovery.provisionalQualification, null);
     assert.equal(h.status().recovery.mode, 'recovery');
     assert.equal(h.status().recovery.reference, reference);
-    h.playFor(35000, 10);
+    h.playFor(150000, 10); nextRefinement(h);
     const q = h.status().recovery.refinementQualification;
     assert.equal(q.applied, false);
     assert.equal(q.windowMinutes, 240);
@@ -1852,63 +2063,38 @@ test('opt-in reserve control acquires a median and uses patient absolute targets
   assert.equal(report.events.filter(e => e.type === 'reserve-reference').length, 1);
 });
 
-test('completion uses settled remaining correction, exact graduated tiers and deadband, not absolute balance or recovery slope', async () => {
-  for (const [deficit, step] of [[-30, 0], [0, 0], [24.999, 0], [25, 0], [25.001, 25],
-    [74.999, 25], [75, 25], [75.001, 50], [100, 50], [149.999, 50], [150, 50], [150.001, 100], [200, 100],
-    [299.999, 100], [300, 100], [300.001, 200], [310, 200], [340, 200], [null, 0]]) {
-    const h = await recoveryHarness(-100, { balancePpm: deficit === null ? null : -100 - deficit });
-    h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(66000, 10);
-    h.playFor(305000, 7); h.playFor(110000, 7);
-    assert.ok(Math.abs(h.status().recovery.baselinePpm + 100) < 1e-6);
-    assert.equal(h.status().recovery.refinementQualification.reason, 'recovery-in-progress');
-    h.playFor(1860000, 7); h.playFor(35000, 10.25);
-    const completed = h.status().recovery;
-    assert.equal(completed.mode, 'baseline');
-    assert.ok(Math.abs(completed.baselinePpm + 100 + step) < 1e-6, `deficit ${deficit}`);
-    assert.equal(completed.refinementQualification.applied, !!step);
-    assert.equal(completed.refinementQualification.requestedStepPpm, step);
-    h.playFor(150000, 10.25);
-    const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
-    assert.equal(report.events.filter(e => e.type === 'reserve-refinement-qualified').length, 1);
-    assert.equal(report.events.filter(e => e.type === 'reserve-baseline-refined').length, step ? 1 : 0);
-  }
-});
-
 test('settling requires thirty-minute support and at most 50ppm spread; early instability expires', async () => {
-  for (const [minutes, spread, observed, expected] of [[28, 0, 45, 0], [31, 50, 30, 50],
-    [31, 50.001, 45, 0], [31, 0, 29.999, 0], [31, 0, 30, 50]]) {
-    const h = await recoveryHarness(0);
+  for (const [spread, observed, expected] of [[50, 30, 50],
+    [50.001, 45, 0], [0, 29.999, 0], [0, 30, 50]]) {
+    const h = await refinementHarness(-120, 0);
     h.run(`{
       const provider = reserveView.estimate;
-      let continuity = 0; globalThis.beginSettling = () => continuity++;
       reserveView.estimate = (...args) => {
-        const basis = { ...provider(...args), continuity };
+        const basis = provider(...args);
         const variation = Math.floor(performance.now() / 60000) % 2 ? ${spread / 2} : ${-spread / 2};
         return { ...basis, observedMinutes: ${observed}, remainingCorrectionPpm: -120 + variation };
       };
     }`);
-    h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(66000, 10);
-    h.playFor(305000, 7); h.playFor(110000, 7);
-    h.run('beginSettling()'); // Explicit new evidence context, not an ordinary rate ramp.
-    h.playFor(minutes * 60000, 7); h.playFor(35000, 10);
-    assert.ok(Math.abs(h.status().recovery.baselinePpm + expected) < 1e-6, `${minutes}/${spread}/${observed}`);
+    nextRefinement(h); assert.equal(h.status().recovery.baselinePpm, 0);
+    nextRefinement(h);
+    assert.ok(Math.abs(h.status().recovery.baselinePpm + expected) < 1e-6, `${spread}/${observed}`);
     assert.equal(h.status().recovery.mode, 'baseline');
   }
-  const h = await recoveryHarness(0);
-  h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(66000, 10);
-  h.playFor(305000, 7); h.playFor(2000000, 7);
+  const h = await refinementHarness(-100, 0);
   h.run(`{
     const provider = reserveView.estimate, at = performance.now();
     reserveView.estimate = (...args) => ({ ...provider(...args),
       remainingCorrectionPpm: performance.now() - at < 60000 ? -800 : -100 });
   }`);
-  h.playFor(2000000, 7); h.playFor(35000, 10);
+  nextRefinement(h); nextRefinement(h);
+  assert.equal(h.status().recovery.refinementQualification.reason, 'estimate-unstable');
+  nextRefinement(h);
   assert.ok(Math.abs(h.status().recovery.baselinePpm + 50) < 1e-6);
 });
 
-test('supported analysis gaps preserve settling; a recent provisional pass alone permits unavailable completion', async () => {
+test('scheduled refinement preserves supported gaps but cannot borrow missing or held evidence', async () => {
   for (const kind of ['supported', 'isolated-return', 'unknown', 'at-completion', 'held', 'repeated', 'expired']) {
-    const h = await recoveryHarness(0, { balancePpm: -200 });
+    const h = await refinementHarness(-200, 0);
     h.run(`{
       const provider = reserveView.estimate;
       globalThis.gap = false; globalThis.heldSample = null;
@@ -1918,26 +2104,26 @@ test('supported analysis gaps preserve settling; a recent provisional pass alone
         return gap ? { ...basis, available: false, supportedGap: ${kind !== 'unknown'}, reason: 'Analysis gap' } : basis;
       };
     }`);
-    h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(66000, 10);
-    h.playFor(305000, 7); h.playFor(2400000, 7);
+    h.run('window.refinementInput = { observedMinutes: 29 }');
+    nextRefinement(h); nextRefinement(h);
+    h.run('window.refinementInput = {}');
     if (kind === 'held') {
-      h.run('heldSample = performance.now() - 180000'); h.playFor(180000, 7);
+      h.run('heldSample = performance.now() - 180000');
     } else if (kind === 'repeated') {
       for (let i = 0; i < 4; i++) {
-        h.run('gap = true'); h.playFor(120000, 7);
-        h.run('gap = false'); h.playFor(60000, 7);
+        h.run('gap = true'); h.playFor(120000, 10, 10);
+        h.run('gap = false'); h.playFor(60000, 10, 10);
       }
     } else {
-      h.run('gap = true'); h.playFor(kind === 'expired' ? 1900000 : 180000, 7);
+      h.run('gap = true');
+      if (kind === 'expired') { nextRefinement(h); nextRefinement(h); }
+      else h.playFor(kind === 'isolated-return' ? 895000 : 180000, 10, 10);
       if (kind !== 'at-completion') h.run('gap = false');
     }
-    // A returned record earns no interval by itself. A real resumed analyser
-    // must confirm fresh observations; let the supported fixture advance too.
-    if (kind === 'supported') h.playFor(60000, 7);
-    h.playFor(35000, 10);
+    nextRefinement(h);
     const q = h.status().recovery.refinementQualification;
-    assert.equal(q.applied, ['supported', 'at-completion'].includes(kind), `${kind}: ${JSON.stringify(q)}`);
-    if (kind === 'at-completion') assert.equal(q.decisionSource, 'provisional');
+    assert.equal(q.applied, kind === 'supported', `${kind}: ${JSON.stringify(q)}`);
+    assert.equal(q.decisionSource, 'scheduled');
     if (kind === 'supported') {
       assert.equal(q.requestedStepPpm, 100);
       assert.ok(q.supportedGaps > 0);
@@ -1949,30 +2135,31 @@ test('supported analysis gaps preserve settling; a recent provisional pass alone
 
 test('elapsed support clips its boundary anchor with uneven advancing estimates across timing phases', async () => {
   let clipped = 0;
-  // With 75-second advancing observations, the last confirmed interval ends
-  // 65, 5, 20 or 35 seconds before completion. Do not extrapolate that tail.
-  for (const [phase, supported, approved] of [[0, 28 + 55 / 60, false],
-    [15000, 29 + 55 / 60, true], [30000, 29 + 40 / 60, true], [45000, 29 + 25 / 60, true]]) {
-    const h = await recoveryHarness(0, { balancePpm: -200 });
+  // Quantized advancing observations leave an unconfirmed tail. The boundary
+  // anchor may supply clipped support, but neither tail nor old ppm is borrowed.
+  for (const phase of [0, 15000, 30000, 45000]) {
+    const h = await refinementHarness(-200, 0);
     h.run(`{
       const provider = reserveView.estimate, origin = performance.now();
       reserveView.estimate = (...args) => ({ ...provider(...args),
-        sampleMs: Math.floor(performance.now() / 75000) * 75000 - 180000,
-        remainingCorrectionPpm: performance.now() - origin < 60000 ? -800 : -200 });
+        observedMinutes: window.evidenceReady ? 45 : 29,
+        sampleMs: Math.floor((performance.now() + ${phase}) / 75000) * 75000 - ${phase} - 180000,
+        remainingCorrectionPpm: performance.now() - origin < 900000 ? -800 : -200 });
     }`);
-    h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(66000, 10);
-    h.playFor(305000, 7); h.playFor(1510000 + phase, 7); h.playFor(35000, 10);
-    const q = h.status().recovery.refinementQualification;
-    assert.equal(q.applied, approved, JSON.stringify(q));
+    nextRefinement(h); nextRefinement(h);
+    h.run('window.evidenceReady = true');
+    const q = nextRefinement(h).refinementQualification;
+    assert.equal(q.applied, q.envelopeMinutes >= 29, JSON.stringify(q));
+    assert.equal(q.decisionSource, 'scheduled');
     assert.equal(q.spreadPpm, 0, 'Out-of-window anchor cannot veto settled evidence');
-    assert.ok(Math.abs(q.supportedMinutes - supported) < 1e-9);
+    assert.ok(q.supportedMinutes >= 28.5 && q.supportedMinutes < 30);
     assert.equal(q.envelopeMinutes, q.supportedMinutes);
-    if (approved && q.settlingMinutes < 29) clipped++;
+    if (q.applied && q.supportedMinutes > q.settlingMinutes) clipped++;
   }
   assert.ok(clipped, 'At least one phase needs the preceding interval rather than the old record span');
 });
 
-test('real fast-growth analysis can refine builder handback but still declines unstable balance', async () => {
+test('real fast-growth evidence survives builder handback for an independent scheduled decision', async () => {
   for (const unstable of [false, true]) {
     const h = harness(); await h.start();
     h.run(`{
@@ -2000,24 +2187,27 @@ test('real fast-growth analysis can refine builder handback but still declines u
     h.playFor(45 * 60000, 10, 10);
     assert.equal(h.status().recovery.building.phase, 'building');
     h.playFor(350000, 40, 40);
-    const completed = h.status(), q = completed.recovery.refinementQualification;
+    const completed = h.status();
     assert.equal(completed.recovery.building.active, false);
-    assert.equal(q.completionSource, 'building');
+    assert.equal(completed.recovery.baselinePpm, 0);
+    assert.equal(completed.actual, 1);
+    const q = nextRefinement(h, 40).refinementQualification;
+    assert.equal(q.decisionSource, 'scheduled');
     assert.equal(q.applied, !unstable, JSON.stringify(q));
     assert.ok(q.supportedMinutes >= 23 && q.envelopeMinutes >= 29);
     if (unstable) {
       assert.equal(q.reason, 'estimate-unstable');
-      assert.equal(completed.recovery.baselinePpm, 0);
+      assert.equal(h.status().recovery.baselinePpm, 0);
     } else {
       assert.equal(q.requestedStepPpm, 200);
-      assert.ok(Math.abs(completed.recovery.baselinePpm + 200) < 1e-6);
-      assert.equal(completed.actual, .9998);
+      assert.ok(Math.abs(h.status().recovery.baselinePpm + 200) < 1e-6);
+      assert.equal(h.status().target, .9998);
     }
     assert.equal(h.run('streamRateControl.report().events.filter(e => e.type === "reserve-baseline-refined").length'), unstable ? 0 : 1);
   }
 });
 
-test('confirmed short omissions in a real analyser preserve completion-time refinement support', async () => {
+test('confirmed short omissions in a real analyser preserve scheduled refinement support', async () => {
   const h = await recoveryHarness(0);
   h.run(`{
     const analysis = new ReserveAnalysis();
@@ -2025,7 +2215,7 @@ test('confirmed short omissions in a real analyser preserve completion-time refi
     reserveView.estimate = () => {
       const now = performance.now(), t = now / 1000;
       if (now - last >= 5000) {
-        const dip = t >= 1000 && t % 120 < 30;
+        const dip = t >= 1000 && t % 300 >= 100 && t % 300 < 125;
         // Independent unit-rate observations isolate analysis/qualification
         // from the actuator fixture's separately controlled reserve level.
         analysis.push({ ms: now, receiptMs: now, media: t,
@@ -2039,170 +2229,51 @@ test('confirmed short omissions in a real analyser preserve completion-time refi
   }`);
   h.run('streamRateControl.recovery(true, { refine: true })');
   h.playFor(66000, 10); h.playFor(45 * 60000, 7); h.playFor(35000, 10.25);
-  const q = h.status().recovery.refinementQualification;
+  h.playFor(120000, 10.25);
+  assert.equal(h.status().recovery.baselinePpm, 0);
+  const q = nextRefinement(h, 10.25).refinementQualification;
   assert.equal(q.applied, true, JSON.stringify(q));
   assert.equal(q.requestedStepPpm, 100);
-  assert.equal(q.decisionSource, 'fresh');
-  assert.equal(q.supportedGaps, 0);
+  assert.equal(q.decisionSource, 'scheduled');
+  assert.ok(q.supportedGaps > 0);
   assert.ok(q.supportedMinutes >= 23 && q.envelopeMinutes >= 29);
   assert.ok(Math.abs(h.status().recovery.baselinePpm + 100) < 1e-6);
 });
 
 test('supported duration excludes the entire unavailable interval on both sides of the 23-minute boundary', async () => {
   for (const [gapMinutes, approved] of [[5, true], [7, false]]) {
-    const h = await provisionalHarness();
-    h.run(`{
-      const provider = reserveView.estimate;
-      globalThis.supportMissing = false;
-      reserveView.estimate = (...args) => ({ ...provider(...args),
-        available: !supportMissing, supportedGap: supportMissing });
-    }`);
-    h.run('supportMissing = true'); h.playFor(gapMinutes * 60000, 7);
-    h.run('supportMissing = false'); h.playFor(90000, 7); h.playFor(35000, 10);
+    const h = await refinementHarness(-200, 0);
+    h.run('window.refinementInput = { observedMinutes: 29 }');
+    nextRefinement(h); nextRefinement(h);
+    h.run('window.refinementInput = { available: false, supportedGap: true }');
+    h.playFor(gapMinutes * 60000, 10, 10);
+    h.run('window.refinementInput = {}'); nextRefinement(h);
     const q = h.status().recovery.refinementQualification;
     assert.equal(q.applied, approved, JSON.stringify(q));
-    assert.equal(q.decisionSource, 'fresh', 'Available insufficient support cannot borrow a provisional pass');
+    assert.equal(q.decisionSource, 'scheduled');
     assert.ok(q.envelopeMinutes >= 29);
     assert.equal(q.supportedMinutes >= 23, approved);
     assert.ok(q.supportedMinutes <= 30 - gapMinutes);
   }
 });
 
-test('provisional qualification applies once at completion and preserves its original check time', async () => {
-  const h = await provisionalHarness();
-  const cached = h.status().recovery.provisionalQualification;
-  assert.equal(cached.applied, false); assert.equal(cached.requestedStepPpm, 100);
-  assert.equal(h.status().recovery.baselinePpm, 0);
-  h.run('provisionalInput = { available: false, supportedGap: true }');
-  h.playFor(35000, 10);
-  const completed = h.status().recovery;
-  const q = completed.refinementQualification;
-  assert.equal(q.decisionSource, 'provisional'); assert.equal(q.ms, cached.ms);
-  assert.ok(q.completionMs > q.ms && q.ageSeconds > cached.ageSeconds);
-  assert.equal(q.provisionalAgeSeconds, (q.completionMs - q.ms) / 1000);
-  assert.ok(Math.abs(completed.baselinePpm + 100) < 1e-6);
-  assert.equal(completed.provisionalQualification, null);
-  h.playFor(700000, 10);
-  const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
-  assert.equal(report.events.filter(e => e.type === 'reserve-baseline-refined').length, 1);
-  assert.equal(report.events.filter(e => e.type === 'reserve-refinement-qualified').length, 1);
-  assert.equal(report.events.find(e => e.type === 'reserve-refinement-qualified').ms, q.completionMs);
-  assert.equal(report.events.find(e => e.type === 'reserve-refinement-qualified').qualificationMs, cached.ms);
-  // A subsequent recovery cannot reuse the previous pass, even with a supported hole.
-  h.playFor(305000, 7); h.playFor(35000, 10);
-  assert.equal(h.status().recovery.refinementQualification.applied, false);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 100) < 1e-6);
-});
-
-test('provisional checks start five minutes after entry, renew only on schedule, and late ticks earn no backfill', async () => {
-  const h = await recoveryHarness(0, { balancePpm: -200 });
-  h.run('streamRateControl.recovery(true, { refine: true })');
-  h.playFor(2100000, 10);
-  assert.equal(h.status().recovery.provisionalQualification, null);
-  h.playFor(305000, 7);
-  const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
-  const entry = report.events.findLast(e => e.type === 'correct' && e.reserveMode === 'recovery').ms;
-  h.playFor(entry + 299000 - h.run('performance.now()'), 7);
-  assert.equal(h.status().recovery.provisionalQualification, null);
-  h.playFor(1000, 7);
-  const first = h.status().recovery.provisionalQualification;
-  assert.equal(first.ms, entry + 300000);
-  h.playFor(299000, 7);
-  assert.equal(h.status().recovery.provisionalQualification.ms, first.ms);
-  h.playFor(1000, 7);
-  assert.equal(h.status().recovery.provisionalQualification.ms, first.ms + 300000);
-  h.advance(660000, true);
-  assert.equal(h.status().recovery.provisionalQualification, null);
-  assert.equal(h.status().recovery.baselinePpm, 0);
-});
-
-test('fresh completion decisions supersede provisional tiers and rejected evidence cannot revive through a gap', async () => {
-  for (const input of [{ remainingCorrectionPpm: -149 }, { remainingCorrectionPpm: 0 },
-    { observedMinutes: 29 }, { remainingCorrectionPpm: -400 }]) {
-    const h = await provisionalHarness(0, -151);
-    assert.equal(h.status().recovery.provisionalQualification.requestedStepPpm, 100);
-    h.run(`provisionalInput = ${JSON.stringify(input)}`);
-    h.playFor(35000, 10);
-    const q = h.status().recovery.refinementQualification;
-    assert.equal(q.decisionSource, 'fresh');
-    assert.equal(q.applied, input.remainingCorrectionPpm === -149);
-    if (q.applied) assert.equal(q.requestedStepPpm, 50);
-  }
-  const h = await provisionalHarness();
-  h.run('provisionalInput = { remainingCorrectionPpm: 0 }'); h.playFor(5000, 7);
-  assert.equal(h.status().recovery.provisionalQualification, null);
-  h.run('provisionalInput = { available: false, supportedGap: true }'); h.playFor(35000, 10);
-  assert.equal(h.status().recovery.refinementQualification.applied, false);
-});
-
-test('provisional expiry is inclusive at ten minutes and held samples or missing checks cannot renew it', async () => {
-  for (const extra of [0, 5000]) {
-    const h = await provisionalHarness();
-    const cached = h.status().recovery.provisionalQualification;
-    h.run('provisionalInput = { available: false, supportedGap: true }');
-    const remaining = cached.ms + 600000 + extra - h.run('performance.now()');
-    h.playFor(remaining - 35000, 7); h.playFor(35000, 10);
-    const q = h.status().recovery.refinementQualification;
-    assert.equal(q.applied, extra === 0, JSON.stringify(q));
-    if (extra) assert.equal(q.provisionalReason, 'expired');
-    else assert.equal(q.completionMs - q.ms, 600000);
-  }
-  const h = await provisionalHarness();
-  const original = h.status().recovery.provisionalQualification;
-  h.run(`provisionalInput = { sampleMs: ${original.sampleMs} }`);
-  h.playFor(300000, 7);
-  assert.equal(h.status().recovery.provisionalQualification.ms, original.ms);
-  h.playFor(600000, 7);
-  assert.equal(h.status().recovery.provisionalQualification, null);
-});
-
-test('provisional passes cannot cross evidence changes or explicit cancellation', async () => {
-  for (const fault of ['continuity', 'source', 'correctionBaseRate', 'unknown', 'manual', 'opt-out', 'pause', 'stop']) {
-    const h = await provisionalHarness();
-    assert.ok(h.status().recovery.provisionalQualification);
-    if (fault === 'manual') h.run('streamRateControl.correct(-25)');
-    else if (fault === 'opt-out') h.run('streamRateControl.recovery(true, { refine: false })');
-    else if (fault === 'stop') await h.stop();
-    else if (fault === 'pause') {
-      h.run('state.userPausedStream = true'); h.aud.paused = true; h.event('pause');
-    } else {
-      h.run(`provisionalInput = ${fault === 'unknown' ? '{ available: false, supportedGap: false }'
-        : `{ ${fault}: ${fault === 'correctionBaseRate' ? '.9999' : '"changed"'} }`}`);
-      h.playFor(5000, 7);
-    }
-    assert.equal(h.status().recovery.provisionalQualification, null, fault);
-  }
-});
-
-test('provisional fallback respects the absolute recovery-headroom floor and near-balanced controls', async () => {
-  const h = await provisionalHarness(-465);
-  assert.equal(h.status().recovery.provisionalQualification.requestedStepPpm, 100);
-  h.run('provisionalInput = { available: false, supportedGap: true }'); h.playFor(35000, 10);
-  const q = h.status().recovery.refinementQualification;
-  assert.equal(q.decisionSource, 'provisional'); assert.equal(q.authorityLimited, true);
-  assert.ok(Math.abs(q.appliedStepPpm - 10) < 1e-6);
-  for (const ppm of [0, -25, 20]) {
-    const flat = await provisionalHarness(0, ppm);
-    assert.equal(flat.status().recovery.provisionalQualification, null);
-    flat.run('provisionalInput = { available: false, supportedGap: true }'); flat.playFor(35000, 10);
-    assert.equal(flat.status().recovery.refinementQualification.applied, false);
-  }
-});
-
-test('provisional fallback cannot exceed the session learning allowance', async () => {
-  const h = await provisionalHarness(0, -1000);
-  for (let cycle = 1; cycle <= 4; cycle++) {
-    assert.ok(h.status().recovery.provisionalQualification);
-    h.run('provisionalInput = { available: false, supportedGap: true }'); h.playFor(35000, 10);
-    const completed = h.status().recovery;
-    assert.equal(completed.refinementQualification.decisionSource, 'provisional');
-    assert.equal(completed.refinementQualification.requestedStepPpm, 200);
-    assert.ok(Math.abs(completed.baselinePpm + Math.min(300, cycle * 200)) < 1e-6);
-    assert.equal(completed.refinementQualification.applied, cycle < 3);
-    if (cycle >= 3) assert.equal(completed.refinementQualification.reason, 'authority-exhausted');
-    h.run('provisionalInput = {}'); h.playFor(120000, 10);
-    h.playFor(305000, 7); h.playFor(2100000, 7);
-  }
+test('independent refinement checks every fifteen minutes without backlog after a late callback', async () => {
+  const h = await refinementHarness(-200, 0);
+  const first = h.status().recovery.refinement.nextCheckMs;
+  h.playFor(first - h.run('performance.now()') - 1000, 10, 10);
+  assert.equal(h.status().recovery.refinementQualification, null);
+  h.playFor(1000, 10, 10);
+  assert.equal(h.status().recovery.refinementQualification.ms, first);
+  assert.equal(h.status().recovery.refinement.nextCheckMs, first + 900000);
+  h.aud.currentTime += 2700;
+  h.advance(2700000, true);
+  const now = h.run('performance.now()');
+  const r = h.status().recovery;
+  assert.equal(r.refinementQualification.ms, now);
+  assert.equal(r.refinement.nextCheckMs, now + 900000);
+  assert.equal(r.refinement.lastSettledMs, null);
+  assert.equal(r.baselinePpm, 0);
+  assert.equal(h.run('window.refinementEvents.length'), 0);
 });
 
 test('unknown gaps and changed evidence continuity, source or baseline cannot borrow old settling credit', async () => {
@@ -2219,45 +2290,13 @@ test('unknown gaps and changed evidence continuity, source or baseline cannot bo
       };
     }`);
     h.playFor(35000, 10);
+    h.playFor(120000, 10); nextRefinement(h);
     const completed = h.status().recovery;
     assert.equal(completed.mode, 'baseline'); assert.equal(completed.baselinePpm, 0, fault);
     assert.equal(completed.refinementQualification.reason, fault === 'unavailable'
       ? 'estimate-unavailable' : 'insufficient-settling-support', fault);
-    h.playFor(2000000, 10); // A consumed decision cannot be applied later.
     assert.equal(h.status().recovery.baselinePpm, 0, fault);
   }
-});
-
-test('graduated refinement applies only at completion and caps the session offset', async () => {
-  const h = await recoveryHarness(0, { balancePpm: -1000 });
-  h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(66000, 10);
-  const refinements = new Set();
-  for (const expected of [-200, -300, -300]) {
-    const before = h.status().recovery.baselinePpm;
-    h.playFor(31 * 60000, 10);
-    h.playFor(305000, 7); h.playFor(160000, 7);
-    assert.equal(h.aud.playbackRate, .99925);
-    assert.equal(h.status().recovery.baselinePpm, before); // Never learn at entry.
-    h.playFor(1860000, 7);
-    h.playFor(30000, 10.25); assert.equal(h.status().recovery.baselinePpm, before);
-    h.playFor(5000, 10.25);
-    assert(Math.abs(h.status().recovery.baselinePpm - expected) < 1e-6);
-    assert.equal(h.status().recovery.refinementQualification.requestedStepPpm, 200);
-    assert.ok(Math.abs(h.status().recovery.refinementQualification.appliedStepPpm - (before - expected)) < 1e-6);
-    h.playFor(160000, 10.25);
-    assert(Math.abs(h.aud.playbackRate - (1 + expected / 1e6)) < 1e-12);
-    assert.equal(h.status().recovery.reference, 10);
-    const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
-    report.events.filter(e => e.type === 'reserve-baseline-refined').forEach(e => refinements.add(e.sequence));
-  }
-  assert(Math.abs(h.status().recovery.learnedPpm + 300) < 1e-6);
-  assert.equal(h.status().recovery.initialBaselinePpm, 0);
-  assert.equal(refinements.size, 2);
-  // A same-station restart retains accepted learning, not a new 300ppm budget.
-  await h.stop(); await h.run('streamPlay("http://localhost/stream", "same")'); h.playFor(2000, 10);
-  assert(Math.abs(h.status().recovery.learnedPpm + 300) < 1e-6);
-  h.run('streamRateControl.selectStation("http://localhost/other")');
-  assert.equal(h.status().recovery, null);
 });
 
 test('supported native interruptions retain settling but reacquire health and replacement reference before completion', async () => {
@@ -2277,21 +2316,19 @@ test('supported native interruptions retain settling but reacquire health and re
     h.run('missing = true'); h.event('waiting'); h.playFor(30000, null);
     h.aud.src = h.aud.currentSrc = 'blob:owned-replacement'; h.aud.currentTime = 0;
     h.event('emptied'); h.playFor(70000, 12); h.playFor(50000, 7);
-    assert.equal(h.status().recovery.refinementPending, true);
+    assert.equal(h.status().recovery.refinementPending, false);
     assert.equal(h.status().recovery.baselinePpm, 0);
     assert.equal(h.status().recovery.reference, 12, 'Replacement must earn its own reference');
     if (resumed) { h.run('missing = false'); h.playFor(60000, 7); }
     h.playFor(40000, 13);
-    const q = h.status().recovery.refinementQualification;
-    assert.equal(q.applied, supported && balancePpm === -200, JSON.stringify(q));
+    assert.equal(h.status().recovery.baselinePpm, 0, 'Completion cannot apply cached evidence');
+    h.playFor(120000, 13);
+    const q = nextRefinement(h, 13).refinementQualification;
+    assert.equal(q.applied, supported && resumed && balancePpm === -200, JSON.stringify(q));
     if (supported && resumed) {
       assert.ok(q.supportedGaps > 0);
       assert.equal(q.requestedStepPpm, balancePpm === -200 ? 100 : 0);
-    } else if (q.applied) assert.equal(q.decisionSource, 'provisional');
-    else assert.equal(q.reason, resumed ? 'insufficient-settling-support' : 'estimate-unavailable');
-    const baseline = h.status().recovery.baselinePpm;
-    h.playFor(120000, 10);
-    assert.equal(h.status().recovery.baselinePpm, baseline, 'One completion consumes the opportunity');
+    } else assert.equal(q.reason, resumed ? 'insufficient-settling-support' : 'estimate-unavailable');
   }
 });
 
@@ -2317,28 +2354,29 @@ test('same-recovery interruptions retain the opportunity but cannot manufacture 
       h.aud.src = h.aud.currentSrc = 'blob:replacement'; h.event('emptied');
     }
     if (interruption === 'backward') { h.aud.currentTime -= 60; h.playFor(5000, 10); }
-    assert.equal(h.status().recovery.refinementPending, true, interruption);
+    assert.equal(h.status().recovery.refinementPending, false, interruption);
     h.playFor(25000, 10);
     assert.equal(h.status().recovery.mode, 'recovery', interruption);
     assert.equal(h.status().recovery.baselinePpm, 0, interruption);
     h.playFor(150000, 10);
     assert.equal(h.status().recovery.baselinePpm, 0, interruption);
     assert.equal(h.status().recovery.refinementPending, false, interruption);
-    assert.equal(h.status().recovery.refinementQualification.reason, 'insufficient-settling-support');
+    assert.equal(h.run('streamRateControl.report().events.some(e => e.type === "reserve-baseline-refined")'), false);
     // A later uninterrupted recovery can earn support; no deferred catch-up.
     h.playFor(305000, 7); h.playFor(2000000, 7); h.playFor(150000, 10);
+    nextRefinement(h);
     assert.ok(Math.abs(h.status().recovery.baselinePpm + 50) < 1e-6, interruption);
     const report = JSON.parse(h.run('JSON.stringify(streamRateControl.report())'));
     assert.equal(report.events.filter(e => e.type === 'reserve-baseline-refined').length, 1, interruption);
   }
 });
 
-test('explicit cancellation and mid-cycle opt-in cannot earn a baseline refinement', async () => {
+test('explicit cancellation cannot earn refinement; mid-recovery opt-in waits for an independent check', async () => {
   for (const interruption of ['manual', 'opt-out', 'normal', 'disable', 'recovery-off', 'station']) {
     const h = await recoveryHarness(0);
     h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(66000, 10);
     h.playFor(305000, 7); h.playFor(110000, 7);
-    assert.equal(h.status().recovery.refinementPending, true);
+    assert.equal(h.status().recovery.refinementPending, false);
     if (interruption === 'manual') h.run('streamRateControl.correct(0)');
     if (interruption === 'opt-out') h.run('streamRateControl.recovery(true, { refine: false })');
     if (interruption === 'normal') h.run('streamRateControl.normal()');
@@ -2357,28 +2395,14 @@ test('explicit cancellation and mid-cycle opt-in cannot earn a baseline refineme
   h.run('streamRateControl.recovery(true, { refine: true })');
   h.playFor(150000, 10); assert.equal(h.status().recovery.baselinePpm, 0);
   h.playFor(305000, 7); h.playFor(2000000, 7); h.playFor(150000, 10);
+  nextRefinement(h);
   assert(Math.abs(h.status().recovery.baselinePpm + 50) < 1e-6);
 });
 
-test('refinement truncates at the absolute floor and never speeds up a baseline already below it', async () => {
-  for (const baseline of [-460, -474, -480]) {
-    const h = await recoveryHarness(baseline, { balancePpm: -1000 });
-    h.run('streamRateControl.recovery(true, { refine: true })'); h.playFor(66000, 10);
-    for (let i = 0; i < 2; i++) {
-      h.playFor(31 * 60000, 10);
-      h.playFor(305000, 7); h.playFor(2000000, 7); h.playFor(50000, 10);
-      const expected = baseline < -475 ? baseline : -475;
-      assert(Math.abs(h.status().recovery.baselinePpm - expected) < 1e-6);
-      assert(Math.abs(h.status().target - (1 + expected / 1e6)) < 1e-12);
-      assert.equal(h.status().recovery.refinementQualification.authorityLimited, true);
-    }
-  }
-});
-
-for (const deficit of [100, 200]) test(`refinement feedback progressively spaces recoveries and settles a synthetic ${deficit}ppm deficit`, async () => {
+for (const deficit of [100, 200]) test(`independent refinement settles a synthetic ${deficit}ppm deficit before ordinary recovery`, async () => {
   const h = await recoveryHarness(0, { balancePpm: -deficit }); h.run('streamRateControl.recovery(true, { refine: true })');
   let end = 18, minimum = 18;
-  const entries = [], learned = [];
+  const entries = [], learned = []; let firstLearned = null;
   h.aud.buffered = { length: 1, start: () => 0, end: () => end };
   for (let second = 1; second <= 96 * 3600; second++) {
     h.aud.currentTime += h.aud.playbackRate; end += 1 - deficit / 1e6;
@@ -2386,10 +2410,10 @@ for (const deficit of [100, 200]) test(`refinement feedback progressively spaces
     const before = h.status().recovery; h.advance(1000);
     const after = h.status().recovery;
     if (before.mode === 'baseline' && after.mode === 'recovery') entries.push(second);
-    if (after.baselinePpm !== before.baselinePpm) learned.push(Math.round(after.baselinePpm));
+    if (after.baselinePpm !== before.baselinePpm) { firstLearned ??= second; learned.push(Math.round(after.baselinePpm)); }
   }
   assert(entries.length >= 3); // A tolerated 25ppm residual still needs occasional recovery.
-  assert(entries[2] - entries[1] > entries[1] - entries[0]);
+  assert.ok(firstLearned < entries[0], 'Refinement does not require a completed recovery');
   assert(Math.abs(h.status().recovery.baselinePpm + deficit - 25) < 1e-6);
   assert.deepEqual(learned, deficit === 100 ? [-50, -75] : [-100, -150, -175]);
   assert(minimum > 15.9, minimum);
@@ -2530,6 +2554,8 @@ test('hide/show retains healthy acquisition, entry and refinement; actual sample
   h.playFor(2000000, 7);
   h.document.hidden = true; h.document.dispatchEvent(new Event('visibilitychange'));
   h.playFor(40000, 10.25);
+  assert.equal(h.status().recovery.baselinePpm, 0, 'Hidden completion is not a refinement opportunity');
+  h.playFor(120000, 10.25); nextRefinement(h, 10.25);
   assert(Math.abs(h.status().recovery.baselinePpm + 50) < 1e-6);
 
   for (const hidden of [false, true]) for (const gap of [15000, 15001]) {
@@ -2580,7 +2606,7 @@ test('fresh startup during recovery replaces its exit reference, retains refinem
     h.aud.src = h.aud.currentSrc = 'blob:fresh-recovery'; h.event('emptied');
     h.playFor(55000, reserve);
     assert.equal(h.status().recovery.reference, 10);
-    assert.equal(h.status().recovery.refinementPending, true);
+    assert.equal(h.status().recovery.refinementPending, false);
     h.playFor(30000, reserve);
     assert.equal(h.status().recovery.reference, reserve);
     assert.equal(h.status().recovery.mode, 'recovery');

@@ -39,7 +39,7 @@ The universal ten-second startup request is independent of rate control.
 ## Optional gradual reserve building
 
 This local candidate is **off by default**, including on the test sites. During
-active playback with recovery and refinement enabled, the console controls are:
+active playback with reserve recovery enabled, the console controls are:
 
 ```js copy Copy Reserve Building Controls
 streamRateControl.reserveBuilding(true)
@@ -103,11 +103,11 @@ Building and withdrawal keep the learned baseline fixed and add no startup wait,
 fetch, decoder replacement or playback command. Low-reserve monitoring continues
 through known ramps. Below the ordinary entry threshold, withdrawal pauses
 speed-up; sustained emergency reserve can resume building within the same
-attempt. Ordinary recovery continues monitoring, but cannot cancel an enabled fast
-builder or complete below its configured target while it owns the rate. Emergency takeover
-starts from the actual applied rate and cancels unfinished refinement approval.
+attempt. An enabled fast builder replaces an ordinary recovery episode, including
+its unfinished ramp, and takes the actual applied rate as its ramp start. It clears
+that episode's persistence rather than leaving a hidden recovery to resume later.
 
-After settling at baseline, including any refinement accepted at handback, both
+After settling at the unchanged accepted baseline, both
 fresh current and low reserve must remain at least target minus 2 seconds for
 thirty healthy seconds before their operational
 references are promoted to **at least the target**. At the defaults, this gives
@@ -119,10 +119,11 @@ observations and persistence must still qualify, but a two-second replacement
 buffer cannot lower the protected destination. Without this opt-in, ordinary
 source-scoped reference acquisition remains unchanged.
 
-Opt-out retains its existing recovery handover. Refinement opt-out and manual
-recovery/rate-control suspension abort an active attempt without clearing the
-reserve-building preference. These aborts discard pending builder refinement and
-reference promotion. With ordinary recovery still enabled, controlled withdrawal
+Explicit builder opt-out and manual recovery/rate-control suspension abort an
+active attempt without clearing the reserve-building preference unless building
+itself was disabled. Refinement opt-out does not abort building or disable its
+future use. Aborts discard pending reference promotion. With ordinary recovery
+still enabled, controlled withdrawal
 follows its live required rate, or the learned baseline when recovery is inactive,
 even below the reserve entry threshold. Ordinary recovery starting or completing
 during withdrawal changes that destination without a detour through normal speed.
@@ -147,40 +148,14 @@ re-enabling an explicitly disabled episode waits for handback. Another
 station or reload discards the opt-in.
 
 The analyser continues normalizing actual rate history against the learned
-baseline. Before successful withdrawal begins, the builder qualifies one
-provisional refinement and ramps directly towards that proposed baseline,
-avoiding a detour through its old baseline. Withdrawal-gain prediction uses the
-proposed destination too. The learned baseline stays frozen until withdrawal
-reaches that destination and ordinary recovery no longer needs the rate.
-It uses the existing thirty-minute observation/settling qualification
-and 200/100/50/25ppm graduation for remaining-correction magnitudes strictly above
-300/150/75/25ppm. Negative estimates add slowdown within the shared session/headroom
-limits. Positive estimates can remove existing slowdown, capped at normal speed;
-they cannot authorize faster-than-normal playback or move the initially captured
-negative-learning floor. Ordinary recovery refinement remains depletion-only.
-The normalized estimate excludes deliberate building growth. Builder qualification
-also requires finite balance/remaining estimates and a non-future sample no more
-than 285 seconds old; it never borrows ordinary recovery's provisional-gap pass.
-Evidence invalidation during withdrawal discards the proposal and returns towards
-the unchanged baseline through the same bounded slew. A rejected proposal cannot
-be replaced with a new refinement during that withdrawal. Renewed building or
-ordinary-recovery takeover discards the old proposal; a subsequent successful
-return needs a new decision. Rejected evidence does not delay handback.
-Cancellation, opt-out
-and manual intervention grant no builder refinement. Assisted ordinary recovery
-does not apply another decision before builder handback.
-
-Handback commits the proposed correction once, with no second rate ramp or jump.
-The existing refinement notification follows that commitment at the already
-reached target, and diagnostics distinguish
-`completionSource: "building"` from `"recovery"`, with `direction`, requested/applied
-step magnitudes, signed `baselineDeltaPpm` for accepted changes, resulting baseline
-and `normalSpeedLimited`. Accepted changes clear old surplus-release evidence;
-the patient growth safeguard still needs fresh support and retains its existing
-48-hour/300-second rules. Handback then clears unfinished learning evidence;
-later episodes need fresh settling support. Building, return
-and assisted recovery still earn no surplus-release support. Controller status includes the
-builder's waiting/building/returning/handover/suspended phase, frozen baseline,
+baseline, excluding deliberate building growth from Remaining correction.
+Withdrawal predicts gain towards the accepted baseline and returns there through
+the existing bounded slew. Neither successful handback nor cancellation approves
+refinement or emits its checkpoint event. Valid settling records survive handback,
+so independent scheduled refinement can use them later without another recovery.
+Building and return still earn no patient surplus-release support.
+Controller status includes the
+builder's waiting/building/returning/suspended phase, frozen baseline,
 episode start, predicted return gain, band latch and target rate. Phase and rate
 changes use the existing bounded event log. These offline and disposable-browser
 checks do not establish audible acceptance or deployment; listening should cover
@@ -211,13 +186,13 @@ nominal balance selects total −560ppm regardless of the learned baseline.
 Unqualified evidence or refinement opt-out selects −500ppm immediately; it
 never delays recovery. An episode keeps its selected target across interruptions
 and decoder replacements; later estimates cannot resize it. The next episode
-chooses afresh. Sizing grants no baseline refinement, which still occurs only
-at completion. A settled estimate can be wrong, and the −750ppm cap cannot
+chooses afresh. Sizing grants no baseline refinement; scheduled refinement owns
+baseline changes. A settled estimate can be wrong, and the −750ppm cap cannot
 rebuild reserve against an equally large or larger actual depletion rate.
 
 The 5s entry and 10s completion floors prevent a low startup reference becoming
-the normal recovery destination. After successful completion and its refinement
-check, each acquired current-source reference below 10s is promoted to 10s.
+the normal recovery destination. After successful completion, each acquired
+current-source reference below 10s is promoted to 10s.
 Later recoveries therefore use the ordinary 8s entry/10s completion band rather
 than returning to 5s entry. Higher references remain unchanged; missing or
 obsolete-source references are not promoted. Current-only fallback completion
@@ -249,14 +224,14 @@ pauses, waits and seamless HTTP retries retain both references and never adopt o
 or downward steps. All interruptions still clear observation/persistence credit;
 incomplete acquisition restarts on interruption.
 
-A fresh source during recovery retains the recovery mode and pending refinement.
+A fresh source during recovery retains the recovery mode and refinement schedule.
 The actuator resumes that mode's target (the retained episode target during recovery, otherwise the
 accepted baseline) before collecting the new reference. Until acquisition
 finishes for a channel, its old S remains visible with reason
 `acquiring-reference`, but earns no entry/exit credit. After replacement, each
 channel needs fresh acquisition and persistence; current-only completion still
 requires low to remain unusable throughout its thirty seconds. A successful exit
-consumes pending refinement once. A newly supplied
+does not itself evaluate refinement. A newly supplied
 buffer may therefore allow recovery to complete without slowly rebuilding to an
 obsolete reserve. This is still not proof that refinement was justified.
 
@@ -280,7 +255,7 @@ reference for the current source as well as a fresh observation.
 `authority` retains the latest episode's target/requested ppm, sizing reason,
 estimate age, cap status and settling qualification. The corresponding
 `reserve-recovery-authority` event is emitted once at entry, separately from
-completion-time refinement. Before the first episode, `authority` is null.
+scheduled baseline refinement. Before the first episode, `authority` is null.
 Wider-rate browser/audio qualification remains separate from the offline tests;
 this guide does not assert deployment or a change to an already loaded page.
 `report()` includes that status and bounded reference/target-transition events;
@@ -303,8 +278,8 @@ fitted element rate as before. The measured reserve slope is unchanged.
 `baseRate`. Only currently available evidence gets these values. Rate changes
 start a new section but retain supported normalized history. A previous display retains its original
 correction/reference rather than being rebased from stale evidence. Automatic
-refinement now uses this same normalized calculation at recovery completion,
-with a fixed amber source and growing/up-to-four-hour history by default, independent
+refinement uses this same normalized calculation at its scheduled opportunities,
+with a fixed amber source and the shared growing history, independent
 of display controls, as described below.
 
 The value describes balance, not a recovery instruction.
@@ -338,10 +313,9 @@ has settled. Plain `recovery()` starts without refinement on a new session;
 repeated calls preserve the existing refinement choice. This does not update
 running pages or enable learning merely because recovery is already enabled.
 
-Decide once at successful recovery completion, or successful builder handback,
-using fresh, settled **normalized Remaining correction**, replacing the
-separate pre-entry direction snapshot/veto. The automatic estimate uses amber
-pre-append low and growing history capped at four hours by default, through the shared
+Check every **fifteen minutes**, independently of recovery or builder completion,
+using fresh, settled **normalized Remaining correction**. The automatic estimate
+uses amber pre-append low and the shared growing history, through the
 `reserveView.estimate('amber')` calculation. The display uses the same
 cap, with no separate Trend window control. The graph's visibility,
 trace checkboxes, diagnostic source override and historical view cannot change learning.
@@ -371,18 +345,29 @@ unsupported playback and unexplained clocks/rates still invalidate analysis.
 Long history may lag a genuine slope change;
 stability is not a ±25ppm accuracy guarantee.
 
-While a recovery has pending
-refinement, the controller checks the same qualifier every five minutes and
-remembers one passing decision for at most ten real minutes. Nothing is applied
-early. At completion, a fresh decision always takes precedence; only an
-unavailable estimate through an explicitly supported gap can use that remembered
-pass. Available but unsettled, unstable or non-depleting evidence cannot be
-overridden. Held samples, retries and status reads do not renew approval, and
-missed checks are not backfilled. Changed evidence identity/baseline, unsupported
-gaps, contrary qualified evidence and explicit cancellation invalidate it.
-Supported automatic same-station interruptions can retain it without retaining
-health/reference persistence. Completion consumes it once, through the same
-graduated steps and authority caps, without a delayed exit or catch-up check.
+Apply only during healthy, advancing playback at the settled accepted baseline,
+with no building, recovery, return ramp or pending reserve entry. Reserve safety
+takes priority. A blocked or failed opportunity waits for the next fifteen-minute
+check; missed callbacks never replay a backlog. Completion never applies a
+refinement or clears valid settling evidence. There is no provisional approval
+cache or permission to use currently unavailable evidence.
+
+After an accepted change actually settles at baseline, freeze a minimum wait
+from the remaining correction after the **applied**, possibly clipped, step:
+
+| Absolute remaining correction | Minimum wait |
+| --- | --- |
+| Greater than 75ppm | 3 hours |
+| Greater than 25ppm, at most 75ppm | 4 hours |
+| At most 25ppm | 6 hours |
+
+A smaller residual at a later opportunity can require a longer tier, never a
+shorter wait than the frozen minimum. Reversing the previous change requires
+at least six hours since it settled. Failed, held and zero-sized decisions do
+not renew cooldown. A safety interruption retains an accepted change; cooldown
+starts only once its baseline is reached during healthy playback. The first
+qualified change has no artificial multi-hour startup delay. Rebuild/recovery
+completion does not restart or accelerate the schedule.
 
 Qualification requires an available fit with at least thirty minutes of
 within-section observations and recent estimate updates from the same evidence
@@ -405,7 +390,7 @@ must currently be available, and raw input must remain fresh within fifteen
 seconds. The normal 270s confirmation hold applies. Repeated or prolonged gaps can still fail the
 supported-duration/envelope requirements; unsupported interruptions and baseline changes clear
 support.
-Completion diagnostics now include continuity, section count and supported-gap
+Decision diagnostics include continuity, section count and supported-gap
 count. Recovery entry/exit thresholds and authority are unchanged.
 
 The current normalized deficit (negative Remaining correction) chooses the step:
@@ -414,25 +399,34 @@ more than 300ppm requests −200ppm; more than 150ppm requests −100ppm; more t
 Exact 300/150/75/25ppm belong to the smaller step, with sub-microppm roundoff
 removed before comparison. Compare against the
 baseline being returned to, not the temporarily slowed recovery rate or a
-second fixed 500ppm subtraction. At builder handback only, positive Remaining
-correction mirrors these steps to remove slowdown, capped at normal speed as
-described above. Near-balanced or unsettled evidence withholds refinement;
-ordinary recovery also withholds it for rising evidence. Rejection never delays
-exit or schedules catch-up. An unavailable ordinary-recovery completion can use
-only the bounded provisional exception above; builder handback cannot.
-The first recovery may qualify after earning sufficient support.
+second fixed 500ppm subtraction. Positive Remaining correction mirrors these
+steps to remove slowdown, capped at normal speed. Both directions use the same
+scheduled qualification; neither needs another reserve episode.
 
-`status().recovery.provisionalQualification` exposes the remembered check,
-`sampleMs`, `expiresAt`, `qualificationAgeSeconds` and `expired`, separately from
-the final `refinementQualification`. `provisionalReason` explains a cleared pass.
-Final decisions identify `decisionSource` (`fresh` or `provisional`) and
-`completionMs`; provisional decisions preserve the original qualification `ms`
-and include `provisionalAgeSeconds`. Their `ageSeconds` is the underlying sample
-age at completion. Ten minutes since qualification can mean roughly thirteen
-minutes since the underlying sample because of confirmation lookahead. These
-fields are included in the existing report, with no new collector or toast.
-Controller events keep their `ms` at completion/application time and carry the
-original check time separately as `qualificationMs`, preserving event chronology.
+### A supported daily bracket can be balanced enough
+
+Store 24 closed hourly summaries plus a current accumulator, using supported
+nominal-balance intervals from the existing estimate path. A valid hour needs
+45 supported minutes, including 20 in each half. A hold requires a full day's
+age, at least 20 supported hours overall and four in each six-hour quarter.
+Valid hourly means must extend strictly beyond both −25 and +25ppm relative to
+the accepted baseline, while the time-weighted mean remains within **±50ppm**.
+Raw extrema alone cannot establish adequate balance.
+
+Re-evaluate the same conditions at each opportunity. Lost support, aged-out
+excursions or a mean outside the allowance releases the hold without authorizing
+an adjustment. Qualification, cooldown and reserve safety still apply. Known
+rate/baseline changes retain nominal summaries and rebase them against the new
+baseline; they do not fabricate a bracket from residuals at different rates.
+Changed analysis identity starts new guard evidence. Missing, held, future,
+stale or unavailable estimates earn no support; gaps are not interpolated.
+Building/recovery stay available throughout a hold.
+
+This is an adequate observed bracket, not proof of periodicity. Before a supported
+day exists, ordinary qualification/scheduling can refine and can still follow
+the daily cycle. Genuine shifts may reopen learning slowly; a 48-hour cycle is
+not reliably rejected. The allowance accepts modest drift and protection work:
+50ppm corresponds to 4.32 seconds/day of unprotected reserve movement.
 
 Nothing changes the baseline at entry. Entry threshold, five-minute persistence,
 S, −500ppm recovery target, thirty-second exit persistence and 4.9ppm/s slew are
@@ -442,12 +436,11 @@ Learning stops at 300ppm below the initially captured baseline, or −475ppm
 absolute, whichever is reached first. The latter retains at least 25ppm of
 additional slowing authority for recovery; a final step can therefore be smaller
 than 25ppm. Negative refinement leaves an initial baseline below −475ppm unchanged.
-Successful builder handback can release slowdown earlier; the patient surplus
-safeguard below can release it separately. Neither moves the initially captured
+Scheduled bidirectional refinement and the patient surplus
+safeguard below can release slowdown. Neither moves the initially captured
 negative-learning floor. There is no localStorage persistence.
 
-The refinement opportunity is armed at recovery
-entry and retained across same-station waits, pauses, retries/reconnections,
+The schedule and cooldown survive same-station waits, pauses, retries/reconnections,
 decoder changes, missing reserve, frozen/backward clocks and stale samples.
 All interruptions clear health-observation and exit-persistence credit. Supported
 same-station gaps retain real settling records provisionally; unavailable time
@@ -456,11 +449,10 @@ validation, hard faults, deliberate pause/stop or a changed evidence continuity,
 measurement source or normal baseline discard settling support. Accepted section,
 rate and reference changes alone do not. Healthy playback must earn fresh support to refine,
 but only the normal fresh thirty seconds above the reference to complete recovery.
-Successful completion consumes the decision once, whether applied or withheld.
 Manual commands, explicit recovery/refinement opt-out and station changes still
 cancel pending learning; reload discards it. Enabling refinement in an
-already-running recovery does not retroactively qualify it. After a settled
-return, a later recovery entered with refinement enabled can qualify.
+already-running recovery grants no immediate decision; after a settled return,
+a scheduled opportunity can qualify without another recovery.
 Accepted baselines survive same-station restarts without renewing the 300ppm
 budget; station changes/reload discard them. Turning refinement off with
 `recovery(true, { refine: false })` retains the accepted baseline and cancels
@@ -478,24 +470,33 @@ Test-site defaults remain limited to m/p/t/f; other hosts stay explicitly opt-in
 
 `status().recovery` and `report()` expose `initialBaselinePpm`, `baselinePpm`,
 `learnedPpm`, `refinementEnabled`, `refinementPending` and
-`refinementQualification`. During recovery the latter is pending. Completion
-records reason, normalized remaining/nominal ppm, baseline, section IDs, evidence
+`refinementQualification`. The latter reports the latest scheduled decision:
+reason, normalized remaining/nominal ppm, baseline, section IDs, evidence
 age/duration, `supportedMinutes`, `envelopeMinutes`, explanatory settling update
 count/span/spread, requested/applied step, authority
 limiting and resulting baseline in `reserve-refinement-qualified`.
 An accepted change also adds a `reserve-baseline-refined` report event. Controller reports are included in ordinary MR exports; collector 6 requests an extra MR+RS save after refinement.
+`refinementPending` now means an accepted baseline change has not yet settled,
+not an approval waiting for recovery completion. `recovery.refinement` reports
+`nextCheckMs`, `lastSettledMs`, `minimumWaitHours`, `cooldownRemainingSeconds`,
+`blockedReason` and `guard` coverage, hourly range and weighted mean.
+`decisionSource` distinguishes `scheduled` from `patient-surplus`.
+`reserve-cycle-held`/`reserve-cycle-released` record transitions only; the existing
+bounded log does not gain a per-tick guard event. Provisional status fields are removed.
 No visual control, collector-schema change, deployment or session handover is
 part of this local implementation.
 
 ## Patient high-reserve surplus release
 
-This uses the same `recovery.refine` permission as negative baseline refinement.
+This uses the same refinement owner and `recovery.refine` permission as ordinary
+bidirectional refinement, including its cooldown, reversal protection and limits.
 Manual recovery without refinement does not silently acquire another controller.
 There is no new timer, console toggle, persistence or estimator/graph setting.
 
 While healthy playback progresses at a settled negative baseline, retain fresh,
 advancing control estimates every five minutes for 48 hours plus one boundary
-anchor. Evaluate hourly after the first 48 hours. Time-weight adjacent supported
+anchor. Evaluate at eligible scheduled opportunities, at most hourly after the
+first 48 hours. Time-weight adjacent supported
 records; missing/held evidence, interrupted playback and clock gaps earn no
 bridged time, including interruptions between scheduled records. Earlier valid
 records survive ordinary gaps and age normally. True estimator invalidation,
@@ -506,7 +507,10 @@ Require at least **42 supported hours total and 20 hours in each 24-hour half**,
 a mean Remaining correction **strictly above +5ppm**, and current, fresh
 **Reserve low strictly above 300 seconds**. Current reserve is not a fallback.
 Neither high reserve by itself nor a positive latest estimate is enough.
-Ordinary reserve recovery takes priority when its persistence qualifies.
+Pending reserve entry, active reserve corrections and ramps take priority.
+A passing ordinary decision has precedence; one opportunity applies at most
+one change. The stronger patient evidence may pass an ordinary cycle hold,
+but cannot bypass shared cooldown, reversal protection or authority limits.
 
 Release half the positive mean, rounded down to 25ppm increments, with a
 minimum request of 25ppm and a maximum of **200ppm**. For example, +80 requests
@@ -830,8 +834,8 @@ never enter the slope fit or advance its `sampleMs`. Missing input, masked edges
 and longer or stale tails still leave gaps. This avoids losing whole settling
 intervals to confirmed short dips without changing the 23-minute support rule,
 held-sample checks or the recovery-authority rule's separate fitted-sample age limit.
-Retaining history does not itself grant permission to refine; completion-time
-settling and deficit qualification still apply.
+Retaining history does not itself grant permission to refine; scheduled
+settling, cooldown and cycle qualification still apply.
 This preserves longer evidence through bounded noise, not a guaranteed ±25ppm
 error bound: large retained outliers, small missed steps and changing noise
 occupancy can still bias an estimate, especially over short durations.
@@ -840,7 +844,7 @@ previously released points. The four-and-a-half-minute nominal hold covers the
 120s dip, its 60s returning flank, the edge detector's 60s right flank and 30s
 quarantine radius. It can lengthen if a dependent decision is not ready;
 stale estimates are withheld rather than force-published.
-Detection can miss small/noisy edges. Display and completion-time refinement
+Detection can miss small/noisy edges. Display and scheduled refinement
 use the same amber/growing estimate. Trace visibility changes drawing only,
 never collection, estimation or playback.
 
@@ -860,7 +864,7 @@ For extended testing, `reserveView.averagingHours()` reads the current hours;
 `reserveView.averagingHours(6)` selects a numeric 2, 3, 4 or 6 hours for this tab.
 It changes both display/refinement fitting and analysis retention, not graph History.
 Reducing the window prunes older analysis immediately; increasing cannot restore it.
-Changing the window clears unfinished refinement settling and provisional approval,
+Changing the window clears unfinished refinement settling and cycle-guard evidence,
 but preserves learned correction, reserve references, recovery and playback.
 Saved graph estimates retain their original window labels, with a trace break at changes.
 There is no persistence or UI control; reload restores four hours. Re-selecting
@@ -884,7 +888,7 @@ differences contribute no slope leverage; known ramps need not restart history.
 A command still checks live source/readiness/rate as well as the last sample.
 Correlated noise, missed edges and changing supply can produce a misleading
 nominal rate. Reserve thresholds do not use the estimate; refinement uses its
-explicit fixed-source/window request and completion-time settling gate above.
+explicit fixed-source/window request and scheduled settling gate above.
 
 Normalization integrates advancing media time divided by actual playback rate.
 The fitted quantity is reserve plus media progress minus this unit-rate clock;

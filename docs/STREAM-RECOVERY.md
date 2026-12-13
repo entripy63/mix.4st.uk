@@ -573,8 +573,8 @@ its own max(5s, S−2s, 0.75S) for five continuous minutes requests −500ppm to
 Thirty continuous seconds of usable low at or above its own max(10s, S) requests baseline
 again. Current reserve can finish recovery only while low is unusable throughout
 its own thirty-second qualification at or above max(10s, S); returning usable low cancels fallback.
-Acquisition retains the measured reference. After successful completion and
-refinement evaluation, each acquired current-source reference below 10s is
+Acquisition retains the measured reference. After successful completion,
+each acquired current-source reference below 10s is
 promoted to 10s, establishing the ordinary 8–10s band for later recoveries.
 Higher, missing and obsolete-source references are unchanged. Diagnostics retain
 the acquired median and acquisition time separately from the control reference.
@@ -607,25 +607,42 @@ m/p/t/f startup and opt-in elsewhere. It uses the shared four-hour amber estimat
 normalized to the normal learned baseline even during recovery, not the
 superseded pre-entry ten-minute amber direction veto.
 
-At recovery completion fresh, settled evidence can request 200/100/50/25ppm slower
-steps for deficits strictly above 300/150/75/25ppm. Qualification requires thirty
+Every fifteen minutes fresh, settled evidence can request 200/100/50/25ppm
+toward balance for residual magnitudes strictly above 300/150/75/25ppm. Both signs
+use one scheduled learner, independently of reserve episodes. Qualification requires thirty
 observed minutes, at least twenty-three supported minutes over a twenty-nine-minute
 envelope in the last thirty minutes, recent advancing updates and at most 50ppm
-spread. Five-minute checks during recovery retain at most one passing decision
-for ten real minutes, usable only when completion's estimate is unavailable
-through an explicitly supported gap. Available failing evidence takes precedence;
-identity/baseline changes, unsupported gaps and contrary qualified evidence
-invalidate the cached pass. Nothing applies early, delays exit or catches up later.
+spread. Only healthy settled-baseline playback can apply a change; active building,
+recovery, ramps and pending reserve entry take precedence. Neither completion
+learns or clears valid settling records. There is no provisional approval cache
+or catch-up backlog. Rebuild displaces recovery, starts from the actual rate and
+returns to baseline without restoring the displaced episode.
 See the [refinement guide](../tools/manual-stream-rate/README.md#experimental-recovery-baseline-refinement)
 for qualification and status. Learning is capped at 300ppm below the initial
-baseline and −475ppm absolute, preserving 25ppm recovery headroom. There is no
-upward learning or reload persistence; stability is not an accuracy guarantee.
+baseline and −475ppm absolute, preserving 25ppm recovery headroom. Positive
+adjustments remove slowdown only, stopping at normal speed. There is no reload
+persistence; stability is not an accuracy guarantee.
+
+An applied change starts cooldown when its baseline actually settles. Its residual
+sets a frozen minimum of three hours above 75ppm, four above 25ppm, otherwise six;
+a smaller later residual may extend it. Direction reversals require six hours.
+Blocked checks do not renew cooldown. A supported daily bracket can hold ordinary
+learning: 24-hour age, twenty supported hours, four per six-hour quarter, hourly
+means beyond both ±25ppm and weighted mean within ±50ppm of the current baseline.
+Hourly coverage needs 45 minutes, twenty in each half. Missing/held intervals earn
+no support. Known baseline changes rebase nominal history; changed analysis identity
+resets it. Re-evaluation releases a hold when these conditions cease, without
+granting an adjustment. The patient 48-hour surplus safeguard shares the same
+owner/cooldown but its stronger evidence can pass a cycle hold. Reserve safety
+remains available. The guard does not protect the first day or identify every
+longer cycle.
 
 | Path | Responsibility | Action |
 | --- | --- | --- |
 | Connection recovery | Qualified stalls, dense short waits or bounded HTTP/network failures; low reserve alone is insufficient. | Reconnect or replace the failing decoder within the existing budgets. |
 | Reserve recovery | Sustained low reserve during healthy, observable playback. | Temporarily slow consumption, then return to the captured nominal baseline. |
-| Experimental baseline refinement | A completed recovery entered with learning enabled and settled, normalized Remaining correction, with the bounded provisional exception above. | Decide once at completion: return 200/100/50/25ppm slower within authority limits, or complete without learning. |
+| Reserve building | Early building or persisted emergency deficit with building enabled. | Replace recovery, build reserve and return to the accepted baseline. |
+| Experimental baseline refinement | A scheduled opportunity with learning enabled, fresh settled evidence and no competing reserve correction. | Apply one bounded bidirectional step, subject to cooldown and daily-cycle protection. |
 
 **A faster intervention invalidates the slower path's unfinished evidence.** A
 wait, reconnect or decoder replacement breaks reserve persistence; unhealthy or
@@ -641,19 +658,19 @@ The missing-input deadline is non-renewable (120s for unclassified gaps); repeat
 interruptions discard candidate tails rather than extending it. History ages
 through outages and expires after six real hours. Deliberate pause/stop, unowned
 source changes and unexplained clocks/rates discard analysis support.
-The pending refinement opportunity can survive same-recovery interruptions, but
-fresh exit persistence is always required.
-Explicit cancellation, refinement opt-out, station changes and reload discard it.
+The refinement schedule and cooldown survive same-station interruptions, but
+fresh exit persistence and learning evidence are always required.
+Manual ownership, refinement opt-out, station changes and reload prevent learning.
 Already loaded pages retain their own code until separately reloaded; this local
-change does not alter them. At completion unknown evidence means no refinement,
-not delayed recovery or a later catch-up adjustment, except for the bounded
-provisional fallback described above. A reconnect-associated loss is not proof
+change does not alter them. Unknown evidence at a scheduled check means no
+refinement; a later scheduled check requires its own qualification.
+A reconnect-associated loss is not proof
 of clock drift. Known controller ramps are normalized using actual media-clock
 rate writes, and accepted sections have independent fitted levels. Outage/refill
 data never enter the fit. Display controls cannot change the fixed amber
 refinement source or its shared averaging cap. The tab-local console override is
 documented in the rate-control guide; changing it invalidates unfinished
-settling and provisional approval, not learned correction or reserve recovery.
+settling and guard evidence, not learned correction or reserve recovery.
 
 Invalidating evidence does not mean discarding every accepted reference. The
 recovery mode and last actually applied correction survive applicable
@@ -663,9 +680,9 @@ retained for the same native MSE buffer source, including seamless retries and
 ordinary reserve steps. A new MSE blob source reacquires S from a fresh healthy
 minute at the settled mode target, replacing it upward or downward. The old S
 remains visible during acquisition but earns no timing credit. During active
-recovery, pending refinement survives and max(10s, new S) becomes that channel's
+recovery, max(10s, new S) becomes that channel's
 completion target; completion still requires a fresh 30 seconds at/above it,
-obeys the hybrid fallback rules and refines at most once.
+obeys the hybrid fallback rules and does not refine.
 See the [rate-control reference contract](../tools/manual-stream-rate/README.md#reserve-only-recovery).
 Pending observations and timing credit are cleared. Station changes and reloads clear ownership/reference,
 and manual commands suspend automatic ownership as described above. Any future

@@ -146,13 +146,15 @@ const streamRateControl = (() => {
   const SLEW = 4.9 / 1e6;
   const BUILD_LIMIT = 10000 / 1e6;
   const BUILD_SLEW = BUILD_LIMIT / 300;
+  const HOUR = 3600000;
+  const REFINEMENT_CHECK = 900000;
   let phase = 'off', reason = null;
   let player = null, source = null, timer = null;
   let target = 1, lastTick = null;
   let station = null, rememberedRate = 1;
   let automatic = ['m.4st.uk', 'p.4st.uk', 't.4st.uk', 'f.4st.uk'].includes(new URL(location.href).hostname);
-  // Recovery thresholds remain reserve-only. Refinement separately qualifies
-  // the settled, baseline-relative estimate at successful completion.
+  // Reserve episodes own temporary slowdown; scheduled refinement alone learns
+  // the baseline, using the same normalized evidence and the same actuator.
   let recovery = null;
   let sequence = 0;
   const events = [];
@@ -184,17 +186,20 @@ const streamRateControl = (() => {
       recovery: recovery && { enabled: recovery.enabled, mode: recovery.mode,
         baselinePpm: (recovery.baseline - 1) * 1e6,
         initialBaselinePpm: (recovery.initialBaseline - 1) * 1e6,
-        refinementEnabled: recovery.refine, refinementPending: recovery.refinementPending,
+        refinementEnabled: recovery.refine, refinementPending: !!recovery.refinement?.pending,
+        refinement: recovery.refinement && {
+          nextCheckMs: recovery.refinement.nextCheck,
+          lastSettledMs: recovery.refinement.settledAt,
+          minimumWaitHours: recovery.refinement.minimumWait / HOUR,
+          cooldownRemainingSeconds: Math.max(0, (recovery.refinement.eligibleAt ?? 0) - performance.now()) / 1000,
+          blockedReason: recovery.refinement.blockedReason,
+          guard: recovery.refinement.guard.qualification ?? null },
         authority: recovery.authority ?? null,
         building: recovery.building ? { ...recovery.building } : { enabled: false, active: false },
         surplus: recovery.surplus?.qualification ?? { reason: !recovery.enabled ? 'recovery-disabled'
           : !recovery.refine ? 'refinement-disabled' : 'collecting-support' },
         lastSurplusRelease: recovery.lastSurplusRelease ?? null,
         refinementQualification: recovery.qualification ?? null,
-        provisionalQualification: recovery.provisional ? { ...recovery.provisional,
-          qualificationAgeSeconds: (performance.now() - recovery.provisional.ms) / 1000,
-          expired: performance.now() > recovery.provisional.ms + 600000 } : null,
-        provisionalReason: recovery.provisionalReason ?? null,
         learnedPpm: (recovery.baseline - recovery.initialBaseline) * 1e6,
         reference: recovery.reference,
         protectedReference: recovery.protectedReference ?? null,
@@ -216,6 +221,7 @@ const streamRateControl = (() => {
           pendingSeconds: recovery.low.pending === null ? 0 : (performance.now() - recovery.low.pending) / 1000 } } };
   }
   function clearRecoverySamples(why) {
+    recovery.healthySample = false;
     if (recovery.building) {
       recovery.building.emergencyPending = null;
       recovery.building.protectionPending = null;
@@ -226,13 +232,17 @@ const streamRateControl = (() => {
     recovery.appendLow = null; recovery.appendSince = performance.now();
     recovery.low.reserve = null; recovery.low.sampleMs = null;
     if (recovery.surplus) recovery.surplus.gap = true;
+    if (why !== 'rate-ramping') {
+      recovery.estimateGap = true;
+      recovery.refinement.guard.previous = null;
+    }
   }
   function resetRecoveryObservation(why, retain = false) {
     if (!recovery) return;
     cancelBuilding(why);
     clearRecoverySamples(why); recovery.previous = null;
     recovery.lastSample = null; recovery.reason = why;
-    if (!retain) { recovery.estimates = []; recovery.estimate = null; recovery.surplus = null; clearProvisional(why); }
+    if (!retain) { recovery.estimates = []; recovery.estimate = null; recovery.surplus = null; }
   }
   function observeReserveLow({ detail: observation }) {
     const now = performance.now();
@@ -279,7 +289,7 @@ const streamRateControl = (() => {
     return now - channel.pending >= (recovery.mode === 'baseline' ? 300000 : 30000);
   }
   function observeRefinement(now) {
-    if (!recovery.refine) return;
+    if (!recovery.refine && !recovery.building?.enabled) return;
     const basis = typeof reserveView === 'undefined'
       ? { available: false, reason: 'Reserve estimator not loaded.' } : reserveView.estimate('amber');
     const previous = recovery.estimate;
@@ -288,15 +298,14 @@ const streamRateControl = (() => {
       || previous && ['continuity', 'source', 'correctionBaseRate', 'windowMinutes'].some(key => basis[key] !== previous[key])) {
       recovery.estimates = [];
       recovery.surplus = null;
-      clearProvisional('evidence-invalidated');
     }
     const updates = recovery.estimates;
     // Keep one boundary anchor for clipped support only, not count or spread.
     while (updates.length > 1 && updates[1].ms < now - 1800000) updates.shift();
     if (!updates.length) recovery.estimateGap = false;
-    if (!basis.available) {
-      if (basis.supportedGap && updates.length) recovery.estimateGap = true;
-      observeProvisional(now);
+    if (evidenceFault(now, basis)) {
+      if (updates.length) recovery.estimateGap = true;
+      observeCycle(now, basis);
       return;
     }
     // A supported analysis hole retains records, never manufactures new ones.
@@ -306,7 +315,76 @@ const streamRateControl = (() => {
         supportedGap: !!recovery.estimateGap });
       recovery.estimateGap = false;
     }
-    observeProvisional(now);
+    observeCycle(now, basis);
+  }
+  function evidenceFault(now, basis) {
+    if (!basis?.available) return 'estimate-unavailable';
+    if (!Number.isFinite(basis.nominalRate) || !Number.isFinite(basis.remainingCorrectionPpm)
+      || !Number.isFinite(basis.sampleMs)) return 'estimate-invalid';
+    if (basis.sampleMs > now) return 'estimate-future';
+    if (now - basis.sampleMs > ReserveAnalysis.freshnessMs) return 'estimate-stale';
+    return null;
+  }
+  function observeCycle(now, basis) {
+    const f = recovery.refinement;
+    let g = f.guard;
+    const identity = [basis.continuity, basis.source, basis.windowMinutes];
+    if (basis.continuity !== undefined && g.identity && identity.some((value, i) => value !== g.identity[i])) {
+      if (g.qualification?.held) log('reserve-cycle-released', { reason: 'evidence-invalidated' });
+      g = f.guard = { hours: [], since: now };
+    }
+    if (evidenceFault(now, basis) || basis.continuity === undefined) { g.previous = null; return; }
+    g.identity = identity;
+    if (g.lastRead != null && now - g.lastRead < 60000) return;
+    g.lastRead = now;
+    const previous = g.previous;
+    const current = { ms: now, sampleMs: basis.sampleMs, ppm: (basis.nominalRate - 1) * 1e6 };
+    g.previous = current;
+    // No tail extrapolation, bridging gaps, or repeated credit for a held fit.
+    if (!previous || now - previous.ms > 90000 || current.sampleMs <= previous.sampleMs) {
+      if (previous && current.sampleMs <= previous.sampleMs) g.previous = null;
+      return;
+    }
+    for (let start = previous.ms; start < now;) {
+      const hour = Math.floor(start / HOUR) * HOUR;
+      const half = start - hour < HOUR / 2 ? 0 : 1;
+      const end = Math.min(now, hour + (half + 1) * HOUR / 2);
+      if (g.hours.at(-1)?.ms !== hour) g.hours.push({ ms: hour, support: 0, integral: 0, halves: [0, 0] });
+      const bucket = g.hours.at(-1), duration = end - start;
+      const ppmAt = ms => previous.ppm + (current.ppm - previous.ppm) * (ms - previous.ms) / (now - previous.ms);
+      bucket.support += duration; bucket.halves[half] += duration;
+      bucket.integral += duration * (ppmAt(start) + ppmAt(end)) / 2;
+      start = end;
+    }
+    while (g.hours.length && g.hours[0].ms < Math.floor(now / HOUR) * HOUR - 24 * HOUR) g.hours.shift();
+  }
+  function qualifyCycle(now) {
+    const g = recovery.refinement.guard, end = Math.floor(now / HOUR) * HOUR;
+    const hours = g.hours.filter(h => h.ms >= end - 24 * HOUR && h.ms < end
+      && h.support >= .75 * HOUR && h.halves.every(ms => ms >= HOUR / 3));
+    const quarters = [0, 0, 0, 0];
+    let support = 0, integral = 0;
+    const baselinePpm = (recovery.baseline - 1) * 1e6;
+    const values = hours.map(h => {
+      quarters[Math.floor((h.ms - end + 24 * HOUR) / (6 * HOUR))] += h.support;
+      support += h.support; integral += h.integral;
+      return h.integral / h.support - baselinePpm;
+    });
+    const round = ppm => Math.round(ppm * 1e6) / 1e6;
+    const q = { held: false, ms: now, supportedHours: support / HOUR,
+      quarterHours: quarters.map(ms => ms / HOUR), hours: hours.length,
+      minimumPpm: values.length ? round(Math.min(...values)) : null,
+      maximumPpm: values.length ? round(Math.max(...values)) : null,
+      meanPpm: support ? round(integral / support - baselinePpm) : null,
+      reason: 'insufficient-support' };
+    if (now - g.since >= 24 * HOUR && support >= 20 * HOUR && quarters.every(ms => ms >= 4 * HOUR)) {
+      q.reason = !(q.minimumPpm < -25 && q.maximumPpm > 25) ? 'no-bracket'
+        : Math.abs(q.meanPpm) > 50 ? 'mean-outside-allowance' : 'balanced-enough';
+      q.held = q.reason === 'balanced-enough';
+    }
+    if (q.held !== !!g.qualification?.held) log(q.held ? 'reserve-cycle-held' : 'reserve-cycle-released', q);
+    g.qualification = q;
+    return q;
   }
   function qualifyRefinement(now, bidirectional = false) {
     const basis = recovery.estimate, records = recovery.estimates;
@@ -321,7 +399,8 @@ const streamRateControl = (() => {
     }
     const result = { ms: now, source: 'amber', windowMinutes: basis?.windowMinutes, applied: false,
       requestedStepPpm: 0, appliedStepPpm: 0, baselinePpm: (recovery.baseline - 1) * 1e6 };
-    if (!basis?.available) return { ...result, reason: 'estimate-unavailable', detail: basis?.reason };
+    const fault = evidenceFault(now, basis);
+    if (fault) return { ...result, reason: fault, detail: basis?.reason };
     const values = [...updates.map(p => p.ppm), basis.remainingCorrectionPpm];
     Object.assign(result, { remainingCorrectionPpm: basis.remainingCorrectionPpm,
       nominalBalancePpm: (basis.nominalRate - 1) * 1e6, section: basis.section,
@@ -334,7 +413,7 @@ const streamRateControl = (() => {
     result.supportedMinutes = supportedMs / 60000;
     result.envelopeMinutes = supportStart === null ? 0 : (supportEnd - supportStart) / 60000;
     if (basis.observedMinutes < 30 || result.supportedMinutes < 23 || result.envelopeMinutes < 29
-      || now - updates.at(-1).ms > 90000
+      || !updates.length || now - updates.at(-1).ms > 90000
       || updates.some((p, i) => i && p.ms - updates[i - 1].ms > 90000 && !p.supportedGap)) {
       return { ...result, reason: 'insufficient-settling-support' };
     }
@@ -348,35 +427,15 @@ const streamRateControl = (() => {
     return { ...result, reason: result.requestedStepPpm
       ? increasing ? 'settled-surplus' : 'settled-deficit' : 'within-deadband-or-not-depleting' };
   }
-  function refinementDecision(now, completionSource) {
-    let qualification = { ...qualifyRefinement(now, completionSource === 'building'),
-      decisionSource: 'fresh', completionSource, completionMs: now };
-    if (completionSource === 'building') {
-      const basis = recovery.estimate;
-      if (basis?.available) {
-        const reason = !Number.isFinite(basis.nominalRate) || !Number.isFinite(basis.remainingCorrectionPpm)
-          || !Number.isFinite(basis.sampleMs) ? 'estimate-invalid'
-          : basis.sampleMs > now ? 'estimate-future'
-            : now - basis.sampleMs > ReserveAnalysis.freshnessMs ? 'estimate-stale' : null;
-        if (reason) qualification = { ...qualification, reason, requestedStepPpm: 0 };
-      }
-    } else {
-      const cached = recovery.provisional;
-      if (qualification.reason === 'estimate-unavailable' && recovery.estimate.supportedGap && cached) {
-        qualification = { ...cached, decisionSource: 'provisional', completionSource, completionMs: now,
-          provisionalAgeSeconds: (now - cached.ms) / 1000, ageSeconds: (now - cached.sampleMs) / 1000 };
-      } else if (recovery.provisionalReason) qualification.provisionalReason = recovery.provisionalReason;
-    }
+  function refinementWait(remainingPpm) {
+    const magnitude = Math.round(Math.abs(remainingPpm) * 1e6) / 1e6;
+    return (magnitude > 75 ? 3 : magnitude > 25 ? 4 : 6) * HOUR;
+  }
+  function applyRefinement(now, qualification) {
     const increasing = qualification.direction === 'increase';
     const next = increasing ? Math.min(1, recovery.baseline + qualification.requestedStepPpm / 1e6)
       : Math.max(recovery.initialBaseline - 300 / 1e6,
         1 - LIMIT + 25 / 1e6, recovery.baseline - qualification.requestedStepPpm / 1e6);
-    return { qualification, next };
-  }
-  function completeRefinement(now, completionSource, decision = refinementDecision(now, completionSource)) {
-    const { next } = decision;
-    const qualification = { ...decision.qualification, completionMs: now };
-    const increasing = qualification.direction === 'increase';
     const refined = qualification.requestedStepPpm > 0
       && (increasing ? next > recovery.baseline + 1e-12 : next < recovery.baseline - 1e-12);
     if (refined) {
@@ -385,6 +444,10 @@ const streamRateControl = (() => {
       recovery.surplus = null;
       qualification.baselineDeltaPpm = (next - previousBaseline) * 1e6;
       qualification.appliedStepPpm = Math.abs(qualification.baselineDeltaPpm);
+      recovery.refinement.pending = { direction: qualification.direction,
+        remainingPpm: qualification.remainingCorrectionPpm - qualification.baselineDeltaPpm };
+      recovery.estimates = []; recovery.estimate = null;
+      qualifyCycle(now); // Nominal history survives, but diagnostics use the new baseline.
       log('reserve-baseline-refined', { previousBaseline, baseline: next,
         initialBaseline: recovery.initialBaseline, ...qualification,
         qualificationMs: qualification.ms, ms: now, applied: true, reason: 'applied' });
@@ -396,9 +459,52 @@ const streamRateControl = (() => {
       ...(qualification.requestedStepPpm ? { reason: refined ? 'applied'
         : increasing ? 'normal-speed-limit' : 'authority-exhausted' } : {}) };
     log('reserve-refinement-qualified', { ...recovery.qualification, qualificationMs: qualification.ms, ms: now });
-    recovery.refinementPending = false; recovery.estimates = []; recovery.estimate = null;
-    recovery.provisional = null;
+    if (refined) {
+      if (qualification.decisionSource === 'patient-surplus') {
+        recovery.lastSurplusRelease = { ...qualification, applied: true, reason: 'applied' };
+        log('reserve-surplus-released', recovery.lastSurplusRelease);
+      }
+      apply({ targetRate: next, reserveMode: 'baseline', reason: 'scheduled-refinement' }, true);
+      window.dispatchEvent(new Event('streamratecontrolrefined'));
+    }
     return refined;
+  }
+  function sampleRefinement(now) {
+    const f = recovery.refinement;
+    const blocked = phase !== 'active' || !healthy() || !recovery.healthySample ? 'qualifying-playback'
+      : recovery.building?.active ? 'building' : recovery.mode !== 'baseline' ? 'recovery'
+        : aud.playbackRate !== recovery.baseline || target !== recovery.baseline ? 'rate-ramping'
+          : recovery.pending !== null || recovery.low.pending !== null ? 'reserve-entry-pending' : null;
+    if (f.pending && (!blocked || blocked === 'reserve-entry-pending')) {
+      f.settledAt = now; f.minimumWait = refinementWait(f.pending.remainingPpm);
+      f.direction = f.pending.direction; f.pending = null;
+      f.eligibleAt = now + f.minimumWait;
+    }
+    if (now < f.nextCheck) return;
+    f.nextCheck = now + REFINEMENT_CHECK;
+    const guard = qualifyCycle(now);
+    const ordinary = { ...qualifyRefinement(now, true), decisionSource: 'scheduled' };
+    let reason = !recovery.refine ? 'refinement-disabled' : blocked;
+    let decision = ordinary;
+    if (!reason) {
+      // Patient evidence retains its own hourly decision cadence and fresh
+      // headroom checks, but never owns a second baseline writer.
+      if (guard.held || !ordinary.requestedStepPpm) decision = sampleSurplus(now, true) ?? ordinary;
+      if (guard.held && decision === ordinary) reason = 'cycle-held';
+      if (!reason && decision.requestedStepPpm && f.settledAt !== null) {
+        f.eligibleAt = f.settledAt + Math.max(f.minimumWait, refinementWait(decision.remainingCorrectionPpm));
+        if (decision.direction !== f.direction) f.eligibleAt = Math.max(f.eligibleAt, f.settledAt + 6 * HOUR);
+        if (now < f.eligibleAt) reason = decision.direction !== f.direction ? 'reversal-cooldown' : 'cooldown';
+      }
+    }
+    f.blockedReason = reason ?? (decision.requestedStepPpm ? null : decision.reason);
+    if (reason) {
+      recovery.qualification = { ...ordinary, applied: false, reason };
+      log('reserve-refinement-qualified', recovery.qualification);
+    } else {
+      applyRefinement(now, decision);
+      f.blockedReason = recovery.qualification.applied ? null : recovery.qualification.reason;
+    }
   }
   function buildingPhase(next, why) {
     const b = recovery.building;
@@ -408,9 +514,9 @@ const streamRateControl = (() => {
   function cancelBuilding(why) {
     const b = recovery.building;
     if (!b?.active) return;
-    b.returnDecision = null; b.returnRate = b.baselineRate;
+    b.returnRate = b.baselineRate;
     // End this attempt without changing the user's persistent opt-in.
-    if (['refinement-disabled', 'manual-suspension',
+    if (['disabled', 'manual-suspension',
       'manual-normal', 'manual-disable', 'manual-correction'].includes(why)) {
       Object.assign(b, { aborted: true, reachedTarget: false,
         protect: false, protectionPending: null, returnGainSeconds: 0 });
@@ -421,29 +527,16 @@ const streamRateControl = (() => {
         ? 1 + recovery.authority.targetPpm / 1e6 : b.baselineRate;
       return;
     }
-    if (recovery.mode !== 'recovery') b.targetRate = b.baselineRate;
-    else if (b.phase !== 'handover') b.targetRate = Math.min(aud.playbackRate, rememberedRate, 1 + recovery.authority.targetPpm / 1e6);
-    buildingPhase(recovery.mode === 'recovery' ? 'handover' : 'returning', why);
+    b.targetRate = b.baselineRate;
+    buildingPhase('returning', why);
   }
-  function finishBuilding(now) {
+  function finishBuilding() {
     const b = recovery.building;
-    const eligible = recovery.enabled && recovery.refine && b.enabled && b.reachedTarget && recovery.mode === 'baseline';
-    // Commit only the decision that supplied this completed withdrawal's destination.
-    const refined = eligible && b.returnDecision && completeRefinement(now, 'building', b.returnDecision);
-    b.active = false; b.targetRate = eligible ? recovery.baseline : target;
+    b.active = false; b.targetRate = target;
     b.protect = b.enabled && b.reachedTarget;
     buildingPhase(b.enabled ? 'waiting' : 'suspended', b.reason);
-    recovery.refinementPending = false;
-    resetRecoveryObservation('building-handback');
-    if (!eligible || !b.returnDecision) recovery.qualification = { reason: 'building-handback', applied: false };
+    resetRecoveryObservation('building-handback', true);
     log('reserve-building-handed-back');
-    return refined;
-  }
-  function prepareBuildingReturn(now, decision = refinementDecision(now, 'building')) {
-    const b = recovery.building;
-    b.returnDecision = recovery.enabled && recovery.refine && b.enabled && recovery.mode === 'baseline'
-      ? decision : null;
-    b.returnRate = b.returnDecision?.next ?? b.baselineRate;
   }
   function sampleBuilding(now, reserve) {
     const b = recovery.building;
@@ -459,7 +552,7 @@ const streamRateControl = (() => {
     const observedLow = recovery.low.reserve;
     const acquired = recovery.reference !== null && recovery.referenceSource === source;
     const emergency = reserve < b.emergencyBelowSeconds || observedLow !== null && observedLow < b.emergencyBelowSeconds;
-    if (!b.enabled || !recovery.refine || !acquired || !emergency) b.emergencyPending = null;
+    if (!b.enabled || !acquired || !emergency) b.emergencyPending = null;
     else b.emergencyPending ??= now;
     if (b.enabled && b.protect && !b.active) {
       if (recovery.mode === 'baseline' && aud.playbackRate === recovery.baseline
@@ -480,12 +573,11 @@ const streamRateControl = (() => {
       } else b.protectionPending = null;
     }
     if (b.active) {
-      if (!recovery.refine) cancelBuilding('refinement-disabled');
       // Interruptions retain ownership, but earn no ramp or persistence credit.
-      else if (!b.aborted && b.enabled && b.phase !== 'building' && (!b.reachedTarget
+      if (!b.aborted && b.enabled && b.phase !== 'building' && (!b.reachedTarget
         || b.emergencyPending != null && now - b.emergencyPending >= 60000)) {
         b.reachedTarget = false;
-        b.returnDecision = null; b.returnRate = b.baselineRate;
+        b.returnRate = b.baselineRate;
         b.targetRate = b.baselineRate - BUILD_LIMIT;
         buildingPhase('building', 'healthy-resumption');
       }
@@ -493,36 +585,27 @@ const streamRateControl = (() => {
         // Aborts relinquish strong slowdown even below the reserve threshold.
         // Follow ordinary recovery's live destination without visiting baseline.
         b.targetRate = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6 : recovery.baseline;
-        if (aud.playbackRate === b.targetRate) return finishBuilding(now);
+        if (aud.playbackRate === b.targetRate) finishBuilding();
         return;
       }
-      if (b.phase === 'handover') return; // Hold useful slowdown until ordinary completion.
       if (b.phase === 'returning') {
-        if (b.returnDecision?.qualification.requestedStepPpm) {
-          const fresh = refinementDecision(now, 'building');
-          if (!['settled-deficit', 'settled-surplus', 'within-deadband-or-not-depleting'].includes(fresh.qualification.reason)) {
-            b.returnDecision = fresh; b.returnRate = b.baselineRate;
-          }
-        }
         // Low reserve pauses withdrawal immediately; persistence still owns entry.
         b.targetRate = low ? Math.min(aud.playbackRate, b.returnRate) : b.returnRate;
-        if (!low && aud.playbackRate === b.returnRate) return finishBuilding(now);
+        if (!low && aud.playbackRate === b.returnRate) finishBuilding();
         return;
       }
       b.nominalRate = qualified ? basis.nominalRate : null;
-      const decision = refinementDecision(now, 'building');
-      const returnRate = recovery.mode === 'baseline' ? decision.next : b.baselineRate;
+      const returnRate = b.baselineRate;
       const seconds = Math.abs(returnRate - aud.playbackRate) / BUILD_SLEW;
       b.returnGainSeconds = qualified ? Math.max(0, seconds * (b.nominalRate - (aud.playbackRate + returnRate) / 2)) : 0;
       if (reserve + b.returnGainSeconds >= b.targetSeconds && (observedLow === null || observedLow >= b.targetSeconds - 2)) {
-        prepareBuildingReturn(now, decision);
         b.reachedTarget = true;
         b.targetRate = low ? aud.playbackRate : b.returnRate;
         buildingPhase('returning', 'target-approach');
       }
       return;
     }
-    let why = !b.enabled ? b.reason : !recovery.refine ? 'refinement-disabled' : null;
+    let why = !b.enabled ? b.reason : null;
     if (b.enabled && acquired && reserve >= b.targetSeconds && (observedLow === null || observedLow >= b.targetSeconds)) {
       if (!b.earlyDone) b.protect = true;
       b.earlyDone = true; why ||= 'target-reached';
@@ -532,33 +615,33 @@ const streamRateControl = (() => {
     if (why) { b.reason = why; return; }
     Object.assign(b, { active: true, aborted: false, earlyDone: true, reachedTarget: false, baselineRate: recovery.baseline,
       nominalRate: qualified ? basis.nominalRate : null, startedAt: now, returnGainSeconds: 0,
-      returnDecision: null, returnRate: recovery.baseline,
+      returnRate: recovery.baseline,
       targetRate: recovery.baseline - BUILD_LIMIT });
-    recovery.refinementPending = false;
-    recovery.qualification = { reason: 'building-assisted', applied: false };
-    clearProvisional('building');
+    // The displaced episode is finished, not hidden beneath the builder.
+    recovery.mode = 'baseline';
+    recovery.pending = recovery.low.pending = null;
     recovery.surplus = null;
     buildingPhase('building', 'building');
   }
-  function sampleSurplus(now) {
+  function sampleSurplus(now, check = false) {
     if (!recovery.refine) return;
     const basis = recovery.estimate;
     const s = recovery.surplus ||= { records: [], nextSample: now,
       nextCheck: null, lastStamp: -Infinity, gap: true };
-    if (recovery.mode !== 'baseline' || recovery.building?.active || recovery.baseline >= 1 || !basis?.available
-      || !Number.isFinite(basis.remainingCorrectionPpm) || !Number.isFinite(basis.sampleMs) || basis.sampleMs > now) {
+    if (recovery.mode !== 'baseline' || recovery.building?.active || recovery.baseline >= 1 || evidenceFault(now, basis)) {
       s.gap = true; s.qualification = { reason: 'baseline-or-estimate-unavailable' }; return;
     }
-    if (now < s.nextSample) return;
-    s.nextSample = now + 300000; // No catch-up support after delayed callbacks.
     while (s.records.length > 1 && s.records[1].ms <= now - 172800000) s.records.shift();
-    if (basis.sampleMs <= s.lastStamp) {
-      s.gap = true; s.qualification = { reason: 'estimate-held' }; return;
+    if (now >= s.nextSample) {
+      s.nextSample = now + 300000; // No catch-up support after delayed callbacks.
+      if (basis.sampleMs <= s.lastStamp) {
+        s.gap = true; s.qualification = { reason: 'estimate-held' }; return;
+      }
+      s.records.push({ ms: now, ppm: basis.remainingCorrectionPpm, gap: s.gap });
+      s.lastStamp = basis.sampleMs; s.gap = false;
+      s.nextCheck ??= now + 172800000;
     }
-    s.records.push({ ms: now, ppm: basis.remainingCorrectionPpm, gap: s.gap });
-    s.lastStamp = basis.sampleMs; s.gap = false;
-    s.nextCheck ??= now + 172800000;
-    if (now < s.nextCheck) { s.qualification ??= { reason: 'collecting-support' }; return; }
+    if (!check || s.nextCheck === null || now < s.nextCheck) { s.qualification ??= { reason: 'collecting-support' }; return; }
     s.nextCheck = now + 3600000;
     const halves = [0, 0]; let weighted = 0;
     for (let i = 1; i < s.records.length; i++) {
@@ -585,48 +668,12 @@ const streamRateControl = (() => {
     q.reason = 'insufficient-headroom';
     if (!(recovery.low.reserve > 300) || now - recovery.low.sampleMs > 15000) return;
     const requestedStepPpm = Math.min(200, Math.max(25, Math.floor(surplusPpm / 50) * 25));
-    const previousBaseline = recovery.baseline;
-    const next = Math.min(1, previousBaseline + requestedStepPpm / 1e6);
-    Object.assign(q, { reason: 'applied', applied: true, requestedStepPpm,
-      appliedStepPpm: (next - previousBaseline) * 1e6, previousBaseline, baseline: next });
-    recovery.baseline = next;
-    resetRecoveryObservation('surplus-release');
-    recovery.refinementPending = false;
-    recovery.lastSurplusRelease = q;
-    log('reserve-surplus-released', q);
-    apply({ targetRate: next, reserveMode: 'baseline', reason: 'surplus-release' }, true);
-    window.dispatchEvent(new Event('streamratecontrolrefined'));
-  }
-  function clearProvisional(why) {
-    if (recovery.provisional) recovery.provisionalReason = why;
-    recovery.provisional = null;
-  }
-  function observeProvisional(now) {
-    if (!recovery.refinementPending || recovery.mode !== 'recovery') return;
-    const basis = recovery.estimate;
-    const cached = recovery.provisional;
-    if (cached && (now > cached.ms + 600000
-      || cached.baselinePpm !== (recovery.baseline - 1) * 1e6
-      || ['continuity', 'source', 'correctionBaseRate', 'windowMinutes'].some(key => cached[key] !== basis[key]))) {
-      clearProvisional(now > cached.ms + 600000 ? 'expired' : 'evidence-invalidated');
-    }
-    const due = now >= recovery.nextProvisional;
-    if (!due && !recovery.provisional) return;
-    const qualification = qualifyRefinement(now);
-    if (['estimate-unstable', 'within-deadband-or-not-depleting'].includes(qualification.reason)) {
-      clearProvisional(qualification.reason);
-    }
-    if (!due) return;
-    recovery.nextProvisional += (Math.floor((now - recovery.nextProvisional) / 300000) + 1) * 300000;
-    if (qualification.requestedStepPpm && (!cached || basis.sampleMs > cached.sampleMs)) {
-      recovery.provisional = { ...qualification, sampleMs: basis.sampleMs,
-        correctionBaseRate: basis.correctionBaseRate, expiresAt: now + 600000 };
-      recovery.provisionalReason = null;
-    }
+    return Object.assign(q, { reason: 'patient-surplus', direction: 'increase', decisionSource: 'patient-surplus',
+      requestedStepPpm, appliedStepPpm: 0, remainingCorrectionPpm: q.meanPpm });
   }
   function suspendRecovery(why) {
     if (!recovery) return;
-    recovery.refinementPending = false; recovery.estimates = []; recovery.estimate = null;
+    recovery.estimates = []; recovery.estimate = null;
     recovery.qualification = { direction: 'unknown', reason: why, applied: false };
     recovery.enabled = false; resetRecoveryObservation(why);
     if (recovery.building?.active && why === 'manual-suspension') target = recovery.building.baselineRate;
@@ -636,6 +683,7 @@ const streamRateControl = (() => {
     if (!recovery?.enabled) return;
     if (recovery.lastSample !== null && now - recovery.lastSample < 5000) return;
     recovery.lastSample = now;
+    recovery.healthySample = false;
     const low = recovery.appendLow;
     recovery.appendLow = null; recovery.appendSince = now;
     const clock = aud.currentTime;
@@ -646,7 +694,6 @@ const streamRateControl = (() => {
       }
     }
     recovery.reserve = reserve;
-    observeRefinement(now);
     if (!Number.isFinite(reserve) || !Number.isFinite(clock)) { resetRecoveryObservation('reserve-unavailable', true); return; }
     const previous = recovery.previous;
     recovery.previous = { now, clock, rate: aud.playbackRate };
@@ -654,6 +701,7 @@ const streamRateControl = (() => {
       cancelBuilding('qualifying-playback');
       clearRecoverySamples('qualifying-playback'); return;
     }
+    observeRefinement(now);
     // Resume the current mode before qualifying a fresh decoder's reserve.
     const desired = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6
       : recovery.baseline;
@@ -661,9 +709,11 @@ const streamRateControl = (() => {
       clearRecoverySamples('rate-ramping');
       apply({ targetRate: desired, reserveMode: recovery.building?.active ? 'building' : recovery.mode }, true); return;
     }
-    if (aud.playbackRate !== target && !recovery.building?.active) {
+    if (aud.playbackRate !== target && !recovery.building?.active
+      && !(recovery.mode === 'recovery' && recovery.building?.enabled)) {
       clearRecoverySamples('rate-ramping'); return;
     }
+    recovery.healthySample = true;
     recovery.low.reserve = low && now - low.ms <= 15000 ? low.reserve : null;
     recovery.low.sampleMs = recovery.low.reserve === null ? null : low.ms;
     const lowPass = qualifyReserve(recovery.low, recovery.low.reserve, now, previous.rate, 'low');
@@ -672,9 +722,10 @@ const streamRateControl = (() => {
     // interval. Returning low cancels it even when low itself is below reference.
     const currentPass = qualifyReserve(recovery, reserve, now, previous.rate, 'current',
       recovery.mode === 'baseline' || !lowUsable);
-    if (!lowPass && !currentPass) {
-      const refined = sampleBuilding(now, reserve);
-      // Handback may have refined the baseline since desired was calculated.
+    const wasBuilding = recovery.building?.active;
+    sampleBuilding(now, reserve);
+    if (wasBuilding && !recovery.building.active) return; // Handback cleared reserve persistence.
+    if (!lowPass && !currentPass || recovery.building?.active && !recovery.building.aborted) {
       const next = recovery.building?.active ? recovery.building.targetRate
         : recovery.mode === 'recovery' ? desired : recovery.baseline;
       if (next !== target) {
@@ -682,14 +733,12 @@ const streamRateControl = (() => {
           reason: recovery.building?.reason }, true);
       }
       sampleSurplus(now);
-      if (refined) window.dispatchEvent(new Event('streamratecontrolrefined'));
       return;
     }
     // Reserve recovery always wins, and its temporary slowdown earns no surplus support.
     if (recovery.surplus) recovery.surplus.gap = true;
     const reserveSource = lowPass ? 'low' : recovery.mode === 'baseline' ? 'current-guard' : 'current-fallback';
     const qualifiedSeconds = (now - (lowPass ? recovery.low.pending : recovery.pending)) / 1000;
-    let refined = false;
     if (recovery.mode === 'baseline') {
       // Size this episode from full nominal balance, never baseline-relative
       // remaining correction. Sizing cannot delay entry or grant refinement.
@@ -707,14 +756,6 @@ const streamRateControl = (() => {
       recovery.authority = { targetPpm, requestedPpm, reason, ageSeconds,
         capped: requestedPpm < -RECOVERY_LIMIT * 1e6, qualification };
       log('reserve-recovery-authority', recovery.authority);
-      recovery.refinementPending = recovery.refine && !recovery.building?.active;
-      recovery.qualification = recovery.building?.active ? { reason: 'building-assisted', applied: false }
-        : recovery.refine ? { reason: 'recovery-in-progress', applied: false } : null;
-      recovery.provisional = null; recovery.provisionalReason = null;
-      recovery.nextProvisional = now + 300000;
-    } else if (recovery.refinementPending) {
-      // Evaluate before the return ramp invalidates the fitted recovery section.
-      refined = completeRefinement(now, 'recovery');
     }
     if (recovery.mode === 'recovery') {
       for (const [measurement, channel] of [['current', recovery], ['low', recovery.low]]) {
@@ -727,19 +768,7 @@ const streamRateControl = (() => {
     }
     recovery.mode = recovery.mode === 'baseline' ? 'recovery' : 'baseline';
     if (recovery.building?.active) {
-      if (recovery.mode === 'recovery') {
-        recovery.building.returnDecision = null;
-        recovery.building.returnRate = recovery.building.baselineRate;
-      }
-      if (recovery.building.aborted) {
-        recovery.building.targetRate = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6 : recovery.baseline;
-      } else if (recovery.mode === 'recovery' && !recovery.building.enabled) cancelBuilding('reserve-recovery');
-      else if (recovery.mode === 'baseline') {
-        recovery.building.reachedTarget = true;
-        prepareBuildingReturn(now);
-        recovery.building.targetRate = recovery.building.returnRate;
-        buildingPhase('returning', 'recovery-completed');
-      }
+      recovery.building.targetRate = recovery.mode === 'recovery' ? 1 + recovery.authority.targetPpm / 1e6 : recovery.baseline;
     }
     recovery.lastDecisionSource = reserveSource;
     recovery.pending = recovery.low.pending = null;
@@ -748,7 +777,6 @@ const streamRateControl = (() => {
       reserveMode: recovery.building?.active ? 'building' : recovery.mode, reference: recovery.reference, reserve, reserveSource, qualifiedSeconds,
       lowReserve: recovery.low.reserve, lowReference: recovery.low.reference,
       lowAgeSeconds: recovery.low.sampleMs === null ? null : (now - recovery.low.sampleMs) / 1000 }, true);
-    if (refined) window.dispatchEvent(new Event('streamratecontrolrefined'));
   }
   function requireActive() {
     if (phase !== 'active') throw new Error('Rate control is not active; call arm() before startup or during healthy unit-rate MSE playback.');
@@ -799,7 +827,6 @@ const streamRateControl = (() => {
   }
   function suspend(why, resetRate = false) {
     resetRecoveryObservation(why, true);
-    if (recovery?.enabled) observeRefinement(performance.now());
     if (phase === 'off' || phase === 'armed') return;
     if (phase === 'releasing') { invalidate('disabled-during-interruption'); return; }
     target = rememberedRate;
@@ -849,7 +876,7 @@ const streamRateControl = (() => {
       log('rate');
     }
     rememberedRate = target === 1 && !recovery?.enabled ? 1 : aud.playbackRate;
-    if (recovery?.building?.active && !recovery.enabled && aud.playbackRate === target) finishBuilding(now);
+    if (recovery?.building?.active && !recovery.enabled && aud.playbackRate === target) finishBuilding();
     if (phase === 'releasing' && aud.playbackRate === 1) {
       phase = 'off'; reason = 'released'; clearInterval(timer); timer = null;
       log('released');
@@ -857,6 +884,7 @@ const streamRateControl = (() => {
     if (phase === 'active') {
       if (automatic && !recovery) streamRateControl.recovery(true, { refine: true });
       sampleRecovery(now);
+      if (recovery?.enabled) sampleRefinement(now);
     }
   }
   function apply(command, automated = false) {
@@ -874,7 +902,6 @@ const streamRateControl = (() => {
   // Listeners exist only for armed rate control and are removed on stop.
   function boundary(event) {
     suspend(`media:${event.type}`, ['emptied', 'loadstart', 'error'].includes(event.type));
-    if (recovery && (state.userPausedStream || aud.seeking)) clearProvisional(`media:${event.type}`);
   }
   const boundaries = ['emptied', 'loadstart', 'pause', 'ended', 'seeking', 'waiting', 'error'];
   function prepare() {
@@ -930,9 +957,8 @@ const streamRateControl = (() => {
         recovery.refine = refine;
         if (!refine) {
           recovery.surplus = null;
-          if (recovery.building) recovery.building.emergencyPending = null;
-          recovery.refinementPending = false; recovery.estimates = []; recovery.estimate = null;
-          clearProvisional('refinement-opt-out');
+          recovery.estimates = []; recovery.estimate = null;
+          recovery.refinement.guard = { hours: [], since: performance.now() };
           recovery.qualification = { direction: 'unknown', reason: 'refinement-opt-out', applied: false };
         }
         return status();
@@ -942,7 +968,9 @@ const streamRateControl = (() => {
       }
       if (aud.playbackRate <= 1 - LIMIT) throw new Error('The baseline leaves no reserve-recovery authority.');
       recovery ||= { initialBaseline: aud.playbackRate, baseline: aud.playbackRate,
-        reference: null, acquiredAt: null, refinementPending: false,
+        reference: null, acquiredAt: null,
+        refinement: { nextCheck: performance.now() + REFINEMENT_CHECK,
+          settledAt: null, minimumWait: 0, guard: { hours: [], since: performance.now() } },
         low: { reference: null, acquiredAt: null }, lastAppendMs: -Infinity };
       recovery.refine = refine;
       recovery.enabled = true; recovery.mode = 'baseline'; resetRecoveryObservation('acquiring-reference');
@@ -964,7 +992,7 @@ const streamRateControl = (() => {
         throw new Error('Choose a target from 10 to 60 seconds and an emergency threshold from 5 to strictly below target minus 2 seconds.');
       }
       requireActive();
-      if (!recovery?.enabled || !recovery.refine) throw new Error('Gradual building requires reserve recovery with refinement enabled.');
+      if (!recovery?.enabled) throw new Error('Gradual building requires reserve recovery enabled.');
       const changed = settings.targetSeconds !== (recovery.building?.targetSeconds ?? 30)
         || settings.emergencyBelowSeconds !== (recovery.building?.emergencyBelowSeconds ?? 20);
       if (changed && (!healthy() || recovery.building?.active || recovery.mode !== 'baseline'
@@ -1037,14 +1065,12 @@ const streamRateControl = (() => {
     interrupt(why) {
       if (typeof reserveView !== 'undefined') reserveView.interrupt?.(why);
       resetRecoveryObservation(why, true);
-      if (recovery?.enabled) observeRefinement(performance.now());
     },
     stop(keepArmed = false) {
       // Stopping media detaches the actuator, not the station's correction.
       if (phase === 'armed' && keepArmed) return;
       if (phase === 'armed') invalidate('disarmed');
       else suspend('stop');
-      if (recovery && !keepArmed) clearProvisional('stop');
       clearInterval(timer); timer = null; player = null; source = null;
       if (phase !== 'off') { aud.defaultPlaybackRate = 1; writeRate(1); }
       boundaries.forEach(type => aud.removeEventListener(type, boundary));

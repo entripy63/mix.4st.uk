@@ -65,16 +65,19 @@ interruptions retain supported history. Missing/refill data earn no support.
 The four-and-a-half-minute confirmation hold applies, so a fresh-start estimate takes
 longer than its minimum ten minutes of within-section observations.
 
-Refinement normally decides once at recovery completion from fresh normalized
-Remaining correction: at least thirty observed minutes, twenty-three supported
+Refinement checks every fifteen minutes independently of recovery/building,
+only at a healthy settled baseline with no reserve correction or pending entry.
+It uses fresh normalized Remaining correction: thirty observed minutes, twenty-three supported
 minutes across a twenty-nine-minute envelope in the last thirty minutes, fresh
-updates and at most 50ppm spread. Deficits strictly above 300/150/75/25ppm request
-200/100/50/25ppm steps within existing authority limits. During recovery, five-minute
-checks may retain a passing qualification for ten real minutes; only an unavailable
-completion estimate through an explicitly supported gap may use it. An available
-but failing estimate cannot be overridden. There is no delayed exit or catch-up.
-`status().recovery.refinementQualification` explains the final decision;
-`provisionalQualification` and `provisionalReason` explain the cached check.
+updates and at most 50ppm spread. Both signs beyond ±300/150/75/25ppm request
+200/100/50/25ppm toward balance within existing authority limits. Completion
+does not refine, and there is no provisional approval cache. Accepted changes
+start a residual-dependent 3/4/6-hour minimum cooldown when settled; reversals
+require six hours. A supported 24-hour, ±50ppm-mean bracket can hold ordinary
+learning without suspending reserve protection. See the rate-control guide for
+coverage, release and patient-surplus rules.
+`status().recovery.refinementQualification` explains the latest decision;
+`recovery.refinement` exposes schedule, cooldown, blocking reason and guard evidence.
 A withheld refinement is not a failed recovery. Only an applied refinement
 requests an extra collector save. See the manual-rate guide for full safeguards.
 

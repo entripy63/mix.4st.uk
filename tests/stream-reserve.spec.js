@@ -710,7 +710,10 @@ test('compact controls, accessible info and shared-axis inspection work at narro
   await page.keyboard.press('Enter');
   await expect(info).toBeVisible();
   await expect(info).toContainText('Negative ppm slows playback');
-  await expect(info).toContainText('joint slope with separate section levels');
+  await expect(info).toContainText('one normalized slope with separate levels for supported sections');
+  await expect(info).toContainText('every fifteen minutes, independently of recovery and rebuilding');
+  await expect(info).toContainText('reversing direction always requires six hours');
+  await expect(info).not.toContainText('cached for at most ten minutes');
   const recoveryDetails = info.locator('#reserveRecoveryStatus');
   await expect(recoveryDetails).toHaveText('Recovery (disabled) · reference: — · entryThreshold: —');
   await page.evaluate(() => { fixture.recovery = { enabled: true, reference: 32.175, entryThreshold: 30.175 }; });

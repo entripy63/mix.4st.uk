@@ -168,38 +168,32 @@ At least ten minutes of within-section support are required from a fresh start.
 The shared estimate caps retained history at the selected averaging window. Reserve low collection
 continues while hidden; graph controls do not change the estimate.
 
-Refinement decides once at successful recovery completion or builder handback
-from settled, baseline-normalized Remaining correction. Building keeps its frozen
-baseline through withdrawal; successful handback can then accept a fresh qualified
-step using normal slew. Builder handback can add slowdown for depletion or remove
-existing slowdown for growth, stopping at normal speed without renewing negative
-learning authority. Ordinary recovery remains depletion-only. Cancelled builds
-grant no learning, and builder completion
-never uses the provisional-gap fallback below. It requests
-amber/growing history capped at four hours by default independently of graph controls,
-requires at least thirty observed minutes and twenty-three supported minutes
-across a twenty-nine-minute envelope in the last thirty minutes, within a 50ppm
-range, and applies 200/100/50/25ppm steps for
-deficits (or builder-handback surpluses) above 300/150/75/25ppm respectively.
-Supported analysis gaps retain earlier
-records without earning updates; records age normally. Fresh available output
-normally decides at completion. Five-minute checks during recovery can retain
-one passing qualification for ten real minutes, usable only if completion's
-estimate is unavailable through an explicitly supported gap. Available but
-unsettled, unstable or non-depleting evidence cannot be overridden; changes to
-baseline/evidence identity, contrary qualified evidence and unsupported gaps
-invalidate the cached pass. No decision is applied early or backfilled.
-Known section/rate changes no longer erase
-settling support; supported same-station reconnections/resets can retain it too.
-Unsupported holes, deliberate interruptions and baseline changes clear support.
-Outside that bounded provisional exception, unavailable, unsettled or near-balanced evidence means no refinement, never a
-delayed recovery exit. Same-recovery interruptions retain the opportunity but
-always clear health/entry/exit persistence credit. Ordinary reserve thresholds,
-slew and learning limits are unchanged. Stability is not proof of accuracy;
-refinement can still lag a changing balance.
+Refinement checks every fifteen minutes independently of reserve recovery and
+building. It acts only during healthy, advancing playback at the accepted settled
+baseline, with no active reserve correction, ramp or pending reserve entry.
+Both directions use the shared amber estimate and the same qualification:
+thirty observed minutes, twenty-three supported minutes across a twenty-nine-minute
+envelope in the last thirty minutes and at most 50ppm spread. Remaining correction
+strictly beyond ±300/150/75/25ppm requests 200/100/50/25ppm toward balance, within
+the existing slowdown authority and normal-speed ceiling. Completion never learns;
+there is no provisional approval cache. Rebuild replaces an active recovery and
+returns to baseline without resurrecting the displaced episode.
+
+After an accepted change settles, the residual fixes a minimum cooldown:
+three hours above 75ppm, four above 25ppm, otherwise six. Smaller later residuals
+can lengthen it; reversals always require six hours. Failed checks do not reset it.
+A supported 24-hour guard holds ordinary refinement when hourly means bracket
+both sides of balance beyond ±25ppm and their weighted mean is within ±50ppm.
+It requires twenty supported hours, four per six-hour quarter, and qualified
+half-hour coverage; missing or held estimates earn no support. Nominal history
+survives known baseline changes and is compared with the new baseline. Changed
+analysis identity discards it. This accepts modest drift rather than chasing a
+daily cycle, but cannot protect the first day or reliably identify a 48-hour cycle.
+Existing reserve thresholds, slew, learning limits and evidence safeguards remain.
 
 With refinement permission, a patient surplus safeguard can release existing
-slowdown, never accelerate beyond normal speed. It checks hourly after 48 hours,
+slowdown, never accelerate beyond normal speed. It checks at eligible scheduled
+opportunities, at most hourly after 48 hours,
 requiring 42 supported hours (20 in each half), mean Remaining correction above
 +5ppm and fresh Reserve low above 300s. It releases half the positive mean,
 rounded down to 25ppm steps, with a 25–200ppm request and a cap at normal speed.
@@ -207,7 +201,10 @@ Gaps earn no support; baseline/evidence identity changes discard old qualificati
 Each release uses the existing slew and starts a fresh 48-hour qualification
 after settling. Reserve references, initial baseline and ordinary recovery are
 retained. This is not a 300s reserve target or protection against every possible
-source of growth. Status and diagnostic exports record support and decisions.
+source of growth. It shares ordinary refinement's owner, cooldown and reversal
+protection; its stronger evidence may pass a daily-cycle hold. One opportunity
+applies at most one change, preferring a qualified ordinary decision.
+Status and diagnostic exports record support and decisions.
 See the [rate-control guide](tools/manual-stream-rate/README.md).
 
 The separate [minimum-reserve experiment](tools/minimum-reserve/README.md)
