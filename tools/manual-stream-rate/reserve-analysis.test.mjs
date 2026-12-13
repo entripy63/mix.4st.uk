@@ -24,8 +24,8 @@ test('four-hour history follows a reversal without waiting for six-hour history 
   assert.equal(expired.retainedHistory.samples, 0);
 });
 
-test('mature joint slopes survive unequal steps and known recovery ramps, including a coincident step', () => {
-  for (const nominal of [-200, 0, 70]) for (const clockFactor of [1, 1.00018]) {
+test('mature joint slopes survive unequal steps and known recovery and builder ramps, including a coincident step', () => {
+  for (const slowdown of [.0005, .01]) for (const nominal of [-200, 0, 70]) for (const clockFactor of [1, 1.00018]) {
     const a = new Analysis();
     let media = 100, reserve = 30, rate = 1, continuity;
     for (let t = 0; t <= 6900; t += 5) {
@@ -33,8 +33,8 @@ test('mature joint slopes survive unequal steps and known recovery ramps, includ
         media += 5 * rate * clockFactor;
         reserve += 5 * clockFactor * (1 + nominal / 1e6 - rate);
       }
-      const next = t < 3600 ? 1 : t < 3700 ? 1 - .0005 * (t - 3600) / 100
-        : t < 5400 ? .9995 : .9999;
+      const next = t < 3600 ? 1 : t < 3900 ? 1 - slowdown * (t - 3600) / 300
+        : t < 5400 ? 1 - slowdown : t < 5700 ? 1 - slowdown + (slowdown - .0001) * (t - 5400) / 300 : .9999;
       if (next !== rate) a.rateChange({ ms: t * 1000, media, rate: (next - 1) * 1e6 });
       rate = next;
       if (t === 1800) reserve += 1.7;
@@ -53,6 +53,27 @@ test('mature joint slopes survive unequal steps and known recovery ramps, includ
       }
     }
     assert.ok(a.estimate(360).sectionCount > 3);
+  }
+});
+
+test('noisy fast reserve building retains estimates without hiding the underlying imbalance', () => {
+  // A small smooth delivery oscillation changes the raw one-minute flank
+  // medians enough to resemble steps while reserve grows at roughly .6s/min.
+  for (const rate of [.99, .98974]) {
+    const a = new Analysis();
+    let section;
+    for (let t = 0; t <= 3600; t += 5) {
+      const noise = .1 * Math.sin(t / 13);
+      const reserve = 32 + t * (.99974 - rate) + noise;
+      a.push(point(t, reserve, { media: 100 + t * rate, rate: (rate - 1) * 1e6 }));
+      const fit = a.estimate();
+      if (t === 1200) section = fit.section;
+      if (t >= 1200) {
+        assert.equal(fit.available, true, `Known growth cannot withhold estimates at ${t}s`);
+        assert.equal(fit.section, section, 'Smooth growth must not manufacture level boundaries');
+      }
+    }
+    close((a.estimate().nominalRate - 1) * 1e6, -260, 10);
   }
 });
 
@@ -253,12 +274,14 @@ test('omission-only uncertainty retains mature history without admitting the unc
 });
 
 test('confirmed returning dips preserve mature affine history without inventing samples', () => {
-  for (const duration of [5, 15, 30, 70, 120]) for (const ppm of [-180, 0, 60]) {
+  for (const rate of [-200, -10000]) for (const duration of [5, 15, 30, 70, 120]) for (const ppm of [-180, 0, 60]) {
     const a = new Analysis(), out = [];
+    const slopePpm = ppm - 200 - rate;
     let section, continuity, bridged = false;
     for (let t = 0; t <= 3000; t += 5) {
       const dip = [1000, 1260, 1940].some(start => t >= start && t < start + duration);
-      const points = a.push(point(t, 32 + t * ppm / 1e6 - (dip ? 2.1 : 0)));
+      const points = a.push(point(t, 32 + t * slopePpm / 1e6 - (dip ? 2.1 : 0),
+        { rate, media: 100 + t * (1 + rate / 1e6) }));
       out.push(...points);
       if (t === 990) { section = a.estimate().section; continuity = a.estimate().continuity; }
       if (t > 990) {
@@ -269,30 +292,35 @@ test('confirmed returning dips preserve mature affine history without inventing 
         if (fit.available) {
           assert.ok(out.some(p => p.ms === fit.sampleMs), 'Freshness must not invent a fitted observation');
           if ((t + 4) * 1000 - (fit.sampleMs + 4000) > 285000) bridged = true;
-          close(fit.secondsPerHour, ppm * .0036);
+          close(fit.secondsPerHour, slopePpm * .0036);
         }
       }
-      for (const p of points) close(p.reserve, 32 + p.ms / 1000 * ppm / 1e6);
+      for (const p of points) close(p.reserve, 32 + p.ms / 1000 * slopePpm / 1e6);
     }
     const fit = a.estimate(360);
     assert.equal(fit.available, true);
     if (duration <= 30) assert.equal(fit.section, section);
-    close(fit.secondsPerHour, ppm * .0036);
+    close(fit.secondsPerHour, slopePpm * .0036);
     assert.ok(fit.observedMinutes > 30, 'Retain mature history across repeated confirmed dips');
     if (duration <= 30) assert.equal(new Set(out.map(p => p.section)).size, 1);
     if (duration === 30) assert.ok(bridged, 'Exercise the freshness bridge, not just an already-fresh fit');
   }
   // Beyond two minutes, do not treat the entire event as a returning impulse.
   // The lasting edges must still interrupt the fitted section.
-  const a = new Analysis(), out = [];
-  for (let t = 0; t <= 2000; t += 5) out.push(...a.push(point(t, 32 - t * .00018 - (t >= 1000 && t < 1125 ? 2 : 0))));
-  assert.ok(new Set(out.map(p => p.section)).size > 1, 'A longer event must not bridge as one continuous section');
-  assert.ok(out.some(p => p.ms >= 1000000 && p.ms < 1125000), 'Do not omit a longer event by restarting inside it');
+  for (const rate of [-200, -10000]) {
+    const a = new Analysis(), out = [];
+    for (let t = 0; t <= 2000; t += 5) out.push(...a.push(point(t,
+      32 + t * (-380 - rate) / 1e6 - (t >= 1000 && t < 1125 ? 2 : 0),
+      { rate, media: 100 + t * (1 + rate / 1e6) })));
+    assert.ok(new Set(out.map(p => p.section)).size > 1, 'A longer event must not bridge as one continuous section');
+    assert.ok(out.some(p => p.ms >= 1000000 && p.ms < 1125000), 'Do not omit a longer event by restarting inside it');
+  }
 });
 
 test('long-dip omission requires a supported stable return without an overshoot', () => {
-  for (const kind of ['false-return', 'incomplete', 'overshoot', 'positive', 'missing', 'context', 'rate']) {
+  for (const rate of [-200, -10000]) for (const kind of ['false-return', 'incomplete', 'overshoot', 'positive', 'missing', 'context', 'rate']) {
     const a = new Analysis(), out = [];
+    const slope = (-380 - rate) / 1e6;
     let continuity;
     for (let t = 0; t <= 2400; t += 5) {
       if (kind === 'missing' && t >= 1030 && t < 1055) continue;
@@ -301,9 +329,10 @@ test('long-dip omission requires a supported stable return without an overshoot'
       if (kind === 'incomplete' && t >= 1070) delta = -1;
       if (kind === 'overshoot') delta = t === 1005 ? 1 : t >= 1000 && t < 1025 ? -2 : 0;
       if (kind === 'positive') delta = t >= 1000 && t < 1125 ? 2 : 0;
-      out.push(...a.push(point(t, 32 - t * .00018 + delta, {
+      out.push(...a.push(point(t, 32 + t * slope + delta, {
         context: kind === 'context' && t >= 1030 ? 'other' : 'first',
-        rate: kind === 'rate' && t >= 1030 ? -225 : -200
+        media: 100 + t * (1 + rate / 1e6),
+        rate: kind === 'rate' && t >= 1030 ? rate - 25 : rate
       })));
       if (t === 990) continuity = a.estimate().continuity;
     }
@@ -312,7 +341,7 @@ test('long-dip omission requires a supported stable return without an overshoot'
     } else if (kind === 'incomplete') {
       assert.ok(new Set(out.map(p => p.section)).size > 1, 'A lasting loss still splits levels');
     } else {
-      assert.ok(out.some(p => Math.abs(p.reserve - (32 - p.ms / 1000 * .00018)) > .1),
+      assert.ok(out.some(p => Math.abs(p.reserve - (32 + p.ms / 1000 * slope)) > .1),
         `${kind}: do not discard all non-returning observations as an impulse`);
     }
   }

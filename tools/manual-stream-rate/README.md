@@ -780,7 +780,13 @@ Missing data and interruptions discard pending tails; only supported same-statio
 gaps retain older confirmed evidence under the admission rules above. Frozen or
 unexplained clocks, unowned source/player changes and unknown rate writes remain
 hard faults. Known actuator rate writes retain history through media-clock
-normalization, including suspend/reset/resume writes. A tab visibility change alone
+normalization, including suspend/reset/resume writes. Both lasting-step and
+returning-dip detection use that same normalized reserve for all flank medians,
+noise scales and return/overshoot comparisons. Deliberate fast-builder growth
+therefore cannot itself create a level boundary or hide a returning dip; genuine
+reserve disturbances remain visible. Raw reserve stays unchanged for graphs,
+exports and reserve-level control. Thresholds and confirmation delays are unchanged.
+A tab visibility change alone
 does not invalidate it. The estimator fits accepted observations directly,
 without display averaging.
 Before edge detection, a negative excursion returning within at most 120

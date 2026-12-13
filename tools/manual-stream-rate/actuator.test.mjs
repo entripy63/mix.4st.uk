@@ -1972,6 +1972,51 @@ test('elapsed support clips its boundary anchor with uneven advancing estimates 
   assert.ok(clipped, 'At least one phase needs the preceding interval rather than the old record span');
 });
 
+test('real fast-growth analysis can refine builder handback but still declines unstable balance', async () => {
+  for (const unstable of [false, true]) {
+    const h = harness(); await h.start();
+    h.run(`{
+      const analysis = new ReserveAnalysis();
+      let last = -Infinity;
+      // Independent known-rate observations exercise the real analyser while
+      // the fixture separately supplies reserve levels to trigger handback.
+      reserveView.estimate = () => {
+        const now = performance.now(), t = now / 1000;
+        if (now - last >= 5000) {
+          analysis.push({ ms: now, receiptMs: now, media: 100 + t * .99,
+            reserve: 32 + t * .00968 + .1 * Math.sin(t / 13)
+              + (${unstable} ? Math.max(0, t - 1500) * .0004 : 0),
+            rate: -10000, context: 1 });
+          last = now;
+        }
+        const fit = analysis.estimate(240, now);
+        const baseline = 1 + streamRateControl.status().recovery.baselinePpm / 1e6;
+        return { ...fit, source: 'amber', windowMinutes: 240, correctionBaseRate: baseline,
+          remainingCorrectionPpm: (fit.nominalRate - baseline) * 1e6 };
+      };
+    }
+    streamRateControl.recovery(true, { refine: true });
+    streamRateControl.reserveBuilding(true, { targetSeconds: 40 });`);
+    h.playFor(45 * 60000, 10, 10);
+    assert.equal(h.status().recovery.building.phase, 'building');
+    h.playFor(350000, 40, 40);
+    const completed = h.status(), q = completed.recovery.refinementQualification;
+    assert.equal(completed.recovery.building.active, false);
+    assert.equal(q.completionSource, 'building');
+    assert.equal(q.applied, !unstable, JSON.stringify(q));
+    assert.ok(q.supportedMinutes >= 23 && q.envelopeMinutes >= 29);
+    if (unstable) {
+      assert.equal(q.reason, 'estimate-unstable');
+      assert.equal(completed.recovery.baselinePpm, 0);
+    } else {
+      assert.equal(q.requestedStepPpm, 200);
+      assert.ok(Math.abs(completed.recovery.baselinePpm + 200) < 1e-6);
+      assert.equal(completed.actual, .9998);
+    }
+    assert.equal(h.run('streamRateControl.report().events.filter(e => e.type === "reserve-baseline-refined").length'), unstable ? 0 : 1);
+  }
+});
+
 test('confirmed short omissions in a real analyser preserve completion-time refinement support', async () => {
   const h = await recoveryHarness(0);
   h.run(`{

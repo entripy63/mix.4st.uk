@@ -43,8 +43,10 @@ class ReserveAnalysis {
   }
 
   static level(points) {
-    const median = ReserveAnalysis.median(points.map(p => p.reserve));
-    return { median, noise: 1.4826 * ReserveAnalysis.median(points.map(p => Math.abs(p.reserve - median))) };
+    // Known playback-rate changes must not resemble reserve steps or prevent
+    // a real dip from returning. Keep raw reserve intact for callers.
+    const median = ReserveAnalysis.median(points.map(p => p.normal));
+    return { median, noise: 1.4826 * ReserveAnalysis.median(points.map(p => Math.abs(p.normal - median))) };
   }
 
   // Called synchronously at a known rate write, before the next observation.
@@ -102,18 +104,18 @@ class ReserveAnalysis {
       const left = pending.filter(p => !p.omitted && p.ms >= centre.ms - 60000 && p.ms < centre.ms);
       if (left.length < 8 || centre.ms - left[0].ms < 45000) continue;
       const level = ReserveAnalysis.level(left), threshold = Math.max(.25, 4 * level.noise);
-      if (centre.reserve >= level.median - threshold) continue;
+      if (centre.normal >= level.median - threshold) continue;
       // Do not retry from inside an unconfirmed dip and shorten its duration.
-      if (left.at(-1).reserve < level.median - threshold) continue;
+      if (left.at(-1).normal < level.median - threshold) continue;
       for (let j = start + 1; j < pending.length && pending[j].ms - centre.ms <= ReserveAnalysis.dipMs; j++) {
         const returned = pending[j];
-        if (Math.abs(returned.reserve - level.median) > Math.max(.1, 3 * level.noise)) continue;
+        if (Math.abs(returned.normal - level.median) > Math.max(.1, 3 * level.noise)) continue;
         const right = pending.filter(p => p.ms >= returned.ms && p.ms < returned.ms + 60000);
         if (right.length < 8 || right.at(-1).ms - returned.ms < 45000) continue;
         const after = ReserveAnalysis.level(right), tolerance = Math.max(.1, 3 * Math.max(level.noise, after.noise));
         if (Math.abs(after.median - level.median) > tolerance
-          || right.filter(p => Math.abs(p.reserve - after.median) <= tolerance).length < .8 * right.length
-          || pending.slice(start, j).some(p => p.reserve > level.median + threshold)) continue;
+          || right.filter(p => Math.abs(p.normal - after.median) <= tolerance).length < .8 * right.length
+          || pending.slice(start, j).some(p => p.normal > level.median + threshold)) continue;
         for (let k = start; k < j; k++) pending[k].omitted = true;
         this.impulseAt = j;
         break;
