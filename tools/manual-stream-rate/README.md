@@ -94,9 +94,30 @@ requires a new sustained crossing. Each episode freezes the accepted baseline an
 up to **10000ppm extra slowdown** below it: a −260ppm baseline gives a −10260ppm
 temporary target. Manual corrections and ordinary recovery keep their own limits.
 
+**Critical reserve bypasses entry patience.** During enabled, healthy native-MSE
+control, current reserve or an accepted Reserve-low observation strictly below
+**5 seconds** selects fast rebuilding on the next one-second actuator tick,
+before that tick's rate step. Exactly five seconds does not qualify. The trigger
+requires fresh programme-clock progress, but no acquired reference, settled-rate
+wait, estimate qualification or sustained threshold crossing. It can therefore
+take over an ordinary recovery ramp or a fresh replacement's low reserve.
+The existing reference acquisition and post-return promotion must still qualify;
+urgent entry does not manufacture a reference or refine the baseline.
+
+A brief accepted low is consumed once at the next tick even if current reserve
+has replenished. Source/rate identity, timestamp and health guards still apply;
+interruptions, source changes and disable clear pending critical evidence.
+Missing current buffers, a stalled clock or an observation gap over fifteen
+seconds cannot start urgent building. No additional timer or connection is used.
+An active fast build is not restarted; withdrawal resumes fast building in the
+same attempt immediately. An explicitly aborted withdrawal cannot be revived,
+and builder opt-out or master/manual suspension remains authoritative. Diagnostics
+record `reserve-building-critical` with the triggering measurement and reserve.
+
 Full-range withdrawal and application each take five minutes, at approximately
 33.33ppm per second. Smaller excursions take proportionately less time. Late
-callbacks get at most one second of slew credit. With qualified thirty-minute
+callbacks get at most one second of slew credit. Critical entry changes the
+target promptly, never jumps the applied rate or accelerates this slew. With qualified thirty-minute
 settling evidence and a finite nominal balance from a non-future sample no older
 than 285 seconds, the builder predicts withdrawal gain and returns when reserve
 plus that gain reaches the destination (with low reserve at least target minus 2 seconds if usable).
@@ -142,7 +163,7 @@ the existing bounded slew. Status retains `aborted: true` and `enabled: true`
 until another attempt starts or the user explicitly disables building.
 After an aborted attempt's handback, another attempt requires a fresh continuous
 minute of qualified healthy playback strictly below the configured emergency
-threshold. Time before handback, interruptions, stale observations and missing
+threshold, or a fresh qualifying critical-reserve trigger. Time before handback, interruptions, stale observations and missing
 prerequisites earn no retry credit. Each new attempt captures the current learned
 baseline. There is no lifetime retry cap or time-based self-disablement. Missing
 prerequisites block new attempts until the required controls are enabled again.

@@ -253,6 +253,10 @@ const streamRateControl = (() => {
   function resetRecoveryObservation(why, retain = false) {
     if (!recovery) return;
     cancelBuilding(why);
+    if (recovery.building) {
+      recovery.building.criticalLow = null;
+      recovery.building.criticalClock = null;
+    }
     clearRecoverySamples(why); recovery.previous = null;
     recovery.lastSample = null; recovery.reason = why;
     if (!retain) { recovery.estimates = []; recovery.estimate = null; recovery.surplus = null; }
@@ -260,11 +264,17 @@ const streamRateControl = (() => {
   function observeReserveLow({ detail: observation }) {
     const now = performance.now();
     if (!recovery?.enabled || phase !== 'active' || !valid() || !healthy()
-      || aud.playbackRate !== target && !recovery.building?.active || observation.source !== source
+      || observation.source !== source
       || observation.rate !== aud.playbackRate || !Number.isFinite(observation.reserve) || observation.reserve < 0
       || !Number.isFinite(observation.ms) || observation.ms < recovery.appendSince || observation.ms > now
       || now - observation.ms > 15000 || observation.ms <= recovery.lastAppendMs) return;
     recovery.lastAppendMs = observation.ms;
+    // Preserve a brief critical crossing until the next actuator tick, including
+    // during an ordinary recovery ramp. Routine low sampling keeps its guards.
+    if (recovery.building?.enabled && observation.reserve < 5) {
+      recovery.building.criticalLow = { reserve: observation.reserve, ms: observation.ms };
+    }
+    if (aud.playbackRate !== target && !recovery.building?.active) return;
     if (!recovery.appendLow || observation.reserve < recovery.appendLow.reserve) {
       recovery.appendLow = { reserve: observation.reserve, ms: observation.ms };
     }
@@ -551,6 +561,42 @@ const streamRateControl = (() => {
     resetRecoveryObservation('building-handback', true);
     log('reserve-building-handed-back');
   }
+  function startBuilding(now, why, nominalRate = null) {
+    const b = recovery.building;
+    if (!b.active) Object.assign(b, { baselineRate: recovery.baseline, startedAt: now });
+    Object.assign(b, { active: true, aborted: false, earlyDone: true, reachedTarget: false,
+      nominalRate, returnGainSeconds: 0, returnRate: b.baselineRate,
+      targetRate: b.baselineRate - BUILD_LIMIT });
+    // The displaced episode is finished, not hidden beneath the builder.
+    recovery.mode = 'baseline';
+    recovery.pending = recovery.low.pending = null;
+    recovery.surplus = null;
+    buildingPhase('building', why);
+  }
+  function sampleCriticalReserve(now) {
+    const b = recovery?.building;
+    if (!recovery?.enabled || !b?.enabled || b.active && b.aborted) return;
+    const previous = b.criticalClock, low = b.criticalLow;
+    b.criticalClock = { ms: now, media: aud.currentTime };
+    b.criticalLow = null; // Each accepted low observation gets one opportunity.
+    if (!previous || now <= previous.ms || now - previous.ms > 15000
+      || aud.currentTime <= previous.media) return;
+    let reserve = null, reserveSource = 'current';
+    for (let i = 0; i < aud.buffered.length; i++) {
+      if (aud.buffered.start(i) <= aud.currentTime && aud.currentTime <= aud.buffered.end(i)) {
+        reserve = aud.buffered.end(i) - aud.currentTime; break;
+      }
+    }
+    if (!Number.isFinite(reserve) || reserve < 0) return;
+    if (reserve >= 5) {
+      if (!low || now - low.ms > 15000) return;
+      reserve = low.reserve; reserveSource = 'low';
+    }
+    if (b.active && b.phase === 'building') return;
+    startBuilding(now, 'critical-reserve');
+    log('reserve-building-critical', { reserve, reserveSource });
+    apply({ targetRate: b.targetRate, reserveMode: 'building', reason: 'critical-reserve' }, true);
+  }
   function sampleBuilding(now, reserve) {
     const b = recovery.building;
     if (!b) return;
@@ -589,10 +635,7 @@ const streamRateControl = (() => {
       // Interruptions retain ownership, but earn no ramp or persistence credit.
       if (!b.aborted && b.enabled && b.phase !== 'building' && (!b.reachedTarget
         || b.emergencyPending != null && now - b.emergencyPending >= 60000)) {
-        b.reachedTarget = false;
-        b.returnRate = b.baselineRate;
-        b.targetRate = b.baselineRate - BUILD_LIMIT;
-        buildingPhase('building', 'healthy-resumption');
+        startBuilding(now, 'healthy-resumption');
       }
       if (b.aborted) {
         // Aborts relinquish strong slowdown even below the reserve threshold.
@@ -626,15 +669,7 @@ const streamRateControl = (() => {
     if (!acquired) why ||= 'acquiring-reference';
     if ((b.earlyDone || b.aborted) && (b.emergencyPending == null || now - b.emergencyPending < 60000)) why ||= 'within-band';
     if (why) { b.reason = why; return; }
-    Object.assign(b, { active: true, aborted: false, earlyDone: true, reachedTarget: false, baselineRate: recovery.baseline,
-      nominalRate: qualified ? basis.nominalRate : null, startedAt: now, returnGainSeconds: 0,
-      returnRate: recovery.baseline,
-      targetRate: recovery.baseline - BUILD_LIMIT });
-    // The displaced episode is finished, not hidden beneath the builder.
-    recovery.mode = 'baseline';
-    recovery.pending = recovery.low.pending = null;
-    recovery.surplus = null;
-    buildingPhase('building', 'building');
+    startBuilding(now, 'building', qualified ? basis.nominalRate : null);
   }
   function sampleSurplus(now, check = false) {
     if (!recovery.refine) return;
@@ -870,6 +905,7 @@ const streamRateControl = (() => {
         || !validRate(aud.playbackRate) || !!aud.error;
       suspend('media-state-changed', resetRate); return;
     }
+    if (phase === 'active') sampleCriticalReserve(now);
     const building = recovery?.building;
     if (building?.active) {
       if (building.lastClock === aud.currentTime) {
@@ -1036,7 +1072,11 @@ const streamRateControl = (() => {
         log('reserve-building-settings', settings);
       }
       recovery.building.enabled = enabled;
-      if (!enabled) recovery.building.emergencyPending = null;
+      if (!enabled) {
+        recovery.building.emergencyPending = null;
+        recovery.building.criticalLow = null;
+        recovery.building.criticalClock = null;
+      }
       if (!enabled && recovery.building.active) cancelBuilding('disabled');
       else if (!recovery.building.active) buildingPhase(enabled ? 'waiting' : 'suspended', enabled ? 'awaiting-qualified-playback' : 'disabled');
       log('reserve-building-enabled', { enabled, ...settings });

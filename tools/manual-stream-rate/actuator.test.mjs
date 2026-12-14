@@ -1147,7 +1147,7 @@ test('gradual building promotes only after post-return healthy low and current s
 });
 
 test('gradual building skips natural reserve and preserves higher references across same-station retries', async () => {
-  for (const natural of [30, 40]) {
+  for (const natural of [30, 40]) for (const reserve of [2, 7]) {
     const h = harness(); await h.start();
     h.run('streamRateControl.recovery(true, { refine: true }); streamRateControl.reserveBuilding(true)');
     h.playFor(120000, natural, natural);
@@ -1156,13 +1156,15 @@ test('gradual building skips natural reserve and preserves higher references acr
     assert.equal(h.status().recovery.reference, natural);
     await h.stop();
     await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.advance(1000);
-    h.playFor(60000, 2, 2);
+    h.playFor(3000, reserve, reserve);
+    assert.equal(h.status().recovery.building.active, reserve < 5, 'Only critical reserve bypasses fresh qualification');
+    h.playFor(57000, reserve, reserve);
     assert.equal(h.status().recovery.reference, natural);
-    assert.equal(h.status().recovery.building.active, false, 'New decoder earns fresh observation and emergency persistence');
-    h.playFor(15000, 2, 2);
+    assert.equal(h.status().recovery.building.active, reserve < 5, 'Noncritical replacement retains emergency persistence');
+    h.playFor(15000, reserve, reserve);
     assert.equal(h.status().recovery.reference, natural);
     assert.equal(h.status().recovery.acquiredReference, natural);
-    h.playFor(65000, 2, 2);
+    h.playFor(65000, reserve, reserve);
     assert.equal(h.status().recovery.building.active, true);
     assert.equal(h.status().recovery.reference, natural);
   }
@@ -1478,6 +1480,109 @@ test('fresh automatic playback builds to sixty seconds while preferences survive
     assert.equal(h.status().buildingPreference.targetSeconds, 60);
     assert.equal(h.status().buildingPreference.emergencyBelowSeconds, 40);
   }
+});
+
+test('critical reserve starts building on the next tick without reference or estimate qualification', async () => {
+  for (const measurement of ['current', 'low']) {
+    const h = harness({ host: 'm.4st.uk', buildingPreference: null, balancePpm: null });
+    await h.run('streamPlay("http://localhost/stream", "synthetic")');
+    h.playFor(5000, 5, 5);
+    assert.equal(h.status().recovery.building.active, false, 'Equality is not critical');
+    assert.equal(h.status().recovery.reference, null);
+    const before = h.status().actual;
+    // A brief append low must survive replenishment before the next tick.
+    if (measurement === 'low') h.append(4.999);
+    h.playFor(1000, measurement === 'current' ? 4.999 : 12, 5);
+    const started = h.status();
+    assert.equal(started.recovery.building.active, true, measurement);
+    assert.equal(started.recovery.building.reason, 'critical-reserve');
+    assert.equal(started.recovery.reference, null, 'Urgency cannot manufacture a reference');
+    assert.equal(started.target, .99);
+    assert.ok(Math.abs(before - started.actual - .01 / 300) < 1e-12, 'Only one bounded slew step');
+    assert.equal(h.run('streamRateControl.report().events.find(e => e.type === "reserve-building-critical").reserveSource'), measurement);
+    const attempt = started.recovery.building.startedAt;
+    h.playFor(310000, 4.999, 4.999);
+    assert.equal(h.status().actual, .99);
+    assert.equal(h.status().recovery.mode, 'baseline');
+    assert.equal(h.status().recovery.building.startedAt, attempt);
+    assert.equal(h.run('streamRateControl.report().events.filter(e => e.type === "reserve-building-critical").length'), 1);
+    h.playFor(400000, 60, 60);
+    assert.equal(h.status().recovery.building.active, false);
+    assert.equal(h.status().actual, 1);
+    assert.equal(h.status().recovery.reference, 60);
+    assert.equal(h.status().recovery.protectedReference, 60);
+    assert.equal(h.status().recovery.baselinePpm, 0);
+    assert.equal(h.players.length, 1);
+    h.playFor(10000, 60, 60);
+    assert.equal(h.status().recovery.building.active, false, 'Consumed low cannot restart a completed attempt');
+  }
+});
+
+test('critical reserve displaces a recovery ramp and reverses withdrawal without restarting an attempt', async () => {
+  const h = harness({ host: 'm.4st.uk', balancePpm: null,
+    buildingPreference: { enabled: false, targetSeconds: 60, emergencyBelowSeconds: 50 } });
+  await h.run('streamPlay("http://localhost/stream", "synthetic")');
+  h.playFor(70000, 60, 60); h.playFor(310000, 55, 55);
+  assert.equal(h.status().recovery.mode, 'recovery');
+  assert.notEqual(h.status().actual, h.status().target);
+  h.run('streamRateControl.reserveBuilding(true)');
+  h.playFor(2000, 55, 55);
+  const before = h.status().actual;
+  h.append(4.99); h.playFor(1000, 55, 55);
+  assert.equal(h.status().target, .99);
+  assert.equal(h.status().recovery.mode, 'baseline');
+  assert.ok(Math.abs(before - h.status().actual - .01 / 300) < 1e-12);
+  const attempt = h.status().recovery.building.startedAt;
+  h.playFor(310000, 55, 55); h.playFor(60000, 60, 60);
+  assert.equal(h.status().recovery.building.phase, 'returning');
+  const withdrawing = h.status().actual;
+  h.playFor(1000, 4.99, 4.99);
+  assert.equal(h.status().recovery.building.phase, 'building');
+  assert.equal(h.status().recovery.building.startedAt, attempt);
+  assert.equal(h.status().target, .99);
+  assert.ok(h.status().actual < withdrawing, 'No further speed-up before urgent reversal');
+  h.run('streamRateControl.reserveBuilding(false)');
+  const optedOut = h.status().actual;
+  h.playFor(10000, 4.99, 4.99);
+  assert.equal(h.status().recovery.building.aborted, true);
+  assert.ok(h.status().actual > optedOut, 'Explicit abort retains its controlled handback');
+});
+
+test('critical reserve rejects invalid, consumed and interrupted observations and requires a moving clock', async () => {
+  for (const fault of ['source', 'rate', 'stale', 'future', 'negative', 'invalid', 'duplicate',
+    'waiting', 'paused', 'stalled', 'missing', 'disable', 'recovery-off', 'normal', 'manual', 'backend', 'pitch', 'late']) {
+    const h = harness({ host: 'm.4st.uk', buildingPreference: null });
+    await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.playFor(5000, 60, 60);
+    const now = h.run('performance.now()');
+    const overrides = { source: { source: 'abandoned' }, rate: { rate: .999 }, stale: { ms: now - 16000 },
+      future: { ms: now + 1 }, negative: { reserve: -1 }, invalid: { reserve: NaN } };
+    if (fault === 'duplicate') h.append(8);
+    h.append(4.99, overrides[fault]);
+    if (fault === 'waiting') h.event('waiting');
+    if (fault === 'paused') h.aud.paused = true;
+    if (fault === 'pitch') h.aud.preservesPitch = true;
+    if (fault === 'disable') h.run('streamRateControl.reserveBuilding(false)');
+    if (fault === 'recovery-off') h.run('streamRateControl.recovery(false)');
+    if (fault === 'normal') h.run('streamRateControl.normal()');
+    if (fault === 'manual') h.run('streamRateControl.correct(-50)');
+    if (fault === 'backend') h.players[0].playbackMethod = 'webaudio';
+    if (fault === 'stalled') h.advance(1000);
+    else if (fault === 'late') { h.aud.currentTime += 20; h.advance(20000, true); }
+    else h.playFor(1000, fault === 'missing' ? null : 60);
+    assert.equal(h.status().recovery.building.active, false, fault);
+    h.aud.paused = false; h.aud.preservesPitch = false;
+    h.playFor(3000, 60, 60);
+    assert.equal(h.status().recovery.building.active, false, `${fault}: rejected low cannot reappear later`);
+  }
+  const h = harness({ host: 'm.4st.uk', buildingPreference: null });
+  await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.playFor(5000, 60, 60);
+  h.append(4.99);
+  await h.stop(); await h.run('streamPlay("http://localhost/other", "other")'); h.playFor(5000, 60, 60);
+  assert.equal(h.status().recovery.building.active, false, 'Station change cannot carry a critical crossing');
+  h.playFor(1000, 4.99, 4.99);
+  const before = h.status().actual;
+  h.aud.currentTime += 20; h.advance(20000, true);
+  assert.ok(Math.abs(h.status().actual - before) <= .01 / 300 + 1e-12, 'Late callback gets at most one slew step');
 });
 
 test('configured forty and default fifty thresholds require a fresh healthy minute before replacing recovery', async () => {

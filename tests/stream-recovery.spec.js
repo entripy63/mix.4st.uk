@@ -1299,7 +1299,7 @@ test.describe('limited patience app recovery', () => {
     await expect(page.getByRole('status').filter({ hasText: /Playback issues|Reconnecting|Buffering/ })).toHaveCount(0);
   });
 
-  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'supported-retry', 'building', 'configured-building', 'refining-building', 'growing-building', 'long-running-building', 'default-building']) test(`reserve refinement uses independent normalized evidence: ${kind}`, async ({ page }) => {
+  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'supported-retry', 'building', 'configured-building', 'refining-building', 'growing-building', 'long-running-building', 'default-building', 'critical-building']) test(`reserve refinement uses independent normalized evidence: ${kind}`, async ({ page }) => {
     test.setTimeout(90000);
     const building = kind.endsWith('building');
     const targetSeconds = kind === 'default-building' ? 60 : building && kind !== 'building' ? 40 : 30;
@@ -1349,7 +1349,7 @@ test.describe('limited patience app recovery', () => {
       Object.defineProperty(aud, 'currentTime', { configurable: true, get: () => media + clock.now() / 1000 });
       // The growing baseline reaches its target sooner; start lower so its
       // completed build also earns the full settling envelope before handback.
-      let amber = kind === 'growing-building' ? 10 : building ? 16 : 7.5;
+      let amber = kind === 'critical-building' ? 40 : kind === 'growing-building' ? 10 : building ? 16 : 7.5;
       reserveClock.setReserve = value => { amber = value; };
       Object.defineProperty(aud, 'buffered', { configurable: true, get: () => ({ length: 1,
         start: () => 0, end: () => aud.currentTime + (building ? amber
@@ -1395,6 +1395,19 @@ test.describe('limited patience app recovery', () => {
         streamRateControl.correct(-300); reserveClock.advance(70000);
       }
       streamRateControl.recovery(true, { refine: true });
+      if (kind === 'critical-building') {
+        streamRateControl.reserveBuilding(true, { targetSeconds: 40, emergencyBelowSeconds: 25 });
+        reserveClock.advance(70000);
+        streamRateControl.reserveBuilding(false);
+        reserveClock.setReserve(35); reserveClock.advance(310000);
+        streamRateControl.reserveBuilding(true); reserveClock.advance(2000);
+        window.criticalStart = { player: streamPlayer, source: aud.currentSrc,
+          status: streamRateControl.status(), at: clock.now() };
+        aud.dispatchEvent(new CustomEvent('reserveappend', { detail: { source: aud.currentSrc,
+          ms: clock.now(), rate: aud.playbackRate, reserve: 4.99 } }));
+        reserveClock.advance(1000);
+        return;
+      }
       if (building && kind !== 'building' && kind !== 'default-building') {
         window.buildingPlayer = streamPlayer; window.buildingSource = aud.currentSrc;
         window.builderRefinements = [];
@@ -1402,6 +1415,34 @@ test.describe('limited patience app recovery', () => {
         streamRateControl.reserveBuilding(true, { targetSeconds: 40, emergencyBelowSeconds: 25 });
       } else if (kind === 'building') streamRateControl.reserveBuilding(true);
     }, kind);
+    if (kind === 'critical-building') {
+      const urgent = await page.evaluate(() => ({ before: criticalStart.status,
+        after: streamRateControl.status(), elapsed: reserveClock.performance.now() - criticalStart.at,
+        critical: streamRateControl.report().events.filter(e => e.type === 'reserve-building-critical') }));
+      expect(urgent.before.recovery.mode, JSON.stringify(urgent)).toBe('recovery');
+      expect(urgent.before.actual).not.toBe(urgent.before.target);
+      expect(urgent.after.recovery.building).toMatchObject({ active: true, phase: 'building', reason: 'critical-reserve' });
+      expect(urgent.after.recovery.mode).toBe('baseline');
+      expect(urgent.after.target).toBe(.99);
+      expect(urgent.before.actual - urgent.after.actual).toBeCloseTo(.01 / 300, 10);
+      expect(urgent.elapsed).toBe(1000);
+      expect(urgent.critical).toHaveLength(1);
+      expect(urgent.critical[0]).toMatchObject({ reserveSource: 'low', reserve: 4.99 });
+      await page.evaluate(() => {
+        for (let ms = 0; ms < 7200000 && streamRateControl.status().recovery.building.active; ms += 1000) reserveClock.advance(1000);
+        reserveClock.advance(60000);
+      });
+      const completed = await page.evaluate(() => ({ status: streamRateControl.status(),
+        samePlayer: streamPlayer === criticalStart.player, sameSource: aud.currentSrc === criticalStart.source }));
+      expect(completed.samePlayer).toBe(true); expect(completed.sameSource).toBe(true);
+      expect(completed.status.recovery.building.active).toBe(false);
+      expect(completed.status.actual).toBe(1);
+      expect(completed.status.recovery.reference).toBe(40);
+      expect(completed.status.recovery.baselinePpm).toBe(0);
+      expect(completed.status.recovery.currentReserve).toBeGreaterThanOrEqual(40);
+      await page.evaluate(() => streamStop());
+      return;
+    }
     if (building) {
       await page.evaluate(() => {
         for (let ms = 0; ms < 3600000 && !streamRateControl.status().recovery.building.active; ms += 1000) reserveClock.advance(1000);
