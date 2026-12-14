@@ -152,6 +152,8 @@ async function refreshProxiedUrl(proxiedUrl, streamM3u = null) {
 // Data storage
 let liveStreams = [];
 let liveProbeReady = false;
+// Resolution retains unprobed alternatives; playback takes its own snapshot.
+const streamRouteSnapshots = new Map();
 
 // ========== USER STREAM MANAGEMENT ==========
 
@@ -167,8 +169,26 @@ function saveUserStreams(streams) {
 // Route policy is separate from the last successful URL, including in history.
 function validateStreamRoute(route, source) {
   if (route == null) return null;
-  if (typeof route !== 'object' || Array.isArray(route) || !['direct', 'relay'].includes(route.mode)) {
-    throw new Error('Invalid stream route: expected direct or relay');
+  if (typeof route !== 'object' || Array.isArray(route) || !['direct', 'relay', 'ordered'].includes(route.mode)) {
+    throw new Error('Invalid stream route: expected direct, relay or ordered');
+  }
+  if (route.mode === 'ordered') {
+    if (!Array.isArray(route.routes) || !route.routes.length || route.routes.length > 8) {
+      throw new Error('Invalid stream route: expected one to eight routes');
+    }
+    return { mode: 'ordered', routes: route.routes.map(entry => {
+      if (!entry || !['direct', 'relay', 'proxy'].includes(entry.mode)) throw new Error('Invalid stream route entry');
+      if (entry.mode !== 'proxy' || entry.url !== undefined) {
+        if (entry.mode === 'proxy') {
+          let parsed;
+          try { parsed = new URL(entry.url); } catch { /* Use the route validation error below. */ }
+          if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+            throw new Error('Invalid stream route: proxy upstream requires HTTP(S) without credentials');
+          }
+        } else requireHttpsStreamUrl(entry.url);
+      }
+      return { mode: entry.mode, ...(entry.url !== undefined ? { url: entry.url } : {}) };
+    }) };
   }
   if (route.mode === 'direct') {
     requireHttpsStreamUrl(source);
@@ -382,31 +402,87 @@ async function streamEntries(streamM3u, direct = false, allowed = () => true) {
   return entries;
 }
 
-// Used only after a relay failure: never wrap the failed relay in a proxy.
-async function relayFallbackUrls(source, allowed) {
-  const entries = await streamEntries(source, false, allowed);
-  return [...new Set(entries.flatMap(entry => getProxyUrls(entry.url)))];
+// Expand policy into concrete connections without probing audio. A proxy group
+// keeps home behind every ordinary endpoint/proxy pair in that group.
+async function resolveStreamCandidates(source, route, allowed = () => true, sourceEntries = null) {
+  const policy = route?.mode === 'ordered' ? route.routes : route?.mode === 'relay'
+    ? [route, { mode: 'proxy' }] : [{ mode: route?.mode || 'proxy' }];
+  const candidates = [], seen = new Set(), playlists = new Map();
+  for (const [group, entry] of policy.entries()) {
+    if (!allowed()) break;
+    const direct = entry.mode === 'direct';
+    if (!entry.url && !playlists.has(direct)) {
+      playlists.set(direct, sourceEntries || await streamEntries(source, direct, allowed));
+    }
+    const entries = entry.url ? [{ url: entry.url }] : playlists.get(direct);
+    const endpoints = [...new Set(entries.map(item => item.url))].slice(0, 8);
+    const expanded = [];
+    for (const endpoint of endpoints) {
+      if (entry.mode !== 'proxy') {
+        try { requireHttpsStreamUrl(endpoint); } catch { continue; }
+        expanded.push({ url: endpoint, endpoint, mode: entry.mode, group, home: false, proxy: null,
+          title: entries.find(item => item.url === endpoint)?.title });
+      } else for (const url of getProxyUrls(endpoint)) {
+        const proxy = url.slice(0, url.indexOf('?url='));
+        expanded.push({ url, endpoint, mode: 'proxy', group, proxy, home: lastResortProxies.has(proxy),
+          title: entries.find(item => item.url === endpoint)?.title });
+      }
+    }
+    expanded.sort((a, b) => Number(a.home) - Number(b.home));
+    for (const candidate of expanded) if (!seen.has(candidate.url)) {
+      seen.add(candidate.url); candidates.push(candidate);
+    }
+  }
+  return candidates;
+}
+
+// Stable diversity-first ordering within each declared route group. Cover fresh
+// endpoints while alternating ordinary proxies, then fill untried pairs.
+function orderStreamRecoveryCandidates(candidates, currentUrl) {
+  const currentEndpoint = unwrapProxiedUrl(currentUrl) || currentUrl;
+  const current = candidates.find(candidate => candidate.url === currentUrl);
+  let previousProxy = current?.proxy;
+  if (!previousProxy && unwrapProxiedUrl(currentUrl)) previousProxy = currentUrl.split('?url=')[0];
+  const seenEndpoints = new Set([currentEndpoint]);
+  const remaining = candidates.filter(candidate => candidate.url !== currentUrl);
+  const ordered = [];
+  while (remaining.length) {
+    const group = remaining[0].group;
+    const eligible = remaining.filter(candidate => candidate.group === group && !candidate.home);
+    const pool = eligible.length ? eligible : remaining.filter(candidate => candidate.group === group)
+      .sort((a, b) => Number(a.endpoint === currentEndpoint) - Number(b.endpoint === currentEndpoint));
+    const best = pool.find(candidate => !seenEndpoints.has(candidate.endpoint) && candidate.proxy !== previousProxy)
+      || pool.find(candidate => !seenEndpoints.has(candidate.endpoint))
+      || pool.find(candidate => !candidate.home && candidate.endpoint === currentEndpoint)
+      || pool.find(candidate => candidate.proxy !== previousProxy) || pool[0];
+    ordered.push(best); remaining.splice(remaining.indexOf(best), 1);
+    seenEndpoints.add(best.endpoint); previousProxy = best.proxy;
+  }
+  return ordered;
 }
 
 async function probeStreamRoute(source, route = null, emptyFallback = false) {
   route = validateStreamRoute(route, source);
   await loadProxyConfig();
-  if (route?.mode === 'relay' && await probeStream(route.url)) return { url: route.url };
+  if (route?.mode === 'ordered') {
+    const candidates = await resolveStreamCandidates(source, route);
+    streamRouteSnapshots.set(JSON.stringify([source, route]), candidates);
+    for (const candidate of candidates) if (await probeStream(candidate.url)) return { url: candidate.url };
+    return null;
+  }
+  if (route?.mode === 'relay' && await probeStream(route.url)) {
+    streamRouteSnapshots.delete(JSON.stringify([source, route]));
+    return { url: route.url };
+  }
   const direct = route?.mode === 'direct';
   const entries = await streamEntries(source, direct);
   if (emptyFallback && !entries.length) entries.push({ url: source });
-  const tried = new Set();
-  for (const entry of entries) {
-    if (tried.has(entry.url)) continue;
-    tried.add(entry.url);
-    if (direct) {
-      try { requireHttpsStreamUrl(entry.url); } catch { continue; }
-    }
-    for (const url of direct ? [entry.url] : getProxyUrls(entry.url)) {
-      if (await probeStream(url)) {
-        return { url, title: entry.title };
-      }
-    }
+  // Use the already fetched entries, never fetch or probe them again here.
+  const snapshot = await resolveStreamCandidates(source, route, () => true, entries);
+  streamRouteSnapshots.set(JSON.stringify([source, route]), snapshot);
+  for (const candidate of snapshot) {
+    if (route?.mode === 'relay' && candidate.url === route.url) continue;
+    if (await probeStream(candidate.url)) return { url: candidate.url, title: candidate.title };
   }
 
   return null;

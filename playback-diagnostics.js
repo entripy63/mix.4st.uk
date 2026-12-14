@@ -362,13 +362,17 @@ const playbackDiagnostics = (() => {
   }
 
   function milestone(phase, { attempt = generation, httpStatus, mediaType, bufferSeconds, starvationMs,
-    trigger, routeType, waitCount, waitingMs, windowMs, timeoutMs, retryCount, retryDelayMs, recoveryMs, episodeMs, remainingMs, outcome } = {}) {
+    trigger, routeType, source, endpoint, proxy, reason, waitCount, waitingMs, windowMs, timeoutMs, retryCount, retryDelayMs, recoveryMs, episodeMs, remainingMs, outcome } = {}) {
     if (['fetch-start', 'fetch-error', 'fetch-headers', 'fetch-first-byte'].includes(phase)) {
       transition(phase, { attempt, httpStatus });
     }
     const recovery = {
       ...(['continuous', 'short-waits', 'repeated-waits', 'stalled-wait', 'header-timeout', 'http-error', 'network-error'].includes(trigger) ? { trigger } : {}),
       ...(['direct', 'relay', 'proxy'].includes(routeType) ? { routeType } : {}),
+      ...(phase === 'recovery-route-selected' ? {
+        source: safeUrl(source), endpoint: safeUrl(endpoint), proxy: proxy ? safeUrl(proxy) : null,
+        ...(['reserved-home', 'diversity-order'].includes(reason) ? { reason } : {})
+      } : {}),
       ...(Number.isFinite(waitCount) ? { waitCount: Math.round(waitCount) } : {}),
       ...(Number.isFinite(waitingMs) ? { waitingMs: Math.round(waitingMs) } : {}),
       ...(Number.isFinite(windowMs) ? { windowMs: Math.round(windowMs) } : {}),
@@ -385,7 +389,7 @@ const playbackDiagnostics = (() => {
       'startup-proxy-fallback', 'startup-proxy-start', 'startup-proxy-resumed',
       'http-proxy-fallback', 'http-proxy-start', 'reconnect-header-wait', 'reconnect-header-timeout',
       'http-retry-scheduled', 'http-retry-start', 'http-resumed', 'http-recovery-stopped',
-      'route-selected', 'route-fallback'].includes(phase)) {
+      'route-selected', 'route-fallback', 'recovery-route-selected'].includes(phase)) {
       transition(phase, { attempt, httpStatus, ...recovery,
         ...(Number.isFinite(bufferSeconds) ? { bufferSeconds: Math.round(bufferSeconds * 1000) / 1000 } : {})
       });

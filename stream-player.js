@@ -14,7 +14,10 @@ let streamHttpRecovering = false;
 playbackDiagnostics.arrivalProducer?.('fetch', 1);
 window.fetch = async function(...args) {
   const attempt = playbackDiagnostics.requestAttempt(args[0]);
-  const directRequest = attempt !== undefined && typeof state !== 'undefined' && state.streamRoute?.mode === 'direct';
+  const requestUrl = args[0] instanceof Request ? args[0].url : String(args[0]);
+  const directRequest = attempt !== undefined && typeof state !== 'undefined'
+    && (state.streamRoute?.mode === 'direct' || state.streamRoute?.mode === 'ordered'
+      && state.streamRoute.routes.some(route => route.mode === 'direct' && route.url === requestUrl));
   const requestSignal = args[1]?.signal ?? (args[0] instanceof Request ? args[0].signal : null);
   // Capture the owner at request start: a late response must not act on a
   // replacement decoder, even when it belongs to the same listening attempt.
@@ -1100,35 +1103,80 @@ async function streamPlay(url, displayText, resolved = false) {
   playbackDiagnostics.milestone('stop-previous-end', { attempt });
   await loadProxyConfig();
   if (!ownsPlayback()) return;
+  const snapshotKey = JSON.stringify([stationSource, route]);
+  const configured = unwrapProxiedUrl(url) && getProxyUrls(unwrapProxiedUrl(url)).some(candidate => {
+    const selected = new URL(url), proxy = new URL(candidate);
+    return selected.origin === proxy.origin && selected.pathname === proxy.pathname;
+  });
+  let candidates = resolved ? streamRouteSnapshots.get(snapshotKey) : null;
+  if (!candidates && (route || configured) && stationSource) {
+    try {
+      candidates = await resolveStreamCandidates(stationSource, route, ownsPlayback);
+    } catch (error) {
+      // A failed direct playlist refresh must not prevent a cached audio URL
+      // from starting. It still has no permission to use generic proxies.
+      if (route?.mode !== 'direct') throw error;
+      candidates = await resolveStreamCandidates(stationSource, route, ownsPlayback, [{ url }]);
+    }
+    if (!ownsPlayback()) return;
+    // An unavailable saved playlist falls back to its own URL in streamEntries.
+    // Keep the known audio endpoint instead of treating that playlist as audio.
+    if (!route && configured && stationSource !== unwrapProxiedUrl(url)
+        && candidates.every(candidate => candidate.endpoint === stationSource)) {
+      candidates = await resolveStreamCandidates(unwrapProxiedUrl(url), null, ownsPlayback,
+        [{ url: unwrapProxiedUrl(url) }]);
+    }
+  }
+  // A cached standalone URL has no implicit permission to use generic proxies.
+  candidates = candidates || (configured ? await resolveStreamCandidates(unwrapProxiedUrl(url), null,
+    ownsPlayback, [{ url: unwrapProxiedUrl(url) }]) : []);
+  if (!ownsPlayback()) return;
   // A fresh resolution already tried the relay. Cached/history starts try it anew.
-  const startUrl = route?.mode === 'relay' && !resolved ? route.url
+  const startUrl = route?.mode === 'ordered' && !resolved ? candidates[0]?.url || url
+    : route?.mode === 'relay' && !resolved ? route.url
     : route?.mode === 'direct' ? url : getPlaybackProxyUrls(url)[0];
   if (route?.mode === 'direct') requireHttpsStreamUrl(startUrl);
   if (startUrl !== url) {
     url = startUrl;
     setCurrentStream(url, displayText, stationSource, route);
   }
-  const onRelay = () => route?.mode === 'relay' && url === route.url;
+  const onRelay = () => candidates.find(candidate => candidate.url === url)?.mode === 'relay'
+    || route?.mode === 'relay' && url === route.url;
   if (route) playbackDiagnostics.milestone('route-selected', {
-    attempt, routeType: onRelay() ? 'relay' : route.mode === 'direct' ? 'direct' : 'proxy'
+    attempt, routeType: candidates.find(candidate => candidate.url === url)?.mode
+      || (onRelay() ? 'relay' : route.mode === 'direct' ? 'direct' : 'proxy')
   });
   let started = false, played = false, usedRestart = false, replacing = false;
   let handover = null;
   // Initial HTTP fallback shares the original startup's budget across proxies,
   // including teardown and buffering; established playback has its own episode.
   const startupAt = performance.now();
-  let startupFallback = onRelay() ? { urls: null, count: 0 } : null;
+  let startupFallback = null;
   let httpRecovery = null;
-  let resolvingRoute = false;
   const httpRetryDelays = [2000, 5000, 10000, 20000, 20000];
-  const remainingProxyUrls = () => {
-    if (route?.mode === 'direct' || onRelay()) return [];
-    if (!unwrapProxiedUrl(url)) return [];
-    const current = new URL(url);
-    return getPlaybackProxyUrls(url).filter(candidate => {
-      const proxy = new URL(candidate);
-      return proxy.origin !== current.origin || proxy.pathname !== current.pathname;
-    });
+  const remainingCandidates = () => orderStreamRecoveryCandidates(candidates, url);
+  const headerTimeoutMs = () => {
+    const snapshot = recoverySnapshot();
+    const reserve = snapshot.programme && Number.isFinite(snapshot.clock) && Number.isFinite(snapshot.reserve)
+      ? snapshot.reserve : null;
+    return { bufferSeconds: reserve,
+      timeoutMs: reserve === null ? 5000 : Math.max(5000, Math.min(10000, (reserve - 10) * 500)) };
+  };
+  const nextCandidate = recovery => {
+    const home = recovery.candidates.find(candidate => candidate.home);
+    const reserveHome = home && (recovery.count >= 4
+      || performance.now() >= recovery.deadline - headerTimeoutMs().timeoutMs);
+    const candidate = reserveHome ? home : recovery.candidates[0];
+    if (candidate) {
+      recovery.candidates.splice(recovery.candidates.indexOf(candidate), 1);
+      if (candidate.home) recovery.candidates = recovery.candidates.filter(item => item.home);
+      playbackDiagnostics.milestone('recovery-route-selected', {
+        attempt, source: candidate.url, endpoint: candidate.endpoint, routeType: candidate.mode,
+        proxy: candidate.proxy, reason: reserveHome ? 'reserved-home' : 'diversity-order',
+        retryCount: recovery.count + 1
+      });
+    }
+    return candidate?.url;
   };
   let starvationAt = null, healthyAt = null, replacementDeadline = null, interruptionAt = null;
   let lastClock = null, lastSource = null, lastTick = performance.now();
@@ -1271,7 +1319,7 @@ async function streamPlay(url, displayText, resolved = false) {
             stopPlayback();
             return;
           }
-          if (isHttpError || httpRecovery || onRelay() && isNetworkError) {
+          if (isHttpError || httpRecovery || startupFallback || (onRelay() || route?.mode === 'ordered') && isNetworkError) {
             recoverHttp(player, httpStatus);
             return;
           }
@@ -1309,7 +1357,11 @@ async function streamPlay(url, displayText, resolved = false) {
     streamHttpFailure = (status, requestAttempt) => {
       if (requestAttempt === attempt && !playerStopped && streamPlayer === player && ownsPlayback()) recoverHttp(player, status);
     };
-    streamRequestWait = route?.mode === 'relay' ? async (signal, requestAttempt) => {
+    streamRequestWait = async (signal, requestAttempt) => {
+      // Cancelling an unfinished match can wake the library's retry loop before
+      // switchEndpoint has replaced its abort controller. Do not connect using
+      // that old controller and immediately spend another uncounted request.
+      if (handover?.player === player && handover.switching) await handover.switching;
       const pending = httpRecovery;
       if (requestAttempt !== attempt || !pending?.retaining || pending.resumed) return;
       // The library reports the first body error, but subsequent failures while
@@ -1333,16 +1385,20 @@ async function streamPlay(url, displayText, resolved = false) {
           attempt, retryCount: pending.count, recoveryMs: performance.now() - pending.start, ...episodeDetails()
         });
       }
-    } : null;
+    };
     streamHeaderWait = (controller, signal, requestAttempt, requestId) => {
-      if (requestAttempt !== attempt || !played && !onRelay() || playerStopped || streamPlayer !== player || !ownsPlayback()
-          || signal.aborted || !onRelay() && !(httpRecovery ? httpRecovery.urls.length : remainingProxyUrls().length)) return;
-      const snapshot = recoverySnapshot();
-      const bufferSeconds = snapshot.programme && Number.isFinite(snapshot.clock) && Number.isFinite(snapshot.reserve)
-        ? snapshot.reserve : null;
+      if (requestAttempt !== attempt || !played && !startupFallback && !onRelay() && route?.mode !== 'ordered'
+          || playerStopped || streamPlayer !== player || !ownsPlayback()
+          || signal.aborted || !onRelay() && !(httpRecovery
+            ? httpRecovery.candidates.length || candidates.find(candidate => candidate.url === url)?.home
+            : remainingCandidates().length)) return;
+      const { bufferSeconds, timeoutMs: allowance } = headerTimeoutMs();
       // Leave ten seconds for delivery/matching, then share the remainder
       // between two waits. Each request fixes its own bounded allowance.
-      const timeoutMs = bufferSeconds === null ? 5000 : Math.max(5000, Math.min(10000, (bufferSeconds - 10) * 500));
+      const recovery = played ? httpRecovery : startupFallback;
+      const homePending = recovery?.candidates.some(candidate => candidate.home);
+      const deadline = recovery ? recovery.deadline - (homePending ? allowance : 0) : Infinity;
+      const timeoutMs = Math.max(0, Math.min(allowance, deadline - performance.now()));
       playbackDiagnostics.connectionEvent?.(requestId, 'timeout', { timeoutMs, bufferSeconds });
       playbackDiagnostics.milestone('reconnect-header-wait', { attempt, timeoutMs, bufferSeconds, ...episodeDetails() });
       const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); };
@@ -1388,52 +1444,24 @@ async function streamPlay(url, displayText, resolved = false) {
     stopPlayback();
   };
   const recoverHttp = async (player, httpStatus, headerTimeout = false) => {
-    if (replacing || resolvingRoute || !ownsPlayback() || streamPlayer !== player) return;
+    if (replacing || !ownsPlayback() || streamPlayer !== player) return;
     // Fetch observes HTTP headers before the library reports the same error.
     // A retained retry must spend one allowance, not schedule twice.
     if (httpRecovery?.retaining && httpRecovery.nextAt !== null) return;
-    let now = performance.now();
-    // Establish the deadline before resolving a failed relay's original playlist.
-    // Re-entrant fetch/library error callbacks cannot launch another resolution.
-    if (onRelay()) {
-      if (played) {
-        beginEpisode(now);
-        httpRecovery ??= { start: now, deadline: now + 60000, count: 0, nextAt: null,
-          resumed: false, urls: [] };
-        httpRecovery.resumed = false;
-        replacementDeadline = null;
-        usedRestart = true;
-      }
-      if (!allowRecovery(true)) return;
-      resolvingRoute = true;
-      const fallback = played ? httpRecovery : startupFallback;
-      try {
-        const urls = await relayFallbackUrls(stationSource, () => ownsPlayback() && allowRecovery(true));
-        if (!ownsPlayback() || streamPlayer !== player || !allowRecovery(true)) return;
-        // Startup may have succeeded while its original playlist was resolving.
-        if ((played ? httpRecovery : startupFallback) !== fallback) return;
-        if (played) httpRecovery.urls = urls;
-        else startupFallback.urls = urls;
-        playbackDiagnostics.milestone('route-fallback', {
-          attempt, routeType: 'proxy', trigger: headerTimeout ? 'header-timeout'
-            : httpStatus ? 'http-error' : 'network-error', httpStatus, ...episodeDetails()
-        });
-      } catch (error) {
-        if (ownsPlayback()) stopHttpRecovery('route-resolution-failed', httpStatus);
-        return;
-      } finally { resolvingRoute = false; }
-      now = performance.now();
-    }
+    const now = performance.now();
     if (!played) {
-      if (!onRelay() && !(httpStatus >= 400 && httpStatus <= 599)) { stopHttpRecovery('not-started', httpStatus); return; }
+      if (!startupFallback && !onRelay() && route?.mode !== 'ordered' && !(httpStatus >= 400 && httpStatus <= 599)) {
+        stopHttpRecovery('not-started', httpStatus); return;
+      }
       if (!startupFallback) {
-        const urls = remainingProxyUrls();
-        if (!urls.length) { stopHttpRecovery('not-started', httpStatus); return; }
-        startupFallback = { urls, count: 0, status: httpStatus };
+        const alternatives = remainingCandidates();
+        if (!alternatives.length) { stopHttpRecovery('not-started', httpStatus); return; }
+        startupFallback = { candidates: alternatives, count: 0, status: httpStatus, deadline: startupAt + 60000 };
       }
       startupFallback.status = httpStatus;
       if (!allowRecovery(true)) return;
-      const nextUrl = startupFallback.urls.shift();
+      if (startupFallback.count >= 5) { stopHttpRecovery('request-limit', httpStatus); return; }
+      const nextUrl = nextCandidate(startupFallback);
       if (!nextUrl) { stopHttpRecovery('request-limit', httpStatus); return; }
       startupFallback.count++;
       streamHttpRecovering = true;
@@ -1447,7 +1475,7 @@ async function streamPlay(url, displayText, resolved = false) {
     if (!allowRecovery(true)) return;
     if (!httpRecovery) {
       httpRecovery = { start: now, deadline: now + 60000, count: 0, nextAt: null, resumed: false,
-        urls: remainingProxyUrls() };
+        candidates: remainingCandidates() };
       // HTTP recovery supersedes the shorter patience replacement deadline;
       // both paths share the healthy-playback rearm, not stacked allowances.
       replacementDeadline = null;
@@ -1457,11 +1485,12 @@ async function streamPlay(url, displayText, resolved = false) {
     httpRecovery.resumed = false;
     if (now >= httpRecovery.deadline) { stopHttpRecovery('deadline'); return; }
     if (httpRecovery.count === httpRetryDelays.length) { stopHttpRecovery('request-limit'); return; }
-    const nextUrl = onRelay() || httpStatus === 502 || headerTimeout ? httpRecovery.urls.shift() : null;
+    const nextUrl = nextCandidate(httpRecovery);
     if (onRelay() && !nextUrl) { stopHttpRecovery('request-limit', httpStatus); return; }
     if (nextUrl) {
       httpRecovery.count++;
       httpRecovery.nextAt = null;
+      httpRecovery.retaining = false;
       httpRecovery.requestStarted = false;
       streamHttpRecovering = true;
       playbackDiagnostics.milestone('http-proxy-fallback', {
@@ -1478,7 +1507,7 @@ async function streamPlay(url, displayText, resolved = false) {
       attempt, httpStatus, retryCount: httpRecovery.count, retryDelayMs: delay, recoveryMs: now - httpRecovery.start,
       ...episodeDetails()
     });
-    if (route?.mode === 'relay' && recoverySnapshot().programme) {
+    if ((route?.mode === 'relay' || route?.mode === 'ordered' || handover) && recoverySnapshot().programme) {
       httpRecovery.retaining = true;
       handover = { player, ready: false };
       return;
@@ -1506,7 +1535,8 @@ async function streamPlay(url, displayText, resolved = false) {
     try {
       // This resolves when switching starts, not when matching has completed.
       // Retain the old decoder; the watchdog owns completion and all deadlines.
-      await player.switchEndpoint(icyUrl, {});
+      pending.switching = player.switchEndpoint(icyUrl, {});
+      await pending.switching;
     } catch (_) {
       if (handover === pending && ownsPlayback() && streamPlayer === player && allowRecovery(true)) {
         replacePlayer(player, true);
@@ -1618,6 +1648,13 @@ async function streamPlay(url, displayText, resolved = false) {
     if (!allowRecovery()) { starvationAt = healthyAt = null; return; }
     const now = performance.now(), elapsed = now - lastTick;
     lastTick = now;
+    // A stalled body must also leave H time to connect during startup fallback.
+    const pending = !played ? startupFallback : httpRecovery && !httpRecovery.resumed ? httpRecovery : null;
+    if (pending && !replacing && pending.candidates.some(candidate => candidate.home)
+        && now >= pending.deadline - headerTimeoutMs().timeoutMs) {
+      recoverHttp(streamPlayer, undefined, true);
+      return;
+    }
     if (httpRecovery && !httpRecovery.resumed) {
       if (now >= httpRecovery.deadline) { stopHttpRecovery('deadline'); return; }
       if (!replacing && !httpRecovery.retaining && httpRecovery.nextAt !== null && now >= httpRecovery.nextAt) {

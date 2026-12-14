@@ -26,15 +26,18 @@ proxies first, then last-resort proxies, regardless of their configuration posit
 New starts retain a selected ordinary route first, then try the other ordinary
 routes in configuration order, then last-resort routes. A saved home route instead
 starts with the ordinary routes again, including after pause, reload or Play History;
-this reuses the saved upstream without re-resolving its playlist. Successful
+this starts with the saved upstream while resolving playlist alternatives once
+when no fresh resolution snapshot is available. Successful
 uninterrupted home playback is not migrated or periodically probed.
 
 If an actual playback request returns HTTP 4xx/5xx before programme audio advances,
-startup fallback tries the remaining routes in that order for the same upstream
-within one bounded budget. After established playback, a confirmed 502 can also
-try the other ordinary routes before home, spending the existing
-HTTP recovery deadline and request allowance; other statuses retain same-route
-recovery. Established MSE proxy changes use endpoint switching to retain buffered
+startup fallback tries retained playlist/route alternatives within one bounded
+budget. Established HTTP recovery prefers a different endpoint and ordinary
+proxy together, then covers fresh endpoints while alternating proxies, then
+fills untried pairs. Home has a reserved final request and bounded header-time
+opportunity within the shared five-request/60-second budget. Available alternatives
+are tried immediately; same-route backoff applies only when none remain.
+Established MSE route changes use endpoint switching to retain buffered
 audio and attempt the existing seamless matching. The app still selects each
 route and enforces the shared budgets; no proxy migration runs during healthy
 playback. See [bounded HTTP recovery](STREAM-RECOVERY.md#bounded-http-recovery)
@@ -84,7 +87,40 @@ allowance and 60-second recovery deadline. Old audio advancing does not qualify
 the replacement as healthy. Endpoint matching and unmatched handover keep their
 existing behaviour; retained audio does not guarantee overlap or prevent a gap
 once reserve is exhausted. Stop, station selection and deadline expiry cancel
-pending waits and requests. Ordinary untagged and direct-route recovery is unchanged.
+pending waits and requests. Untagged and direct-only stations can now use their
+retained playlist alternatives too, without acquiring unconfigured route types.
+
+### Ordered routes and retained playlists
+
+Ordinary presets need no changes: resolution retains up to eight distinct
+playlist endpoints, including those not probed after the first success. Playback
+takes a snapshot and never refreshes it or probes alternatives while playing.
+Cached starts without a snapshot resolve alternatives once before starting audio.
+Legacy relay probing remains lazy; playback prepares its fallback snapshot before
+opening the relay, rather than fetching a playlist during an outage.
+
+An optional ordered policy mixes explicit HTTPS relays/direct endpoints and
+ordinary proxy routing, with one to eight route entries:
+
+```json
+"route": {
+  "mode": "ordered",
+  "routes": [
+    { "mode": "relay", "url": "https://relay.example/a" },
+    { "mode": "relay", "url": "https://relay.example/b" },
+    { "mode": "direct", "url": "https://station.example/live" },
+    { "mode": "proxy" }
+  ]
+}
+```
+
+The proxy entry expands the original `m3u`; an explicit HTTP(S) `url` instead
+selects one upstream. Direct endpoints must already support the player's CORS
+and ICY requests; HTTPS alone is insufficient. Legacy direct-only settings never
+acquire proxy fallback. Explicit route groups keep their order, except that the
+reserved home request may skip remaining groups when the shared request/time
+budget requires it. Exact connection URLs are deduplicated. Home is used sooner
+if preceding alternatives are exhausted, and healthy fallback playback stays put.
 
 An absent or null `route` preserves the existing proxy policy. Unknown modes,
 non-object settings, and HTTP, relative or credential-bearing direct-source/relay

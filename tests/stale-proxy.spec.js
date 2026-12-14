@@ -254,3 +254,57 @@ test('route policies survive reload and history without stale-proxy repair', asy
     return { route: state.streamRoute, source: state.streamM3u };
   })).toEqual({ route: { mode: 'relay', url: 'https://relay.example/trial/a' }, source: 'http://station.example/live' });
 });
+
+test('playlist recovery retains unprobed endpoints and covers fresh endpoint/proxy pairs first', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    proxiesForNamed = proxiesForRawIP = ['https://c2.test', 'https://us.test', 'https://home.test'];
+    lastResortProxies.clear(); lastResortProxies.add('https://home.test');
+    let fetches = 0;
+    fetchPlaylist = async () => {
+      fetches++;
+      return [6, 4, 2, 5, 4].map(n => ({ url: `http://ice${n}.test/live` }));
+    };
+    const probed = [];
+    probeStream = async url => { probed.push(url); return true; };
+    const source = 'https://station.test/list.pls';
+    const selected = await resolveStreamPlaybackUrl(source);
+    const candidates = streamRouteSnapshots.get(JSON.stringify([source, null]));
+    return { fetches, probed, selected, candidates: candidates.length,
+      recovery: orderStreamRecoveryCandidates(candidates, selected).map(c => [new URL(c.endpoint).hostname, new URL(c.proxy).hostname]) };
+  });
+  expect(result.fetches).toBe(1);
+  expect(result.probed).toEqual([wrap('https://c2.test', 'http://ice6.test/live')]);
+  expect(result.candidates).toBe(12);
+  expect(result.recovery.slice(0, 4)).toEqual([
+    ['ice4.test', 'us.test'], ['ice2.test', 'c2.test'], ['ice5.test', 'us.test'], ['ice6.test', 'us.test']
+  ]);
+  expect(result.recovery.slice(-4).map(c => c[1])).toEqual(Array(4).fill('home.test'));
+  expect(result.recovery.at(-4)[0]).not.toBe('ice6.test');
+});
+
+test('ordered policy preserves route groups, validates bounds and caps distinct playlist endpoints', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    fetchPlaylist = async () => Array.from({ length: 12 }, (_, n) => ({ url: `http://station.test/${n}` }));
+    const source = 'https://station.test/list.pls';
+    const route = validateStreamRoute({ mode: 'ordered', routes: [
+      { mode: 'relay', url: 'https://relay.test/a' }, { mode: 'relay', url: 'https://relay.test/b' },
+      { mode: 'direct', url: 'https://direct.test/live?signed=keep' }, { mode: 'proxy' }
+    ] }, source);
+    await addUserStream('Ordered', source, null, null, route);
+    const candidates = await resolveStreamCandidates(source, route);
+    const invalid = [[], Array(9).fill({ mode: 'proxy' }), [{ mode: 'direct', url: 'http://station.test/live' }],
+      [{ mode: 'relay' }], [{ mode: 'proxy', url: 'file:///tmp/audio' }], [{ mode: 'ordered' }]];
+    let rejected = 0;
+    for (const routes of invalid) {
+      try { validateStreamRoute({ mode: 'ordered', routes }, source); } catch { rejected++; }
+    }
+    return { saved: getUserStreams()[0].route, rejected, first: candidates.slice(0, 3).map(c => c.url),
+      endpoints: new Set(candidates.filter(c => c.mode === 'proxy').map(c => c.endpoint)).size,
+      ordered: orderStreamRecoveryCandidates(candidates, candidates[0].url).slice(0, 2).map(c => c.url) };
+  });
+  expect(result.rejected).toBe(6);
+  expect(result.saved.mode).toBe('ordered');
+  expect(result.endpoints).toBe(8);
+  expect(result.first).toEqual(['https://relay.test/a', 'https://relay.test/b', 'https://direct.test/live?signed=keep']);
+  expect(result.ordered).toEqual(['https://relay.test/b', 'https://direct.test/live?signed=keep']);
+});

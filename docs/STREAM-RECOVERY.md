@@ -111,25 +111,39 @@ Loaded pages retain their own implementation until an approved handover.
 ## Bounded HTTP recovery
 
 After observed native MSE programme-clock progress, an HTTP 4xx/5xx response can
-start one bounded recovery episode for the same upstream endpoint. The wrapper
-permits at most five further requests. A confirmed 502
-tries the next untried configured proxy immediately, without a separate probe;
-ordinary eligible proxies precede those tagged `lastResort`, including when an
-ordinary proxy precedes the selected route in configuration. Each alternative
-is selected once per episode, without cycling back. Duplicate
-configured URLs are removed. Other statuses, direct streams, unconfigured proxies
-and routes with no untried proxy retain same-route retries. Those retries use the
+start one bounded recovery episode. The wrapper permits at most five further
+requests across every endpoint, proxy and explicit route. Resolution retains up
+to eight distinct playlist endpoints, including unprobed alternatives. Recovery
+first changes endpoint and ordinary proxy together where possible, covers fresh
+endpoints while alternating proxies, then fills untried pairs. Explicit ordered
+route groups retain their declared preference. Connection URLs are deduplicated
+and each alternative is selected once per episode. Available alternatives are
+tried immediately, including after non-502 HTTP errors or a network failure
+within the episode. Routes with no untried alternative retain same-route retries.
+Those retries use the
 2, 5, 10, 20 and 20 second delays indexed by the shared further-start count, so
 proxy switches also spend the request allowance. A monotonic 60-second
 absolute deadline from the first HTTP failure includes teardown, backoff,
 headers and buffering; the watchdog checks it before permitting another start.
 A slow or background-suspended event loop cannot promise exact wall-clock
 execution, but cannot grant a new start after observing an expired deadline.
-This recovery does not change credentials, proxy configuration or upstream
-selection. A successful ordinary route is retained for pause/resume and restoration;
+This recovery does not change credentials or proxy configuration. It can select
+another retained upstream. A successful ordinary route is retained for pause/resume and restoration;
 a saved last-resort route retries ordinary routes on the next new start. Healthy
 uninterrupted playback is never migrated just to leave a last-resort proxy.
 Initial HTTP failures use the separate startup fallback below.
+
+An eligible last-resort home candidate reserves the fifth request allowance.
+Home is tried earlier if preceding candidates are exhausted. The watchdog also
+advances to home when the remaining deadline reaches its reserve-dependent
+5–10-second header allowance, even if the current request supplied headers but
+its body stalled. Header waits are shortened when necessary to protect that
+opportunity. Home's own wait is capped by the unchanged absolute deadline; a
+suspended browser cannot guarantee wall-clock time or a successful match.
+After choosing home, recovery does not return to ordinary routes in that episode.
+`recovery-route-selected` records the sanitized endpoint, proxy, route type,
+request count and `diversity-order` or `reserved-home` decision. URL query values
+and credentials are not added to diagnostics.
 
 An established-playback reconnection through a configured proxy also has a
 reserve-dependent response-header deadline when an untried alternative remains.
@@ -148,8 +162,9 @@ recovery episode and further-start allowance. Diagnostics record reserve and the
 chosen allowance in `reconnect-header-wait`, including requests whose headers
 arrive successfully, and in `reconnect-header-timeout` on expiry. Fallback uses
 a `header-timeout` trigger, not a synthetic
-HTTP status. Initial startup, direct/unconfigured routes, and the final route
-without alternatives retain their existing policy. Headers arriving within the
+HTTP status. Explicit ordered routes and bounded HTTP episodes use this wait too;
+ordinary initial startup and standalone routes outside an episode retain their
+existing policy. Headers arriving within the
 deadline cancel the timer; subsequent body stalls use existing recovery. Pause,
 station changes and teardown cancel pending header waits. The Worker retains its
 own fifteen-second upstream-header deadline; no Worker change accompanies this.
@@ -168,15 +183,18 @@ request before cancelling that request's header-wait controller. Switching may
 yield while the library is retrying; cancelling first can otherwise escape as a
 terminal `AbortError` and pause still-buffered audio before the next proxy is
 requested. The delayed cancellation remains scoped to the old request and cannot
-cancel the new endpoint. Proxy order, timeout values and recovery budgets are
-unchanged; a later timeout or 502 still advances through ordinary proxies to home.
+cancel the new endpoint. Nominal timeout values and recovery budgets are
+unchanged; later failures continue through retained alternatives toward home.
 
 The app still selects one route at a time, keeps home last, and owns the original
 request allowance and deadlines. Returning from `switchEndpoint` is not recovery
 success: the library must complete its handover and native programme time must
 advance. Playing old buffered audio while switching does not rearm recovery or
-clear its pending deadline. Initial startup, same-route HTTP retries and decoder
-error restarts retain stop-and-replace behaviour; unsupported backends also use
+clear its pending deadline. Same-route retries after route alternatives are
+exhausted retain buffered MSE audio through the request gate when a handover is
+pending or an explicit relay/ordered policy applies. Standalone streams and
+ordinary streams without a handover, initial startup and decoder error restarts
+retain stop-and-replace behaviour; unsupported backends also use
 that fallback. Pause, station change and navigation cancel the handover.
 
 The existing fetch wrapper observes real response statuses, capturing the decoder
@@ -184,8 +202,13 @@ owner and abort signal at request start. A cancelled request cannot act on a
 later request within the same retained player. This is essential because the
 library can suppress its HTTP error callback while already retrying a network
 error. The reproducible vendor patch suppresses switching errors only for an
-aborted old request, not a genuine failure of the new route. Network/decoder
-failures during this bounded episode still spend the remaining spaced attempts
+aborted old request, not a genuine failure of the new route. Cancelling an
+unfinished match with no scheduled decoder transition also resolves its pending
+switch immediately; it must not wait for more frames from the abandoned source.
+The fetch gate waits for endpoint-switch setup before allowing another request,
+so a woken retry cannot connect using the about-to-be-aborted old controller.
+Match thresholds and decoder-transition timing are unchanged. Network/decoder
+failures during this bounded episode still spend the remaining attempts
 rather than start another uncontrolled loop. Diagnostics retain the player ID
 across endpoint switches and record switching, matching and resumed playback.
 Ordinary network recovery outside an HTTP episode remains unchanged. Pause,
@@ -211,11 +234,12 @@ cancellation and healthy rearming. These tests do not establish deployment state
 ### HTTP failure before programme playback
 
 For a selected, currently configured proxy URL, an HTTP 4xx/5xx response before
-qualified programme-clock progress tries each **remaining configured proxy once**,
-ordinary routes before last-resort routes, for the **same upstream endpoint**.
+qualified programme-clock progress tries retained endpoint/route alternatives
+with the same diversity ordering and reserved home allowance as established
+recovery. At most five further requests are permitted.
 It uses the actual playback request, not another probe, and awaits the existing decoder teardown before
 starting the next route. No route is revisited within startup fallback; duplicate
-configured URLs are removed. Direct streams, removed/unconfigured proxies and
+connection URLs are removed. Standalone streams, removed/unconfigured proxies and
 selections with no alternative retain the immediate initial-denial stop.
 
 Fallback shares one 60-second budget measured from the original playback start
@@ -223,13 +247,14 @@ Fallback shares one 60-second budget measured from the original playback start
 activated, the watchdog and fetch guards enforce that budget through subsequent
 headers, body delivery, buffering and teardown. A late first HTTP error cannot
 grant a fresh budget. This does not add a timeout or fallback for an original
-request that has not returned an HTTP error, nor change ordinary network/decoder
-recovery. Exhaustion ends genuinely paused using the existing HTTP-failure report.
+request that has not returned an HTTP error, except for explicitly configured
+relay/ordered routes, which can advance on network failure or header timeout too.
+Exhaustion ends genuinely paused using the existing HTTP-failure report.
 
 Pause, station selection and page teardown invalidate pending fallback. The
 silent startup placeholder and library Playing callback cannot finish it;
 observed advancing programme audio does. Subsequent HTTP errors then use the
-unchanged established-playback recovery above, on the successful proxy.
+established-playback recovery above, on the successful route.
 Station name, playlist identity and volume settings are retained; the selected
 route is updated for pause/resume and restoration. Diagnostic transitions record
 `startup-proxy-fallback`, `startup-proxy-start` and `startup-proxy-resumed`, with
@@ -742,7 +767,9 @@ SHA-256 of the main bundle:
 - Startup-play cancellation: `2620b9ae849d4c9d228e0c6221d7cbd11713ba51001d1397653c327d77fdbc79`
 - Pre-play recovery deadline guard: `406487b3e5abf6279fef47470758293e55f4167584a07b2fd2415fa11d92f55f`
 - Three-second native reconnect minimum: `b1df0e785e29f597320d002830c42e1f2bf6a78030078c430aee99a4252c2a9f`
-- Current local two-second native reconnect minimum: `3bbd124458d432d573b09c0704014a4b7ea6451729a74136256213ac901ada63`
+- Two-second native reconnect minimum: `3bbd124458d432d573b09c0704014a4b7ea6451729a74136256213ac901ada63`
+- Endpoint-switch failure attribution: `dfccdd9f5115f9e45521664d87eed8895f36f872304becafb80fc669221eb9e9`
+- Current local pending-switch cancellation: `63e7567e932b4a7140bd68f648a4a461737a7f9603455c8e7234e10ddb005118`
 
 Verify with `node tools/patch-icecast-player.mjs --check`. To regenerate from a
 separately preserved pristine bundle, put that file at its original vendor path
