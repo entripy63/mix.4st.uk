@@ -156,12 +156,21 @@ const streamRateControl = (() => {
   let target = 1, lastTick = null;
   let station = null, rememberedRate = 1;
   let automatic = ['m.4st.uk', 'p.4st.uk', 't.4st.uk', 'f.4st.uk'].includes(new URL(location.href).hostname);
+  const savedBuilding = storage.getJSON('streamReserveBuilding');
+  let buildingPreference = savedBuilding && typeof savedBuilding.enabled === 'boolean' && validBuildingSettings(savedBuilding)
+    ? { enabled: savedBuilding.enabled, targetSeconds: savedBuilding.targetSeconds, emergencyBelowSeconds: savedBuilding.emergencyBelowSeconds }
+    : { enabled: true, targetSeconds: 60, emergencyBelowSeconds: 50 };
   // Reserve episodes own temporary slowdown; scheduled refinement alone learns
   // the baseline, using the same normalized evidence and the same actuator.
   let recovery = null;
   let sequence = 0;
   const events = [];
 
+  function validBuildingSettings(settings) {
+    return Number.isFinite(settings.targetSeconds) && settings.targetSeconds >= 10 && settings.targetSeconds <= 60
+      && Number.isFinite(settings.emergencyBelowSeconds) && settings.emergencyBelowSeconds >= 5
+      && settings.emergencyBelowSeconds < settings.targetSeconds - 2;
+  }
   function entryThreshold(reference) {
     return reference === null ? null : Math.max(5, reference - 2, .75 * reference);
   }
@@ -186,6 +195,7 @@ const streamRateControl = (() => {
     return { phase, reason, automatic, actual: aud.playbackRate, defaultRate: aud.defaultPlaybackRate,
       target, rememberedRate, timeOrigin: performance.timeOrigin,
       preservesPitch: aud.preservesPitch, hidden: document.hidden,
+      buildingPreference: { ...buildingPreference },
       recovery: recovery && { enabled: recovery.enabled, mode: recovery.mode,
         baselinePpm: (recovery.baseline - 1) * 1e6,
         initialBaselinePpm: (recovery.initialBaseline - 1) * 1e6,
@@ -975,6 +985,9 @@ const streamRateControl = (() => {
         refinement: { nextCheck: performance.now() + REFINEMENT_CHECK,
           settledAt: null, minimumWait: 0, guard: { hours: [], since: performance.now() } },
         low: { reference: null, acquiredAt: null }, lastAppendMs: -Infinity };
+      recovery.building ||= { active: false, phase: buildingPreference.enabled ? 'waiting' : 'suspended',
+        reason: buildingPreference.enabled ? 'awaiting-qualified-playback' : 'disabled',
+        reachedTarget: false, targetRate: recovery.baseline, ...buildingPreference };
       recovery.refine = refine;
       recovery.enabled = true; recovery.mode = 'baseline'; resetRecoveryObservation('acquiring-reference');
       if (recovery.reference !== null) recovery.reason = 'qualifying-playback';
@@ -987,25 +1000,26 @@ const streamRateControl = (() => {
         || Object.keys(options).some(key => !['targetSeconds', 'emergencyBelowSeconds'].includes(key)))) {
         throw new Error('Use targetSeconds and emergencyBelowSeconds options only when enabling reserve building.');
       }
-      const settings = { targetSeconds: recovery?.building?.targetSeconds ?? 30,
-        emergencyBelowSeconds: recovery?.building?.emergencyBelowSeconds ?? 20, ...options };
-      if (!Number.isFinite(settings.targetSeconds) || settings.targetSeconds < 10 || settings.targetSeconds > 60
-        || !Number.isFinite(settings.emergencyBelowSeconds) || settings.emergencyBelowSeconds < 5
-        || settings.emergencyBelowSeconds >= settings.targetSeconds - 2) {
+      const settings = { targetSeconds: buildingPreference.targetSeconds,
+        emergencyBelowSeconds: buildingPreference.emergencyBelowSeconds, ...options };
+      if (!validBuildingSettings(settings)) {
         throw new Error('Choose a target from 10 to 60 seconds and an emergency threshold from 5 to strictly below target minus 2 seconds.');
       }
-      requireActive();
-      if (!recovery?.enabled) throw new Error('Gradual building requires reserve recovery enabled.');
-      const changed = settings.targetSeconds !== (recovery.building?.targetSeconds ?? 30)
-        || settings.emergencyBelowSeconds !== (recovery.building?.emergencyBelowSeconds ?? 20);
-      if (changed && (!healthy() || recovery.building?.active || recovery.mode !== 'baseline'
-        || aud.playbackRate !== recovery.baseline || target !== recovery.baseline)) {
+      const changed = settings.targetSeconds !== buildingPreference.targetSeconds
+        || settings.emergencyBelowSeconds !== buildingPreference.emergencyBelowSeconds;
+      if (changed && recovery && (recovery.building.active || recovery.mode !== 'baseline'
+        || !aud.paused && (!healthy() || phase !== 'active'
+          || aud.playbackRate !== recovery.baseline || target !== recovery.baseline))) {
         throw new Error('Change reserve-building settings only during healthy playback at the settled baseline, between recovery episodes.');
       }
-      recovery.building ||= { active: false, phase: 'waiting', reachedTarget: false,
-        targetRate: recovery.baseline, ...settings };
-      if (enabled && recovery.building.active && !recovery.building.enabled) {
+      if (enabled && recovery?.building.active && !recovery.building.enabled) {
         throw new Error('Wait for controlled handback before re-enabling reserve building.');
+      }
+      buildingPreference = { enabled, ...settings };
+      storage.set('streamReserveBuilding', buildingPreference);
+      if (!recovery) {
+        log('reserve-building-enabled', buildingPreference);
+        return status();
       }
       if (changed) {
         if (settings.targetSeconds !== recovery.building.targetSeconds) {

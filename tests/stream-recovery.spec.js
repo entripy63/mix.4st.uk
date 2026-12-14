@@ -999,13 +999,39 @@ test('app offers Play after a terminal retry timeout and can restart', async ({ 
   await expect(page.locator('#timeDisplay')).toHaveText(/LIVE/);
 });
 
+test('reserve-building preferences persist across reload without starting idle playback', async ({ page, baseURL }) => {
+  await page.route('**/*', route => route.request().url().startsWith(baseURL + '/') ? route.continue() : route.abort());
+  await page.goto('/player.html');
+  await page.evaluate(() => { localStorage.clear(); localStorage.setItem('streamsEverInitialized', 'true'); });
+  await page.reload();
+  expect(await page.evaluate(() => streamRateControl.status().buildingPreference))
+    .toEqual({ enabled: true, targetSeconds: 60, emergencyBelowSeconds: 50 });
+  await page.evaluate(() => {
+    streamRateControl.reserveBuilding(true, { emergencyBelowSeconds: 40 });
+    streamRateControl.reserveBuilding(false);
+  });
+  await page.reload();
+  expect(await page.evaluate(() => streamRateControl.status().buildingPreference))
+    .toEqual({ enabled: false, targetSeconds: 60, emergencyBelowSeconds: 40 });
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('streamReserveBuilding'))))
+    .toEqual({ enabled: false, targetSeconds: 60, emergencyBelowSeconds: 40 });
+  expect(await page.evaluate(() => ({ phase: streamRateControl.status().phase,
+    recovery: streamRateControl.status().recovery, player: streamPlayer, rate: aud.playbackRate, paused: aud.paused })))
+    .toEqual({ phase: 'off', recovery: null, player: null, rate: 1, paused: true });
+});
+
 test.describe('limited patience app recovery', () => {
-  test.beforeEach(async ({ page, baseURL }) => {
-    await page.addInitScript(() => {
+  test.beforeEach(async ({ page, baseURL }, testInfo) => {
+    await page.addInitScript(freshBuilding => {
       localStorage.clear();
       localStorage.setItem('streamsEverInitialized', 'true');
       localStorage.setItem('bpmEnabled', 'false');
       localStorage.setItem('visualiserEnabled', 'false');
+      // Existing recovery cases retain their explicit opt-out/custom band.
+      // The default-building replay exercises fresh 60/50 storage instead.
+      if (!freshBuilding) localStorage.setItem('streamReserveBuilding', JSON.stringify({
+        enabled: false, targetSeconds: 30, emergencyBelowSeconds: 20
+      }));
       window.programmeWaits = [];
       window.addEventListener('DOMContentLoaded', () => {
         document.querySelector('audio').addEventListener('waiting', () => {
@@ -1013,7 +1039,7 @@ test.describe('limited patience app recovery', () => {
           if (audio.src.startsWith('blob:') && audio.currentTime > 1) programmeWaits.push(performance.now());
         });
       });
-    });
+    }, testInfo.title.endsWith(': default-building'));
     await page.route('**/*', route => {
       const url = route.request().url();
       return url.startsWith(origin + '/') || url.startsWith(baseURL + '/') ? route.continue() : route.abort();
@@ -1273,10 +1299,10 @@ test.describe('limited patience app recovery', () => {
     await expect(page.getByRole('status').filter({ hasText: /Playback issues|Reconnecting|Buffering/ })).toHaveCount(0);
   });
 
-  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'supported-retry', 'building', 'configured-building', 'refining-building', 'growing-building', 'long-running-building']) test(`reserve refinement uses independent normalized evidence: ${kind}`, async ({ page }) => {
+  for (const kind of ['falling', 'near-balanced', 'rising', 'unstable', 'boundary', 'supported-step', 'returning-dip', 'long-returning-dip', 'supported-retry', 'building', 'configured-building', 'refining-building', 'growing-building', 'long-running-building', 'default-building']) test(`reserve refinement uses independent normalized evidence: ${kind}`, async ({ page }) => {
     test.setTimeout(90000);
     const building = kind.endsWith('building');
-    const targetSeconds = building && kind !== 'building' ? 40 : 30;
+    const targetSeconds = kind === 'default-building' ? 60 : building && kind !== 'building' ? 40 : 30;
     // Accelerate only the two reserve owners, as in the native recovery fixture
     // above. Running every app/vendor timer for an hour is needlessly expensive.
     await page.addInitScript(() => {
@@ -1369,12 +1395,12 @@ test.describe('limited patience app recovery', () => {
         streamRateControl.correct(-300); reserveClock.advance(70000);
       }
       streamRateControl.recovery(true, { refine: true });
-      if (building && kind !== 'building') {
+      if (building && kind !== 'building' && kind !== 'default-building') {
         window.buildingPlayer = streamPlayer; window.buildingSource = aud.currentSrc;
         window.builderRefinements = [];
         window.addEventListener('streamratecontrolrefined', () => builderRefinements.push(playbackDiagnostics.report()));
         streamRateControl.reserveBuilding(true, { targetSeconds: 40, emergencyBelowSeconds: 25 });
-      } else if (building) streamRateControl.reserveBuilding(true);
+      } else if (kind === 'building') streamRateControl.reserveBuilding(true);
     }, kind);
     if (building) {
       await page.evaluate(() => {
@@ -1413,7 +1439,7 @@ test.describe('limited patience app recovery', () => {
         return;
       }
       await page.evaluate(() => {
-        for (let ms = 0; ms < 4500000 && streamRateControl.status().recovery.building.active; ms += 1000) reserveClock.advance(1000);
+        for (let ms = 0; ms < 7200000 && streamRateControl.status().recovery.building.active; ms += 1000) reserveClock.advance(1000);
       });
       const completed = await page.evaluate(() => streamRateControl.status());
       expect(completed.recovery.building.active).toBe(false);
@@ -1476,21 +1502,21 @@ test.describe('limited patience app recovery', () => {
         await page.evaluate(() => streamStop());
         return;
       }
-      await page.evaluate(() => { reserveClock.setReserve(19); reserveClock.advance(55000); });
+      await page.evaluate(targetSeconds => { reserveClock.setReserve(targetSeconds === 60 ? 49 : 19); reserveClock.advance(55000); }, targetSeconds);
       expect((await page.evaluate(() => streamRateControl.status())).recovery.building.active).toBe(false);
       await page.evaluate(() => reserveClock.advance(15000));
       const emergency = await page.evaluate(() => streamRateControl.status());
       expect(emergency.recovery.building.active).toBe(true);
-      expect(emergency.recovery.reference).toBe(30);
+      expect(emergency.recovery.reference).toBe(targetSeconds);
       expect(emergency.actual).toBeGreaterThan(.999);
       expect(emergency.recovery.refinementPending).toBe(false);
       await page.evaluate(() => reserveClock.advance(2000000));
       const rebuilt = await page.evaluate(() => streamRateControl.status());
       expect(rebuilt.recovery.building.active).toBe(false);
       expect(rebuilt.actual).toBe(1);
-      expect(rebuilt.recovery.reference).toBe(30);
-      expect(rebuilt.recovery.currentReserve).toBeGreaterThanOrEqual(29.99);
-      expect(rebuilt.recovery.currentReserve).toBeLessThan(31.6);
+      expect(rebuilt.recovery.reference).toBe(targetSeconds);
+      expect(rebuilt.recovery.currentReserve).toBeGreaterThanOrEqual(targetSeconds - .01);
+      expect(rebuilt.recovery.currentReserve).toBeLessThan(targetSeconds + 1.6);
       expect(rebuilt.recovery.refinementQualification.applied).toBe(false);
       await page.evaluate(() => streamStop());
       return;

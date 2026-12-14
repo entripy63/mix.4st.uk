@@ -324,8 +324,11 @@ not clamped at acquisition. After successful recovery, valid references below
 10s are promoted to 10s, establishing an 8–10s band for later recoveries; original
 measurements remain in diagnostics. `streamRateControl.recovery()` enables it;
 arming/manual correction alone does not. Exact m/p/t/f hostnames automatically
-enable recovery with refinement on supported healthy playback, initially at 0ppm;
-production and other hosts remain opt-in. Ordinary recovery does not use the slope estimator,
+enable recovery with refinement and 60/50-second reserve building on supported
+healthy playback, initially at 0ppm. The building preference and custom thresholds
+persist per site, including explicit opt-out; attempts and learning do not.
+Configuration can be saved before playback without arming or changing the rate.
+Production and other hosts remain opt-in. Ordinary recovery does not use the slope estimator,
 change connection recovery or persist settings. See the manual-rate guide for
 reference retention, manual override and suspension semantics.
 Pitch preservation is fixed off at app startup. Manual arming accepts stopped

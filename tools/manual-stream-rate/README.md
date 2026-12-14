@@ -7,7 +7,7 @@ for current sessions.
 
 ## Current local test-site defaults
 
-On exact hostnames **m.4st.uk, p.4st.uk, t.4st.uk and f.4st.uk**, new supported native-MSE playback automatically arms rate control and enables **reserve recovery with refinement**. It starts at 0ppm; it does not assume −200ppm or restore a learned baseline across reload. Capability, pitch-off, unit-rate, health and observation-continuity guards remain. Visibility is diagnostic context, not a control interlock; healthy background playback can acquire its reference, recover and refine. Production, backup, localhost and other hosts stay opt-in. Already loaded pages retain their own implementation.
+On exact hostnames **m.4st.uk, p.4st.uk, t.4st.uk and f.4st.uk**, new supported native-MSE playback automatically arms rate control and enables **reserve recovery with refinement and 60/50-second reserve building**, unless building was explicitly disabled. It starts at 0ppm; it does not assume −200ppm or restore a learned baseline across reload. Capability, pitch-off, unit-rate, health and observation-continuity guards remain. Visibility is diagnostic context, not a control interlock; healthy background playback can acquire its reference, recover and refine. Production, backup, localhost and other hosts stay opt-in. Already loaded pages retain their own implementation.
 
 Manual `arm()`, successful `correct()`/`compensate()`, `normal()`, `disable()` or `recovery(false)` disable automatic startup for the loaded page. An explicit override is not silently undone on the next station or restart. See [ROLLOUT.md](../../docs/ROLLOUT.md) for the simplified default handover; the console instructions below describe deliberate manual operation.
 
@@ -26,7 +26,8 @@ manual-correction schedule.
 
 The actuator in `stream-player.js` supports automatic test-site startup and explicit manual operation elsewhere. The passive reserve visualiser supplies a slope/nominal-balance estimate for manual compensation. Reserve recovery uses reserve level for entry/exit; a qualified balance estimate can size its temporary slowdown.
 There is no command queue, silence detector, metadata rescheduling, extra stream
-request, persistence or listener settings UI.
+request or listener settings UI. Only the reserve-building enabled preference and
+its two thresholds persist; learned correction and session evidence do not.
 The universal ten-second startup request is independent of rate control.
 
 > **For manual operation outside automatic test-site startup:** call `streamRateControl.arm()` either
@@ -36,20 +37,24 @@ The universal ten-second startup request is independent of rate control.
 > control commands. Paused, starved, seeking, incompatible or non-unit playback
 > is refused; do not bypass the guard or change pitch mode during playback.
 
-## Optional gradual reserve building
+## Default gradual reserve building
 
-This local candidate is **off by default**, including on the test sites. During
-active playback with reserve recovery enabled, the console controls are:
+Reserve building is **enabled by default**, with a **60-second destination and
+50-second lower threshold**. It operates only during qualified playback with
+reserve recovery enabled; saving the preference never arms rate control, starts
+playback or changes the rate. Automatic controller startup remains limited to the
+four test hosts above. The console controls work before playback too:
 
 ```js copy Copy Reserve Building Controls
 streamRateControl.reserveBuilding(true)
+streamRateControl.status().buildingPreference
+// Per-stream attempt, present only after recovery is initialized:
 streamRateControl.status().recovery.building
 // Opt out without stopping playback:
 streamRateControl.reserveBuilding(false)
 ```
 
-The defaults are **30 seconds** for the destination and **20 seconds** for the
-emergency threshold. To configure them together, or update either setting between
+To configure the thresholds together, or update either setting between
 episodes:
 
 ```js copy Copy Configurable Reserve Building
@@ -65,14 +70,19 @@ Unknown options, invalid values and options supplied with `false` are rejected
 without changing settings or recording an event. No-options calls retain the
 current settings, including across disable/enable calls.
 
-Changed settings require healthy playback at the settled baseline, with neither
-building nor ordinary recovery active. Identical settings remain harmless during
+Changed settings require either idle configuration or healthy playback at the
+settled baseline, with neither building nor ordinary recovery active. A paused
+unfinished episode still prevents changing its band. Identical settings remain harmless during
 ramps. Raising the destination reconsiders early building but cannot grant an
 unearned maintenance reference. Lowering removes the old builder floor while
 preserving naturally higher references, including those reacquired after a
 same-station replacement; it discards no audio and causes no rate jump. A settings
 change clears pending threshold and promotion timers, not analysis history or
-learned correction. Settings are tab-local and reset on station change or reload.
+learned correction. The three-field preference is saved per site in localStorage
+and retained across station changes and reload. Other loaded tabs do not adopt
+changes mid-session. Invalid saved preferences fall back to enabled 60/50. A new
+station or reload creates fresh attempts, references and learning, not restored
+controller state.
 
 Early building starts after the existing
 first healthy minute/reference acquisition, without waiting for balance evidence.
@@ -92,7 +102,7 @@ than 285 seconds, the builder predicts withdrawal gain and returns when reserve
 plus that gain reaches the destination (with low reserve at least target minus 2 seconds if usable).
 Without qualified evidence it waits for the **measured target**, accepting modest
 overshoot rather than assuming balance. No buffered audio is discarded. With
-qualified balance, a balanced 10-to-30-second build takes about 38m20s including
+qualified balance, a custom balanced 10-to-30-second build takes about 38m20s including
 both ramps; starting at two seconds takes about 52 minutes. Underlying depletion
 and delayed callbacks extend these times. The target is a destination, not a cap.
 There is no fixed episode expiry: larger targets and repeated reserve losses
@@ -111,12 +121,12 @@ After settling at the unchanged accepted baseline, both
 fresh current and low reserve must remain at least target minus 2 seconds for
 thirty healthy seconds before their operational
 references are promoted to **at least the target**. At the defaults, this gives
-ordinary maintenance its 28-second/five-minute entry and 30-second/thirty-second
-completion band; a 40-second target gives a 38/40-second band instead. Original
+ordinary maintenance its 58-second/five-minute entry and 60-second/thirty-second
+completion band; a custom 40-second target gives a 38/40-second band instead. Original
 acquired values remain in diagnostics; higher natural references stay higher.
 Protected references survive recognized same-station replacements: fresh decoder
 observations and persistence must still qualify, but a two-second replacement
-buffer cannot lower the protected destination. Without this opt-in, ordinary
+buffer cannot lower the protected destination. With building disabled, ordinary
 source-scoped reference acquisition remains unchanged.
 
 Explicit builder opt-out and manual recovery/rate-control suspension abort an
@@ -144,8 +154,9 @@ persistence and earn no ramp progression, but healthy resumption can continue an
 enabled build. Failed/stale/unstable estimates disable prediction, not measured
 reserve building. Unsupported backends keep existing suspension behaviour.
 Repeated enable calls retain the band and do not restart an active attempt;
-re-enabling an explicitly disabled episode waits for handback. Another
-station or reload discards the opt-in.
+re-enabling an explicitly disabled episode waits for handback. Explicit opt-out
+persists across stations and reload; master control overrides remain authoritative
+for the loaded page and do not erase the saved builder preference.
 
 The analyser continues normalizing actual rate history against the learned
 baseline, excluding deliberate building growth from Remaining correction.

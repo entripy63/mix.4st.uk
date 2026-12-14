@@ -7,10 +7,14 @@ const source = fs.readFileSync(new URL('../../stream-player.js', import.meta.url
 const analysisSource = fs.readFileSync(new URL('../../reserve-analysis.js', import.meta.url), 'utf8');
 const coreSource = fs.readFileSync(new URL('../../core.js', import.meta.url), 'utf8');
 const liveSource = fs.readFileSync(new URL('../../livedata.js', import.meta.url), 'utf8');
-function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'localhost', balancePpm = -100, proxies = [] } = {}) {
+function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'localhost', balancePpm = -100, proxies = [],
+  buildingPreference = { enabled: false, targetSeconds: 30, emergencyBelowSeconds: 20 } } = {}) {
   let now = 0, serial = 0;
   const timers = new Map(), writes = [], players = [], milestones = [];
   const stored = new Map(), watchedRequests = new Map();
+  // Existing recovery/refinement cases deliberately retain their original band
+  // and opt-out. Default-startup cases below pass null to exercise fresh storage.
+  if (buildingPreference !== null) stored.set('streamReserveBuilding', buildingPreference);
   const aud = Object.assign(new EventTarget(), { paused: true, ended: false, seeking: false,
     currentTime: 0, readyState: 4, src: '', currentSrc: '', srcObject: null, preservesPitch: false,
     defaultPlaybackRate: 1, buffered: { length: 0 } });
@@ -47,7 +51,8 @@ function harness({ browser = 'Chrome/156.0', backend = 'mediasource', host = 'lo
       watchStream(url, attempt) { watchedRequests.set(url, attempt); }, watchPlayer() {},
       requestAttempt: input => watchedRequests.get(input instanceof Request ? input.url : input) },
     updatePlayPauseBtn() {}, updateTimeDisplay() {},
-    storage: { set: (key, value) => stored.set(key, value), remove: key => stored.delete(key) },
+    storage: { getJSON: (key, fallback = null) => stored.get(key) ?? fallback,
+      set: (key, value) => stored.set(key, value), remove: key => stored.delete(key) },
     streamStartupFeedback: { show() { return {}; }, clear() {} },
     // Explicit known-balance provider isolates controller policy. Browser tests
     // exercise the real sampler, confirmation, normalization and section boundaries.
@@ -611,7 +616,7 @@ test('withdrawal discards invalidated decisions and cannot acquire a late refine
   assert.equal(h.run('streamRateControl.report().events.filter(e => e.type === "reserve-baseline-refined").length'), 0);
 });
 
-test('gradual building is opt-in, ramps for five minutes and protects a thirty-second reference', async () => {
+test('an explicit gradual-building opt-out retains five-minute ramps and a custom thirty-second reference', async () => {
   const h = await surplusHarness(0, -250);
   h.playFor(31 * 60000, 16, 16);
   assert.equal(h.status().recovery.building.enabled, false);
@@ -685,7 +690,7 @@ test('gradual building refuses changed settings during recovery, unhealthy playb
       h.run('streamRateControl.reserveBuilding(false)'); h.playFor(310000, 7, 7);
       assert.equal(h.status().recovery.mode, 'recovery');
     }
-    if (kind === 'unhealthy') h.aud.paused = true;
+    if (kind === 'unhealthy') h.aud.readyState = 2;
     const before = h.status();
     assert.throws(() => h.run('streamRateControl.reserveBuilding(true, { targetSeconds: 40 })'), /settled baseline/);
     assert.deepEqual(h.status(), before);
@@ -1413,11 +1418,99 @@ test('console averaging changes the shared window without changing playback or r
   assert.deepEqual(h.status().recovery, before);
 });
 
+test('building preferences can be configured idle, validate atomically and survive a new controller', () => {
+  const h = harness({ buildingPreference: null });
+  assert.deepEqual(h.status().buildingPreference, { enabled: true, targetSeconds: 60, emergencyBelowSeconds: 50 });
+  assert.equal(h.status().recovery, null);
+  h.run('streamRateControl.reserveBuilding(true, { emergencyBelowSeconds: 40 })');
+  h.run('streamRateControl.reserveBuilding(false)');
+  const before = h.status(), saved = JSON.stringify(h.stored.get('streamReserveBuilding'));
+  for (const args of ['true, { targetSeconds: 42 }', 'true, { emergencyBelowSeconds: 58 }',
+    'true, { targetSeconds: Infinity }', 'true, { other: 1 }', 'false, {}']) {
+    assert.throws(() => h.run(`streamRateControl.reserveBuilding(${args})`), /options|target/);
+    assert.deepEqual(h.status(), before);
+    assert.equal(JSON.stringify(h.stored.get('streamReserveBuilding')), saved);
+  }
+  const restored = harness({ buildingPreference: h.stored.get('streamReserveBuilding') });
+  assert.deepEqual(restored.status().buildingPreference, { enabled: false, targetSeconds: 60, emergencyBelowSeconds: 40 });
+  restored.run('streamRateControl.reserveBuilding()');
+  assert.equal(restored.status().buildingPreference.enabled, true);
+  assert.equal(restored.status().phase, 'off');
+  assert.equal(h.writes.length + restored.writes.length, 0);
+  assert.equal(h.players.length + restored.players.length, 0);
+  assert.equal(h.timers.size + restored.timers.size, 0);
+  for (const buildingPreference of [{ enabled: 'true', targetSeconds: 60, emergencyBelowSeconds: 50 },
+    { enabled: false, targetSeconds: 61, emergencyBelowSeconds: 50 }, [], 'bad storage']) {
+    assert.deepEqual(harness({ buildingPreference }).status().buildingPreference,
+      { enabled: true, targetSeconds: 60, emergencyBelowSeconds: 50 });
+  }
+});
+
+test('fresh automatic playback builds to sixty seconds while preferences survive idle and station changes', async () => {
+  for (const host of ['m.4st.uk', 'p.4st.uk', 't.4st.uk', 'f.4st.uk']) {
+    const h = harness({ host, buildingPreference: null, balancePpm: 0 });
+    await h.run('streamPlay("http://localhost/stream", "synthetic")');
+    h.playFor(50000, 40, 40);
+    assert.equal(h.status().recovery.building.active, false);
+    assert.equal(h.status().actual, 1);
+    h.playFor(20000, 40, 40);
+    assert.equal(h.status().recovery.building.active, true);
+    assert.equal(h.status().recovery.building.targetSeconds, 60);
+    assert.equal(h.status().recovery.building.emergencyBelowSeconds, 50);
+    h.playFor(300000, 40, 40);
+    assert.equal(h.status().actual, .99);
+    h.playFor(400000, 60, 60);
+    assert.equal(h.status().recovery.building.active, false);
+    assert.equal(h.status().actual, 1);
+    assert.equal(h.status().recovery.reference, 60);
+    await h.stop();
+    const writes = h.writes.length;
+    h.advance(300000);
+    assert.equal(h.writes.length, writes);
+    h.run('streamRateControl.reserveBuilding(true, { emergencyBelowSeconds: 40 })');
+    assert.equal(h.writes.length, writes, 'Paused configuration cannot actuate playback');
+    h.run('streamRateControl.reserveBuilding(false)');
+    await h.run('streamPlay("http://localhost/other", "different station")'); h.playFor(70000, 10, 10);
+    assert.equal(h.status().recovery.building.enabled, false);
+    assert.equal(h.status().recovery.building.active, false);
+    assert.equal(h.status().recovery.acquiredReference, 10);
+    assert.equal(h.status().recovery.baselinePpm, 0);
+    assert.equal(h.status().buildingPreference.targetSeconds, 60);
+    assert.equal(h.status().buildingPreference.emergencyBelowSeconds, 40);
+  }
+});
+
+test('configured forty and default fifty thresholds require a fresh healthy minute before replacing recovery', async () => {
+  for (const threshold of [40, 50]) {
+    const h = harness({ host: 'm.4st.uk', buildingPreference: null, balancePpm: 0 });
+    if (threshold === 40) h.run('streamRateControl.reserveBuilding(true, { emergencyBelowSeconds: 40 })');
+    await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.playFor(70000, 65, 65);
+    assert.equal(h.status().recovery.building.active, false); // Natural burst needs no early build.
+    h.playFor(320000, 56, 56);
+    assert.equal(h.status().recovery.mode, 'recovery');
+    h.playFor(65000, threshold, threshold);
+    assert.equal(h.status().recovery.building.active, false);
+    h.playFor(55000, threshold - .001, threshold - .001);
+    assert.equal(h.status().recovery.building.active, false);
+    h.event('waiting'); h.playFor(55000, threshold - .001, threshold - .001);
+    assert.equal(h.status().recovery.building.active, false, 'Interruption cannot supply persistence credit');
+    h.playFor(15000, threshold - .001, threshold - .001);
+    assert.equal(h.status().recovery.building.active, true);
+    assert.equal(h.status().recovery.mode, 'baseline');
+    const actual = h.status().actual;
+    h.run('streamRateControl.reserveBuilding(false)');
+    assert.equal(h.status().actual, actual);
+    h.playFor(400000, 65, 65);
+    assert.equal(h.status().recovery.building.active, false);
+    assert.equal(h.status().buildingPreference.enabled, false);
+  }
+});
+
 test('only m/p/t/f automatically enable recovery and refinement; unsupported playback stays untouched', async () => {
   for (const host of ['m.4st.uk', 'p.4st.uk', 't.4st.uk', 'f.4st.uk', 'mixes.4st.uk', 'player.4st.uk', 'localhost', 'm.4st.uk.invalid', 'f.4st.uk.invalid']) {
-    const h = harness({ host });
+    const h = harness({ host, buildingPreference: null });
     h.document.hidden = true; // Timely background playback must qualify too.
-    await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.playFor(70000, 10);
+    await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.playFor(50000, 10);
     const automatic = ['m.4st.uk', 'p.4st.uk', 't.4st.uk', 'f.4st.uk'].includes(host);
     assert.equal(h.status().automatic, automatic, host);
     assert.equal(h.status().phase, automatic ? 'active' : 'off', host);
@@ -1425,13 +1518,13 @@ test('only m/p/t/f automatically enable recovery and refinement; unsupported pla
     if (automatic) {
       assert.equal(h.status().recovery.enabled, true);
       assert.equal(h.status().recovery.refinementEnabled, true);
-      assert.equal(h.status().recovery.reference, 10);
+      assert.equal(h.status().recovery.building.enabled, true);
       h.playFor(305000, 7); h.playFor(110000, 7); h.playFor(150000, 10.25);
       assert.equal(h.status().recovery.baselinePpm, 0); // Too short to establish settling.
     } else assert.equal(h.status().recovery, null);
   }
   for (const backend of ['webaudio', 'html5']) {
-    const h = harness({ host: 'm.4st.uk', backend });
+    const h = harness({ host: 'm.4st.uk', backend, buildingPreference: null });
     await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.playFor(70000, 10);
     assert.equal(h.status().recovery, null); assert.equal(h.aud.playbackRate, 1);
   }
@@ -1439,8 +1532,8 @@ test('only m/p/t/f automatically enable recovery and refinement; unsupported pla
 
 test('automatic startup respects explicit disable and manual overrides across restarts and station changes', async () => {
   for (const command of ['disable()', 'normal()', 'recovery(false)', 'correct(-25)']) {
-    const h = harness({ host: 'm.4st.uk' });
-    await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.playFor(70000, 10);
+    const h = harness({ host: 'm.4st.uk', buildingPreference: null });
+    await h.run('streamPlay("http://localhost/stream", "synthetic")'); h.playFor(50000, 10);
     h.run(`streamRateControl.${command}`); h.playFor(110000, 10);
     assert.equal(h.status().automatic, false, command);
     await h.stop(); await h.run('streamPlay("http://localhost/stream", "same")'); h.playFor(400000, 7);
