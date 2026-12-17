@@ -527,6 +527,64 @@ for (const direction of [1, -1]) test(`ppm scale caps ${direction > 0 ? 'positiv
   await expect(axis).toHaveText(['Rate (ppm)', '-300', '-200', '-100', '0', '+100', '+200', '+300']);
 });
 
+test('cursor inspection stays aligned with the displayed frame between samples', async ({ page }) => {
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+  await page.clock.runFor(5000); // Admit the source before collecting append lows.
+  await page.evaluate(() => { fixture.ranges = [[90, 107]]; });
+  await page.clock.runFor(5000);
+  await page.evaluate(() => { fixture.ranges = [[90, 104]]; });
+  await page.clock.runFor(5000);
+  const trace = await page.locator('.reserve-append').getAttribute('d');
+  const firstX = Number(trace.match(/M([\d.]+)/)[1]);
+  const graph = await page.locator('#reserveGraph').boundingBox();
+  // The graph has not redrawn. Re-anchoring its times to now during hover
+  // would incorrectly select the newer 4s observation instead of this 7s one.
+  await page.clock.runFor(2500);
+  // Preserve the subpixel coordinate: these five-second observations are less
+  // than one CSS pixel apart at the fixture's default graph width.
+  await page.locator('#reserveGraph').dispatchEvent('pointermove', {
+    clientX: graph.x + firstX, clientY: graph.y + 75
+  });
+  await page.clock.runFor(20);
+  await expect(page.locator('#reserveInspect')).toContainText('low 7.000s');
+  await expect(page.locator('.reserve-append')).toHaveAttribute('d', trace);
+  await expect(page.locator('#reserveNow')).toHaveText('4.000 s');
+  expect(await page.evaluate(() => ({ rate: aud.playbackRate, paused: aud.paused })))
+    .toEqual({ rate: .99985, paused: false });
+  await page.clock.runFor(2500); // A periodic redraw refreshes the inspection too.
+  await expect(page.locator('#reserveInspect')).toContainText('low 4.000s');
+});
+
+test('screen-column reduction preserves independent extrema and breaks within a column', async ({ page }) => {
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+  await page.evaluate(() => { fixture.rate = 1; });
+  await page.clock.runFor(5000);
+  for (const [reserve, rate] of [[6, 0], [2, 300], [10, -150], [5, 50], [9, -200], [3, 100], [7, 75]]) {
+    await page.evaluate(({ reserve, rate }) => {
+      fixture.ranges = [[90, 100 + reserve]]; fixture.rate = 1 + rate / 1e6;
+    }, { reserve, rate });
+    await page.clock.runFor(5000);
+  }
+  await page.clock.runFor(1000);
+  await page.selectOption('#reserveHistory', '168'); // All observations share a screen column.
+  const reserves = await page.locator('.reserve-append').getAttribute('d');
+  const rates = await page.locator('.reserve-rate').getAttribute('d');
+  const ys = path => [...path.matchAll(/[ML][\d.]+ ([\d.-]+)/g)].map(match => Number(match[1]));
+  expect(ys(reserves)).toEqual([6, 2, 10, 7].map(value => Number((154 - value / 12 * 130).toFixed(2))));
+  expect(ys(rates)).toEqual([0, 300, -200, 75].map(value => Number((89 - value / 300 * 65).toFixed(2))));
+  await page.evaluate(() => { fixture.paused = true; aud.dispatchEvent(new Event('pause')); });
+  await page.evaluate(() => { fixture.paused = false; aud.dispatchEvent(new Event('playing')); });
+  for (const reserve of [4, 11]) {
+    await page.evaluate(reserve => { fixture.ranges = [[90, 100 + reserve]]; }, reserve);
+    await page.clock.runFor(5000);
+  }
+  await page.clock.runFor(1000);
+  await page.selectOption('#reserveScale', '12');
+  const interrupted = await page.locator('.reserve-append').getAttribute('d');
+  expect(interrupted.match(/M/g)).toHaveLength(2);
+  expect(ys(interrupted)).toEqual([6, 2, 10, 7, 4, 11].map(value => Number((154 - value / 12 * 130).toFixed(2))));
+});
+
 test('event popup supports hover and keyboard without growing the cursor readout or app', async ({ page }) => {
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.clock.runFor(5000);
@@ -563,12 +621,20 @@ test('event popup supports hover and keyboard without growing the cursor readout
     await expect(popup).toBeHidden(); // Sampling must not undo dismissal.
     const reset = await page.locator('.reserve-reset').boundingBox();
     await page.mouse.move(reset.x + reset.width / 2, reset.y + reset.height / 2);
+    await page.clock.runFor(20); // Pointer inspection is coalesced to the next frame.
     await expect(popup).toBeVisible();
     await page.mouse.move(1, 1);
     await expect(popup).toBeHidden();
     await page.mouse.click(reset.x + reset.width / 2, reset.y + reset.height / 2);
     await expect(popup).toBeVisible();
     await page.locator('#following-content').click();
+    await expect(popup).toBeHidden();
+    // A queued hover must not undo dismissal before its animation frame runs.
+    await page.evaluate(({ x, y }) => {
+      document.getElementById('reserveGraph').dispatchEvent(new PointerEvent('pointermove', { clientX: x, clientY: y }));
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    }, { x: reset.x + reset.width / 2, y: reset.y + reset.height / 2 });
+    await page.clock.runFor(20);
     await expect(popup).toBeHidden();
   }
 });
@@ -592,6 +658,7 @@ test('event selection stays latched across Latest scrolling and quiet data, and 
     return marker.width > 0 && marker.height > 0;
   }).toBe(true);
   await page.mouse.move(marker.x + marker.width / 2, marker.y + marker.height / 2);
+  await page.clock.runFor(20);
   await expect(popup).toContainText('21ms, resumed');
   const original = await popup.textContent(), position = await popup.boundingBox();
   await page.clock.runFor(120000); // The marker moves well beyond its six-pixel hover tolerance.
@@ -599,12 +666,14 @@ test('event selection stays latched across Latest scrolling and quiet data, and 
   expect(await popup.boundingBox()).toEqual(position);
   const graph = await page.locator('#reserveGraph').boundingBox();
   await page.mouse.move(graph.x + 32 + (graph.width - 76) / 3, graph.y + 12);
+  await page.clock.runFor(20);
   await expect(popup).toHaveText(original);
   expect(await popup.boundingBox()).toEqual(position);
   await page.evaluate(() => aud.dispatchEvent(new Event('waiting')));
   await expect(popup).toHaveText(original); // A new event cannot silently replace the selected one.
   const wait = await page.locator('.reserve-wait').last().boundingBox();
   await page.mouse.move(wait.x + wait.width / 2, graph.y + 27);
+  await page.clock.runFor(20);
   await expect(popup).toContainText('ongoing');
   await expect(popup).not.toContainText('21ms');
   await page.clock.runFor(10000);
@@ -624,6 +693,7 @@ test('event selection stays latched across Latest scrolling and quiet data, and 
   await expect(popup).toBeHidden();
   const completedWait = await page.locator('.reserve-wait').last().boundingBox();
   await page.mouse.move(completedWait.x + completedWait.width / 2, graph.y + 27);
+  await page.clock.runFor(20);
   await expect(popup).toBeVisible();
   await page.evaluate(() => { state.streamUrl = 'https://example.invalid/another'; });
   await page.clock.runFor(5000);

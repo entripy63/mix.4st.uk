@@ -7,7 +7,15 @@ const reserveView = (() => {
   const plotLeft = 32, plotRight = 44;
   const eventInfo = document.getElementById('reserveEventInfo');
   let inspectEvents = false, selectedEvents = [], eventAnchor = null;
+  let inspectionFrame = null, plot = null;
+  const cursorLine = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  cursorLine.setAttribute('class', 'reserve-cursor');
+  function cancelInspection() {
+    if (inspectionFrame !== null) cancelAnimationFrame(inspectionFrame);
+    inspectionFrame = null;
+  }
   function dismissEvents() {
+    cancelInspection();
     inspectEvents = false; selectedEvents = []; eventAnchor = null;
     eventInfo.hidePopover();
     graph.removeAttribute('aria-describedby');
@@ -312,7 +320,7 @@ const reserveView = (() => {
     if (typeof rateObservationReports !== 'undefined') {
       rateObservationReports.observe(station, rows.at(-1), trend);
     }
-    render();
+    render(trend);
   }
 
   function observationReason() {
@@ -383,9 +391,36 @@ const reserveView = (() => {
       segment: last?.segment, epoch: last?.estimateEpoch };
   }
 
-  function render() {
+  // First row at/after a time, or strictly after it for an upper bound.
+  // Shared by visible-window selection and nearest-sample inspection.
+  function rowBound(ms, upper = false) {
+    let low = 0, high = rows.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (rows[mid].ms < ms || upper && rows[mid].ms === ms) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+
+  function describeEvent(event, now = performance.now()) {
+    const start = clockFormat.format(event.wallMs);
+    if (event.type === 'reset') return `Buffer reset: ${start}`;
+    const elapsed = (event.endMs ?? now) - event.ms;
+    const duration = elapsed < 1000 ? `${Math.round(elapsed)}ms` : `${(elapsed / 1000).toFixed(1)}s`;
+    const reason = { playing: 'resumed', pause: 'paused', seeking: 'seek' }[event.reason] || event.reason;
+    if (event.type === 'reconnect') return `Reconnection: ${start} — ${event.endMs === null ? 'ongoing' : clockFormat.format(event.endWallMs)}`
+      + ` (${duration}${reason ? ', ' + reason : ''}) · `
+      + ({ frames: 'frame-matched', pcm: 'PCM sync', failed: 'sync failed', 'later frames': 'later-frame sync' }[event.sync] || 'sync unverified')
+      + (event.waited ? ' · playback wait recorded' : ' · no playback wait recorded');
+    return `Waiting: ${start} — ${event.endMs === null ? 'ongoing' : clockFormat.format(event.endWallMs)}`
+      + ` (${duration}${reason ? ', ' + reason : ''})`;
+  }
+
+  function render(sampleTrend = null) {
+    cancelInspection();
     if (currentStation() !== station) lastEstimate = null;
-    if (panel.hidden) return;
+    if (panel.hidden) { plot = null; return; }
     const now = performance.now();
     // Retention and larger spans can move the earliest complete window forward.
     const earliestEnd = Math.min(now, (rows[0]?.ms ?? now) + windowMs);
@@ -394,11 +429,26 @@ const reserveView = (() => {
       if (viewEnd >= now) viewEnd = null;
     }
     const to = viewEnd ?? now, from = to - windowMs;
-    const data = rows.filter(row => row.ms >= from && row.ms <= to);
+    const start = rowBound(from), end = rowBound(to, true);
     backButton.disabled = to <= earliestEnd;
     forwardButton.disabled = latestButton.disabled = viewEnd === null;
     const last = rows.at(-1);
-    const maxReserve = data.reduce((max, row) => Math.max(max, row.appendReserve ?? 0), 0);
+    const showRate = panel.querySelector('[data-reserve-trace="rate"]').checked;
+    const showCorrection = panel.querySelector('[data-reserve-trace="correction"]').checked;
+    const showImbalance = panel.querySelector('[data-reserve-trace="imbalance"]').checked;
+    // Lay out once in CSS pixels. Reuse each row's column for all traces.
+    const width = graph.clientWidth, right = width - plotRight, plotWidth = right - plotLeft;
+    const x = ms => plotLeft + (ms - from) / windowMs * plotWidth;
+    const columns = new Int32Array(end - start);
+    let maxReserve = 0, maxRate = 0;
+    for (let i = start; i < end; i++) {
+      const row = rows[i];
+      columns[i - start] = Math.floor(x(row.ms));
+      maxReserve = Math.max(maxReserve, row.appendReserve ?? 0);
+      maxRate = Math.max(maxRate, showRate ? Math.abs(row.rate ?? 0) : 0,
+        showCorrection ? Math.abs(row.correction ?? 0) : 0,
+        showImbalance ? Math.abs(row.imbalance ?? 0) : 0);
+    }
     const scale = scaleSelect.value === 'auto' ? Math.max(6, Math.ceil(maxReserve / 6) * 6) : Number(scaleSelect.value);
     const minimum = topHalf.getAttribute('aria-pressed') === 'true' ? scale / 2 : 0;
     const recovery = typeof streamRateControl === 'undefined' ? null : streamRateControl.status().recovery;
@@ -408,12 +458,6 @@ const reserveView = (() => {
       + ' · entryThreshold: '
       + (recovery?.entryThreshold == null ? '—' : recovery.entryThreshold.toFixed(3) + ' s');
     const recovering = recovery?.enabled && recovery.mode === 'recovery';
-    const showRate = panel.querySelector('[data-reserve-trace="rate"]').checked;
-    const showCorrection = panel.querySelector('[data-reserve-trace="correction"]').checked;
-    const showImbalance = panel.querySelector('[data-reserve-trace="imbalance"]').checked;
-    const maxRate = data.reduce((max, row) => Math.max(max,
-      showRate ? Math.abs(row.rate ?? 0) : 0, showCorrection ? Math.abs(row.correction ?? 0) : 0,
-      showImbalance ? Math.abs(row.imbalance ?? 0) : 0), 0);
     // Unit-rate conversion can put an exact 300ppm boundary a few ulps above it.
     const rateScale = rateScaleSelect.value === 'auto'
       ? Math.min(900, Math.max(300, Math.ceil((maxRate - 1e-6) / 300) * 300))
@@ -435,7 +479,7 @@ const reserveView = (() => {
     if (viewEnd !== null) message = 'Viewing history · readouts stay live. ' + message;
     if (droppedThrough !== null && from <= droppedThrough) message += ' Older event markers omitted (count limit).';
     document.getElementById('reserveStatus').textContent = message.trim();
-    const trend = estimate();
+    const trend = sampleTrend ?? estimate();
     if (trend.available) lastEstimate = trend;
     const displayed = trend.available ? trend : lastEstimate;
     const stale = !trend.available && displayed !== null;
@@ -466,10 +510,7 @@ const reserveView = (() => {
         ` Remaining correction ${signed(displayed.remainingCorrectionPpm)} ppm${previous}: balance only, relative to normal baseline ${signed(ppm(displayed.correctionBaseRate))} ppm; not a recovery instruction.`;
     }
 
-    // Lay out in CSS pixels, keeping tick text readable at narrow widths.
-    const width = graph.clientWidth, right = width - plotRight, plotWidth = right - plotLeft;
     graph.setAttribute('viewBox', `0 0 ${width} 184`);
-    const x = ms => plotLeft + (ms - from) / windowMs * plotWidth;
     const yr = value => 154 - (value - minimum) / (scale - minimum) * 130;
     const yp = value => 89 - value / rateScale * 65;
     const text = (xx, yy, label, anchor = 'start', className = '') =>
@@ -477,19 +518,6 @@ const reserveView = (() => {
     let svg = text(plotLeft, 14, 'Reserve low (s)', 'start', 'reserve-axis')
       + text(right, 14, 'Rate (ppm)', 'end', 'reserve-rate-axis');
     const visibleEvents = events.filter(event => event.ms <= to && (event.endMs ?? (event.type !== 'reset' ? now : event.ms)) >= from);
-    const describeEvent = event => {
-      const start = clockFormat.format(event.wallMs);
-      if (event.type === 'reset') return `Buffer reset: ${start}`;
-      const elapsed = (event.endMs ?? now) - event.ms;
-      const duration = elapsed < 1000 ? `${Math.round(elapsed)}ms` : `${(elapsed / 1000).toFixed(1)}s`;
-      const reason = { playing: 'resumed', pause: 'paused', seeking: 'seek' }[event.reason] || event.reason;
-      if (event.type === 'reconnect') return `Reconnection: ${start} — ${event.endMs === null ? 'ongoing' : clockFormat.format(event.endWallMs)}`
-        + ` (${duration}${reason ? ', ' + reason : ''}) · `
-        + ({ frames: 'frame-matched', pcm: 'PCM sync', failed: 'sync failed', 'later frames': 'later-frame sync' }[event.sync] || 'sync unverified')
-        + (event.waited ? ' · playback wait recorded' : ' · no playback wait recorded');
-      return `Waiting: ${start} — ${event.endMs === null ? 'ongoing' : clockFormat.format(event.endWallMs)}`
-        + ` (${duration}${reason ? ', ' + reason : ''})`;
-    };
     // Only waits shade their duration. Reconnection starts share a single thin
     // line per screen column; retain every real interval for inspection.
     const bands = [], reconnectColumns = new Set(), resets = new Map();
@@ -534,31 +562,45 @@ const reserveView = (() => {
     // Keep discontinuity boundaries too: missing observations must not be joined.
     function path(key, y) {
       const points = [];
-      let bucket = [];
+      const estimated = key === 'correction' || key === 'imbalance';
+      let first = -1, last, min, max;
       const flush = () => {
-        if (!bucket.length) return;
-        const min = bucket.reduce((a, b) => a[key] < b[key] ? a : b);
-        const max = bucket.reduce((a, b) => a[key] > b[key] ? a : b);
-        points.push(...[...new Set([bucket[0], min, max, bucket.at(-1)])].sort((a, b) => a.ms - b.ms));
-        bucket = [];
+        if (first < 0) return;
+        const extrema = [first];
+        if (min !== first) extrema.push(min);
+        if (max !== first && max !== min) extrema.push(max);
+        if (last !== first && last !== min && last !== max) extrema.push(last);
+        points.push(...extrema.sort((a, b) => rows[a].ms - rows[b].ms));
+        first = -1;
       };
       let previous = null;
-      for (const row of data) {
+      for (let i = start; i < end; i++) {
+        const row = rows[i];
         // Keep out-of-scale points so clipping retains boundary crossings.
-        if (row[key] == null || !row.running) { flush(); points.push(null); previous = null; continue; }
+        if (row[key] == null || !row.running) {
+          flush();
+          if (previous) points.push(null);
+          previous = null; continue;
+        }
         if (previous && (row.segment !== previous.segment
           || row.ms - previous.ms > 15000
-          || ['correction', 'imbalance'].includes(key) && (row.estimateEpoch !== previous.estimateEpoch
+          || estimated && (row.estimateEpoch !== previous.estimateEpoch
             || row.windowMinutes !== previous.windowMinutes))) {
           flush(); points.push(null);
         }
-        if (bucket.length && Math.floor(x(row.ms)) !== Math.floor(x(bucket[0].ms))) flush();
-        bucket.push(row); previous = row;
+        if (first >= 0 && columns[i - start] !== columns[first - start]) flush();
+        if (first < 0) first = min = max = i;
+        else {
+          if (row[key] <= rows[min][key]) min = i;
+          if (row[key] >= rows[max][key]) max = i;
+        }
+        last = i; previous = row;
       }
       flush();
       let move = true;
-      return points.map(row => {
-        if (!row) { move = true; return ''; }
+      return points.map(index => {
+        if (index === null) { move = true; return ''; }
+        const row = rows[index];
         const command = move ? 'M' : 'L'; move = false;
         return `${command}${x(row.ms).toFixed(2)} ${y(row[key]).toFixed(2)}`;
       }).join(' ');
@@ -579,12 +621,31 @@ const reserveView = (() => {
       const label = group.length === 1 ? describeEvent(group[0]) : `${group.length} buffer resets (inspect for times)`;
       svg += `<path class="reserve-reset" role="img" aria-label="${label}" d="M${xx} 25l4 5-4 5-4-5Z"/>`;
     }
+    graph.innerHTML = svg;
+    graph.appendChild(cursorLine);
+    plot = { from, span: windowMs, start, end, x, plotWidth, visibleEvents };
+    updateInspection();
+  }
+
+  function updateInspection() {
+    if (panel.hidden || !plot || currentStation() !== station) {
+      cursorLine.setAttribute('visibility', 'hidden');
+      dismissEvents(); return;
+    }
+    const { from, span, start, end, x, plotWidth, visibleEvents } = plot;
+    const now = performance.now();
     const inspect = document.getElementById('reserveInspect');
-    if (cursor !== null && data.length) {
-      const time = from + cursor * windowMs;
-      const row = data.reduce((a, b) => Math.abs(a.ms - time) < Math.abs(b.ms - time) ? a : b);
+    if (cursor !== null && start < end) {
+      const time = from + cursor * span;
+      const next = Math.max(start, Math.min(end - 1, rowBound(time)));
+      let index = next > start && Math.abs(rows[next - 1].ms - time) < Math.abs(rows[next].ms - time)
+        ? next - 1 : next;
+      // Match the existing latest-observation tie break, including equal times.
+      index = Math.min(end, rowBound(rows[index].ms, true)) - 1;
+      const row = rows[index];
       const xx = x(row.ms);
-      svg += `<path class="reserve-cursor" d="M${xx} 24V154"/>`;
+      cursorLine.setAttribute('d', `M${xx} 24V154`);
+      cursorLine.removeAttribute('visibility');
       inspect.textContent = `${clockFormat.format(row.wallMs)} · ${((now - row.ms) / 60000).toFixed(1)}m ago · `
         + (row.reserve == null ? 'reserve unavailable' : `${row.reserve.toFixed(3)}s`)
         + (row.appendReserve == null ? '' : ` · low ${row.appendReserve.toFixed(3)}s`)
@@ -606,7 +667,7 @@ const reserveView = (() => {
       }
       inspectEvents = false;
       if (selectedEvents.length) {
-        eventInfo.textContent = selectedEvents.slice(0, 3).map(describeEvent).join('\n')
+        eventInfo.textContent = selectedEvents.slice(0, 3).map(event => describeEvent(event, now)).join('\n')
           + (selectedEvents.length > 3 ? `\n${selectedEvents.length - 3} more events here; zoom in for detail.` : '');
         if (!eventInfo.matches(':popover-open')) eventInfo.showPopover();
         graph.setAttribute('aria-describedby', eventInfo.id);
@@ -615,10 +676,10 @@ const reserveView = (() => {
         eventInfo.style.top = Math.max(12, Math.min(rect.top + 36, innerHeight - popup.height - 12)) + 'px';
       } else dismissEvents();
     } else {
+      cursorLine.setAttribute('visibility', 'hidden');
       inspect.textContent = 'Hover, tap or use arrow keys to inspect.';
       dismissEvents();
     }
-    graph.innerHTML = svg;
   }
   function show(visible) {
     if (!visible) dismissEvents();
@@ -645,9 +706,9 @@ const reserveView = (() => {
     cursor = null;
     render();
   });
-  scaleSelect.addEventListener('change', render);
-  rateScaleSelect.addEventListener('change', render);
-  panel.querySelectorAll('[data-reserve-trace]').forEach(input => input.addEventListener('change', render));
+  scaleSelect.addEventListener('change', () => render());
+  rateScaleSelect.addEventListener('change', () => render());
+  panel.querySelectorAll('[data-reserve-trace]').forEach(input => input.addEventListener('change', () => render()));
   topHalf.addEventListener('click', () => {
     const zoomed = topHalf.getAttribute('aria-pressed') !== 'true';
     topHalf.setAttribute('aria-pressed', String(zoomed));
@@ -659,7 +720,15 @@ const reserveView = (() => {
     inspectEvents = true;
     const rect = graph.getBoundingClientRect();
     cursor = Math.max(0, Math.min(1, (event.clientX - rect.left - plotLeft) / (rect.width - plotLeft - plotRight)));
-    render();
+    if (event.type === 'pointermove') {
+      if (inspectionFrame === null) inspectionFrame = requestAnimationFrame(() => {
+        inspectionFrame = null;
+        updateInspection();
+      });
+    } else {
+      cancelInspection();
+      updateInspection();
+    }
   };
   graph.addEventListener('pointermove', inspect);
   graph.addEventListener('click', inspect);
@@ -672,21 +741,21 @@ const reserveView = (() => {
   for (const element of [graph, eventInfo]) element.addEventListener('focusout', event => {
     if (!graph.contains(event.relatedTarget) && !eventInfo.contains(event.relatedTarget)) dismissEvents();
   });
-  // WebKit can miss pointerleave after SVG redraws remove the hovered child.
-  // Capture before inspect() replaces it, while containment is still meaningful.
+  // Also dismiss when a periodic SVG redraw removed the hovered child.
   for (const type of ['pointerdown', 'pointermove']) document.addEventListener(type, event => {
     if (!graph.contains(event.target) && !eventInfo.contains(event.target)) dismissEvents();
   }, true);
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape') dismissEvents();
   });
-  window.addEventListener('resize', render);
+  window.addEventListener('resize', () => render());
   graph.addEventListener('keydown', event => {
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
       event.preventDefault();
       inspectEvents = true;
       cursor = Math.max(0, Math.min(1, (cursor ?? 1) + (event.key === 'ArrowRight' ? 1 : -1) / 100));
-      render();
+      cancelInspection();
+      updateInspection();
     }
   });
   // Capture short native waits between periodic observations without touching recovery.
