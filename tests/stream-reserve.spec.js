@@ -1696,6 +1696,67 @@ for (const fault of ['pcm', 'failed', 'later frames', 'unverified', 'waiting', '
   });
 }
 
+test('reconnections stay thin across durations and crowded history while waits retain their bands', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 540, height: 800 });
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+  await page.clock.runFor(5000);
+  await page.selectOption('#reserveHistory', '0.25');
+  await page.evaluate(() => { streamPlayer.state = 'retrying'; reserveView.interrupt('retry'); });
+  await page.clock.runFor(300000);
+  await page.evaluate(() => aud.dispatchEvent(new Event('waiting')));
+  await page.clock.runFor(60000);
+  await page.evaluate(() => {
+    reserveView.reconnect('frames'); reserveView.reconnect('playing');
+    streamPlayer.state = 'playing'; aud.dispatchEvent(new Event('playing'));
+  });
+  await page.clock.runFor(5000);
+  const marker = page.locator('.reserve-reconnect');
+  await expect(marker).toHaveCount(1);
+  expect(await marker.evaluate(node => node.getBBox().width)).toBe(0);
+  expect(await marker.evaluate(node => ({
+    fill: getComputedStyle(node).fill, strokeWidth: getComputedStyle(node).strokeWidth,
+    dash: getComputedStyle(node).strokeDasharray
+  }))).toEqual({ fill: 'none', strokeWidth: '1px', dash: '3px, 3px' });
+  expect((await page.locator('.reserve-wait').boundingBox()).width).toBeGreaterThan(20);
+  const line = await marker.boundingBox();
+  await page.mouse.click(line.x, line.y + 30);
+  await expect(page.locator('#reserveEventInfo')).toContainText('360.0s, resumed');
+  await expect(page.locator('#reserveEventInfo')).toContainText('frame-matched · playback wait recorded');
+  await page.keyboard.press('Escape');
+  await page.mouse.move(0, 0);
+  await page.locator('#reserveView').screenshot({ path: `.amp/in/artifacts/reserve-thin-reconnections-short-${testInfo.project.name}.png` });
+
+  await page.evaluate(() => reserveView.show(false));
+  for (let hour = 0; hour < 72; hour++) {
+    await page.clock.fastForward(3600000);
+    await page.evaluate(hour => {
+      // Separate completed retries in one screen column must not stack ink.
+      for (let retry = 0; retry < 2; retry++) {
+        reserveView.interrupt('retry'); reserveView.reconnect('frames'); reserveView.reconnect('playing');
+      }
+      if (hour === 60) aud.dispatchEvent(new Event('waiting'));
+      if (hour === 61) aud.dispatchEvent(new Event('playing'));
+    }, hour);
+  }
+  await page.evaluate(() => reserveView.show(true));
+  await page.selectOption('#reserveHistory', '72');
+  const markers = page.locator('.reserve-reconnect');
+  await expect(markers).toHaveCount(72);
+  const widths = await markers.evaluateAll(nodes => nodes.map(node => node.getBBox().width));
+  expect(widths.every(width => width === 0)).toBe(true);
+  expect((await page.locator('.reserve-wait').boundingBox()).width).toBeGreaterThan(4);
+  // Pixel grouping changes only the drawing, not the two retained intervals.
+  // Zoom in to separate their inspection area from the preceding hour's pair.
+  await page.selectOption('#reserveHistory', '24');
+  const latest = await markers.last().boundingBox();
+  await page.mouse.click(latest.x, latest.y + 30);
+  expect((await page.locator('#reserveEventInfo').innerText()).match(/Reconnection:/g)).toHaveLength(2);
+  await page.keyboard.press('Escape');
+  await page.mouse.move(0, 0);
+  await page.selectOption('#reserveHistory', '72');
+  await page.locator('#reserveView').screenshot({ path: `.amp/in/artifacts/reserve-thin-reconnections-three-days-${testInfo.project.name}.png` });
+});
+
 test('reconnection markers group attempts, distinguish waits/resets and close terminal failures', async ({ page }, testInfo) => {
   await matureReconnectionHistory(page);
   await page.selectOption('#reserveHistory', '0.25');

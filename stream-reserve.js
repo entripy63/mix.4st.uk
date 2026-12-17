@@ -490,27 +490,28 @@ const reserveView = (() => {
       return `Waiting: ${start} — ${event.endMs === null ? 'ongoing' : clockFormat.format(event.endWallMs)}`
         + ` (${duration}${reason ? ', ' + reason : ''})`;
     };
-    // Merge overlapping screen bands only for drawing; retain every interval and
-    // its real timestamps for inspection. A subpixel wait still gets a 2px mark.
-    const bands = [], reconnectBands = [], resets = new Map();
+    // Only waits shade their duration. Reconnection starts share a single thin
+    // line per screen column; retain every real interval for inspection.
+    const bands = [], reconnectColumns = new Set(), resets = new Map();
     for (const event of visibleEvents) {
       const xx = Math.max(plotLeft, x(event.ms));
       if (event.type === 'reset') {
         const column = Math.round(xx);
         if (!resets.has(column)) resets.set(column, []);
         resets.get(column).push(event);
+      } else if (event.type === 'reconnect') {
+        reconnectColumns.add(Math.min(Math.floor(right) - 0.5, Math.floor(xx) + 0.5));
       } else {
-        const groups = event.type === 'reconnect' ? reconnectBands : bands;
-        const minimumWidth = event.type === 'reconnect' ? 4 : 2;
+        const minimumWidth = 2;
         const end = Math.min(right, Math.max(xx + minimumWidth, x(event.endMs ?? now)));
-        const band = groups.at(-1);
+        const band = bands.at(-1);
         const left = Math.min(xx, right - minimumWidth);
         if (band && left <= band.end) band.end = Math.max(band.end, end);
-        else groups.push({ left, end });
+        else bands.push({ left, end });
       }
     }
     for (const band of bands) svg += `<rect class="reserve-wait" x="${band.left}" y="24" width="${band.end - band.left}" height="130"/>`;
-    for (const band of reconnectBands) svg += `<rect class="reserve-reconnect" role="img" aria-label="Reconnection (inspect for details)" x="${band.left}" y="24" width="${band.end - band.left}" height="130"/>`;
+    for (const column of reconnectColumns) svg += `<path class="reserve-reconnect" role="img" aria-label="Reconnection (inspect for details)" d="M${column} 24V154"/>`;
     // One timeline and plot area; independent, colour-matched axes. Equal
     // heights of differently scaled traces do not imply equal quantities.
     for (let i = 0; i <= 6; i++) {

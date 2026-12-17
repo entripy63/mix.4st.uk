@@ -333,7 +333,7 @@ body.endurance-protected { background: #282136; }
 #reserveGraph path { fill: none; }
 .reserve-grid { stroke: var(--border-color); stroke-width: 0.5; }
 .reserve-wait { fill: #e7bd7547; }
-.reserve-reconnect { fill: #ba9ee54d; stroke: #ba9ee5; stroke-width: 1; stroke-dasharray: 3 3; }
+.reserve-reconnect { stroke: #ba9ee599; stroke-width: 1; stroke-dasharray: 3 3; }
 .reserve-reset { stroke: #e7bd75; stroke-width: 1.5; }
 .reserve-append { stroke: #e7bd75; stroke-width: 1; }
 .reserve-legend .reserve-append-label { color: #e7bd75; }
