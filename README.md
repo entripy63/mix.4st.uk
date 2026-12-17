@@ -3,6 +3,29 @@ website
 
 For ordinary current-working-set test deployment to m, p, t or f, follow the [rollout guide](docs/ROLLOUT.md), which owns the procedure and the separate browser/collector handover.
 
+## Playback requirements
+
+The app's main playback requirements are:
+
+1. Audio must be able to play for as long as the listener wants.
+2. There should be as few audible interruptions as possible.
+3. Any audible interruptions should be as short as possible.
+4. The app should be able to restart a problematic stream faster than the user
+   could restart it manually.
+
+These are design requirements, not a claim that every stream or unlimited
+playback duration has been verified. Reserve building, critical/emergency
+rebuilding, recovery and bounded retries cooperate to protect playback across
+different timescales. Their purpose is continuity, rather than perfect balance.
+
+Refinement is an optimisation of inherent rate imbalance. Exact balance and the
+fewest possible recoveries are desirable, but are not hard requirements. A
+repeatable representative daily phase is not assumed to exist. Further
+refinement optimisation is set aside unless a concrete playback problem
+justifies revisiting it; the current bounded bidirectional strategy remains.
+Deployment of the latest changes waits until the current endurance tests have
+completed and still requires separate approval and a browser/collector handover.
+
 ## Stream recovery
 
 This README describes repository behaviour, not the version currently served by
