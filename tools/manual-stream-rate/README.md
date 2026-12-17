@@ -384,7 +384,28 @@ check; missed callbacks never replay a backlog. Completion never applies a
 refinement or clears valid settling evidence. There is no provisional approval
 cache or permission to use currently unavailable evidence.
 
-After an accepted change actually settles at baseline, freeze a minimum wait
+Initial learning permits at most **two accepted rapid changes**, using the
+ordinary qualified graduated requests below. The second needs **31 minutes
+after actual settlement**, then the next fifteen-minute opportunity. Qualification,
+the cycle guard and reserve ownership still apply; this is no promise of two
+early changes. Refused and zero-sized changes do not consume the allowance.
+
+The allowance ends permanently after two accepted rapid changes, **12 elapsed
+hours from recovery-controller initialization**, a fully qualified remainder
+of **75ppm or less in magnitude**, or a fully qualified reversal from its last
+rapid direction. Missing or unsettled evidence cannot establish a small
+remainder or reversal. Rebuilding, reconnects, observation resets, pauses and
+repeated enable/opt-out calls never renew it; elapsed time includes interruptions.
+A different station or reload creates fresh learning under the existing lifecycle.
+
+Every **nonrapid baseline change is capped at 25ppm in either direction**,
+including independently qualified patient surplus release. The original
+graduated request remains in diagnostics, separately from the policy-limited
+request and the actual authority-clipped change. This bounds finishing movement
+but can slow adaptation to a later shift in underlying balance. There is no new
+daily-phase gate, extrema-retirement rule or persisted learning.
+
+After an accepted change actually settles at baseline, freeze a patient minimum wait
 from the remaining correction after the **applied**, possibly clipped, step:
 
 | Absolute remaining correction | Minimum wait |
@@ -393,7 +414,8 @@ from the remaining correction after the **applied**, possibly clipped, step:
 | Greater than 25ppm, at most 75ppm | 4 hours |
 | At most 25ppm | 6 hours |
 
-A smaller residual at a later opportunity can require a longer tier, never a
+A second eligible rapid change can use the shorter wait above. Otherwise,
+a smaller residual at a later opportunity can require a longer tier, never a
 shorter wait than the frozen minimum. Reversing the previous change requires
 at least six hours since it settled. Failed, held and zero-sized decisions do
 not renew cooldown. A safety interruption retains an accepted change; cooldown
@@ -505,13 +527,16 @@ Test-site defaults remain limited to m/p/t/f; other hosts stay explicitly opt-in
 `refinementQualification`. The latter reports the latest scheduled decision:
 reason, normalized remaining/nominal ppm, baseline, section IDs, evidence
 age/duration, `supportedMinutes`, `envelopeMinutes`, explanatory settling update
-count/span/spread, requested/applied step, authority
+count/span/spread, original `requestedStepPpm`, `policyStepPpm`, `policyLimited`,
+`rapid`, applied step, authority
 limiting and resulting baseline in `reserve-refinement-qualified`.
 An accepted change also adds a `reserve-baseline-refined` report event. Controller reports are included in ordinary MR exports; collector 6 requests an extra MR+RS save after refinement.
 `refinementPending` now means an accepted baseline change has not yet settled,
 not an approval waiting for recovery completion. `recovery.refinement` reports
 `nextCheckMs`, `lastSettledMs`, `minimumWaitHours`, `cooldownRemainingSeconds`,
-`blockedReason` and `guard` coverage, hourly range and weighted mean.
+`blockedReason`, `rapid` allowance start/count/direction/closure reason, and
+`guard` coverage, hourly range and weighted mean. The minimum wait is the frozen
+patient tier, even while the rapid allowance permits an earlier opportunity.
 `decisionSource` distinguishes `scheduled` from `patient-surplus`.
 `reserve-cycle-held`/`reserve-cycle-released` record transitions only; the existing
 bounded log does not gain a per-tick guard event. Provisional status fields are removed.
@@ -546,8 +571,9 @@ but cannot bypass shared cooldown, reversal protection or authority limits.
 
 Release half the positive mean, rounded down to 25ppm increments, with a
 minimum request of 25ppm and a maximum of **200ppm**. For example, +80 requests
-25, +175 requests 75, +200 requests 100 and +400 requests 200ppm. Remove only
-existing slowdown, capping the resulting baseline at normal speed (0ppm).
+25, +175 requests 75, +200 requests 100 and +400 requests 200ppm. The shared
+nonrapid policy then caps the release at **25ppm**. Remove only existing slowdown,
+capping the resulting baseline at normal speed (0ppm).
 Sub-microppm conversion roundoff is rounded as in negative refinement; meaningful
 differences below a tier are not promoted. Apply through the existing slew.
 Clear old support and collect a fresh 48-hour qualification after settling;

@@ -144,6 +144,10 @@ test('independent refinement uses strict bidirectional tiers and slews once per 
     const r = nextRefinement(h), q = r.refinementQualification;
     assert.equal(q.decisionSource, 'scheduled');
     assert.equal(q.requestedStepPpm, step, `${sign * magnitude}: ${JSON.stringify(q)}`);
+    assert.equal(q.policyStepPpm, step);
+    assert.equal(q.rapid, magnitude > 75);
+    assert.equal(r.refinement.rapid.changes, magnitude > 75 ? 1 : 0);
+    assert.equal(r.refinement.rapid.closedReason, magnitude > 75 ? null : 'small-remainder');
     assert.equal(q.applied, !!step);
     assert.ok(Math.abs(r.baselinePpm - (baseline + sign * step)) < 1e-6);
     assert.equal(r.refinementPending, !!step);
@@ -161,6 +165,139 @@ test('independent refinement uses strict bidirectional tiers and slews once per 
     assert.ok(Math.abs(h.status().actual - (1 + (baseline + sign * step) / 1e6)) < 1e-12);
     assert.equal(h.run('window.refinementEvents.length'), 1);
   }
+});
+
+for (const sign of [-1, 1]) test(`rapid learning permits two graduated ${sign} changes, then caps patient changes`, async () => {
+  const baseline = sign > 0 ? -400 : 0;
+  const h = await refinementHarness(sign * 300, baseline);
+  nextRefinement(h); nextRefinement(h);
+  assert.ok(Math.abs(h.status().recovery.baselinePpm - baseline - sign * 100) < 1e-6);
+  h.playFor(50000, 10, 10);
+  const firstSettled = h.status().recovery.refinement.lastSettledMs;
+  nextRefinement(h); nextRefinement(h);
+  assert.equal(h.run('window.refinementEvents.length'), 1, 'Thirty minutes from command is too early');
+  nextRefinement(h);
+  let r = h.status().recovery;
+  assert.ok(r.refinementQualification.ms - firstSettled >= 31 * 60000);
+  assert.ok(Math.abs(r.baselinePpm - baseline - sign * 200) < 1e-6);
+  assert.equal(r.refinement.rapid.changes, 2);
+  assert.equal(r.refinement.rapid.closedReason, 'two-changes');
+  h.playFor(50000, 10, 10);
+  const secondSettled = h.status().recovery.refinement.lastSettledMs;
+  while (h.status().recovery.refinement.nextCheckMs < secondSettled + 3 * HOUR) {
+    nextRefinement(h);
+    assert.equal(h.run('window.refinementEvents.length'), 2);
+  }
+  r = nextRefinement(h);
+  assert.ok(Math.abs(r.baselinePpm - baseline - sign * 225) < 1e-6);
+  assert.equal(r.refinementQualification.requestedStepPpm, 50);
+  assert.equal(r.refinementQualification.policyStepPpm, 25);
+  assert.equal(r.refinementQualification.policyLimited, true);
+  assert.equal(r.refinementQualification.authorityLimited, false);
+  assert.equal(r.refinementQualification.rapid, false);
+  assert.equal(r.refinement.rapid.changes, 2);
+});
+
+test('rapid second change waits 31 minutes from settlement even when an interruption delays the ramp', async () => {
+  for (const extraSecond of [0, 1]) {
+    const h = await refinementHarness(-300, 0);
+    nextRefinement(h); nextRefinement(h);
+    const accepted = h.run('performance.now()');
+    h.aud.readyState = 2;
+    h.playFor(13 * 60000 + 28000 + extraSecond * 1000, 10, 10);
+    h.aud.readyState = 4;
+    h.playFor(40000, 10, 10);
+    const settled = h.status().recovery.refinement.lastSettledMs;
+    assert.equal(settled - accepted, 14 * 60000 + extraSecond * 1000);
+    nextRefinement(h); nextRefinement(h); nextRefinement(h);
+    const r = h.status().recovery;
+    assert.equal(r.refinementQualification.ms - settled, 31 * 60000 - extraSecond * 1000);
+    assert.equal(h.run('window.refinementEvents.length'), extraSecond ? 1 : 2);
+    assert.equal(r.refinementQualification.applied, !extraSecond);
+  }
+});
+
+test('rapid allowance expires at twelve elapsed hours even without qualifying evidence', async () => {
+  for (const beforeDeadline of [true, false]) {
+    const h = await refinementHarness(-300, 0);
+    h.run('window.refinementInput = { observedMinutes: 29 }');
+    h.playFor((beforeDeadline ? 11.5 : 11.75) * HOUR, 10, 10);
+    assert.equal(h.status().recovery.refinement.rapid.closedReason, null);
+    assert.equal(h.run('window.refinementEvents.length'), 0);
+    h.run('window.refinementInput = {}');
+    const r = nextRefinement(h), q = r.refinementQualification;
+    assert.equal(q.rapid, beforeDeadline);
+    assert.equal(q.policyStepPpm, beforeDeadline ? 100 : 25);
+    assert.ok(Math.abs(r.baselinePpm + q.policyStepPpm) < 1e-6);
+    assert.equal(r.refinement.rapid.closedReason, beforeDeadline ? null : 'elapsed-limit');
+  }
+});
+
+test('only qualified small remainders and reversals permanently end rapid learning', async () => {
+  for (const remaining of [-75, 100]) {
+    const h = await refinementHarness(-300, 0);
+    nextRefinement(h); nextRefinement(h); h.playFor(50000, 10, 10);
+    h.run(`window.refinementInput = { observedMinutes: 29, remainingCorrectionPpm: ${remaining} }`);
+    nextRefinement(h); nextRefinement(h);
+    assert.equal(h.status().recovery.refinement.rapid.closedReason, null);
+    assert.equal(h.run('window.refinementEvents.length'), 1);
+    h.run('window.refinementInput.observedMinutes = 45');
+    let r = nextRefinement(h);
+    assert.equal(r.refinement.rapid.closedReason, remaining < 0 ? 'small-remainder' : 'qualified-reversal');
+    assert.equal(h.run('window.refinementEvents.length'), 1);
+    // Later large evidence cannot reopen the allowance.
+    h.run('window.refinementInput.remainingCorrectionPpm = -300');
+    h.playFor(HOUR, 10, 10);
+    r = h.status().recovery;
+    assert.equal(r.refinement.rapid.changes, 1);
+    assert.equal(r.refinement.rapid.closedReason, remaining < 0 ? 'small-remainder' : 'qualified-reversal');
+    assert.equal(h.run('window.refinementEvents.length'), 1);
+  }
+});
+
+test('patient cap and authority clipping keep distinct diagnostics and use the actual residual', async () => {
+  for (const [baseline, remaining, expected] of [[-465, -100, -475], [-10, 100, 0]]) {
+    const h = await refinementHarness(remaining, baseline);
+    h.run('window.refinementInput = { observedMinutes: 29 }');
+    h.playFor(11.75 * HOUR, 10, 10);
+    h.run('window.refinementInput = {}');
+    const r = nextRefinement(h), q = r.refinementQualification;
+    assert.equal(q.requestedStepPpm, 50);
+    assert.equal(q.policyStepPpm, 25);
+    assert.equal(q.policyLimited, true);
+    assert.equal(q.authorityLimited, true);
+    assert.equal(q.normalSpeedLimited, remaining > 0);
+    assert.ok(Math.abs(q.appliedStepPpm - 10) < 1e-6);
+    assert.ok(Math.abs(r.baselinePpm - expected) < 1e-6);
+    assert.equal(r.refinement.rapid.changes, 0);
+    h.playFor(15000, 10, 10);
+    // The actual 10ppm move leaves 90ppm (3h), not the policy-sized 75ppm (4h).
+    assert.equal(h.status().recovery.refinement.minimumWaitHours, 3);
+    assert.equal(h.status().recovery.refinementPending, false);
+  }
+});
+
+test('same-station interruptions, repeated enablement and rebuilding never renew rapid learning', async () => {
+  const h = await refinementHarness(-300, 0);
+  nextRefinement(h); nextRefinement(h); h.playFor(50000, 10, 10);
+  const rapid = h.status().recovery.refinement.rapid;
+  h.run('streamRateControl.recovery(true); streamRateControl.recovery(true, { refine: false }); streamRateControl.recovery(true, { refine: true })');
+  assert.deepEqual(h.status().recovery.refinement.rapid, rapid);
+  h.run('streamRateControl.recovery(false); streamRateControl.recovery(true, { refine: true })');
+  assert.deepEqual(h.status().recovery.refinement.rapid, rapid);
+  h.run('streamRateControl.reserveBuilding(true, { targetSeconds: 40, emergencyBelowSeconds: 25 })');
+  h.playFor(70000, 10, 10);
+  assert.equal(h.status().recovery.building.active, true);
+  assert.deepEqual(h.status().recovery.refinement.rapid, rapid);
+  await h.stop();
+  h.advance(12 * HOUR);
+  await h.run('streamPlay("http://localhost/stream", "same")');
+  h.playFor(5000, 40, 40);
+  assert.equal(h.status().recovery.refinement.rapid.startedAt, rapid.startedAt);
+  assert.equal(h.status().recovery.refinement.rapid.changes, 1);
+  assert.equal(h.status().recovery.refinement.rapid.closedReason, 'elapsed-limit');
+  h.run('streamRateControl.selectStation("http://localhost/other")');
+  assert.equal(h.status().recovery, null);
 });
 
 test('independent refinement freezes its post-step cooldown only at actual settlement', async () => {
@@ -229,6 +366,8 @@ test('independent refinement rejects missing, held, future, stale, unstable and 
     assert.ok(Math.abs(h.status().recovery.baselinePpm + 100) < 1e-6, patch);
     assert.equal(h.status().recovery.refinement.lastSettledMs, null, patch);
     assert.equal(h.run('window.refinementEvents.length'), 0, patch);
+    assert.equal(h.status().recovery.refinement.rapid.changes, 0, patch);
+    assert.equal(h.status().recovery.refinement.rapid.closedReason, null, patch);
   }
 });
 
@@ -272,6 +411,7 @@ test('independent refinement respects session and absolute floors and the normal
     nextRefinement(h); nextRefinement(h);
     assert.ok(Math.abs(h.status().recovery.baselinePpm - expected) < 1e-6);
     assert.equal(h.status().recovery.refinementQualification.authorityLimited, true);
+    assert.equal(h.status().recovery.refinement.rapid.changes, expected === baseline ? 0 : 1);
   }
   const h = await refinementHarness(-1000, 0);
   h.playFor(8 * HOUR, 10, 10);
@@ -440,9 +580,12 @@ test('independent refinement high-headroom arbitration has one ordinary or patie
     const accepted = JSON.parse(h.run('JSON.stringify(window.refinementEvents[0].recovery.refinementQualification)'));
     assert.equal(accepted.decisionSource, ordinary ? 'scheduled' : 'patient-surplus');
     assert.equal(accepted.requestedStepPpm, ordinary ? 100 : 75);
+    assert.equal(accepted.policyStepPpm, 25);
+    assert.equal(accepted.policyLimited, true);
+    assert.equal(accepted.authorityLimited, false);
     assert.equal(accepted.applied, true);
     assert.equal(q.applied, false, 'A later opportunity cannot reuse accepted evidence');
-    assert.ok(Math.abs(h.status().recovery.baselinePpm - (ordinary ? -300 : -325)) < 1e-6);
+    assert.ok(Math.abs(h.status().recovery.baselinePpm + 375) < 1e-6);
   }
 });
 
@@ -1255,12 +1398,13 @@ test('gradual building pauses withdrawal and resumes emergency building within t
   assert.equal(h.status().recovery.building.startedAt, episode);
 });
 
-test('surplus release earns 48h support, respects graduated tiers and never speeds above normal', async () => {
-  for (const [remaining, baseline, expected] of [
+test('surplus release earns 48h support, caps graduated requests and never speeds above normal', async () => {
+  for (const [remaining, baseline, requested] of [
     [5, -400, 0], [5.01, -400, 25], [49.99, -400, 25], [80, -400, 25],
     [99.99, -400, 25], [100, -400, 50], [175, -400, 75], [200, -400, 100],
-    [399.99, -400, 175], [400, -400, 200], [800, -400, 200], [400, -30, 30]
+    [399.99, -400, 175], [400, -400, 200], [800, -400, 200], [400, -10, 200]
   ]) {
+    const expected = Math.min(25, requested, -baseline);
     const h = await patientHarness(remaining, baseline);
     h.playFor(47 * HOUR, 350, 350);
     assert.equal(h.status().recovery.lastSurplusRelease, null);
@@ -1274,6 +1418,9 @@ test('surplus release earns 48h support, respects graduated tiers and never spee
     assert.equal(h.run('!!window.surplusCheckpoint'), expected > 0);
     if (expected) {
       const decision = r.lastSurplusRelease;
+      assert.equal(decision.requestedStepPpm, requested);
+      assert.equal(decision.policyStepPpm, 25);
+      assert.equal(decision.policyLimited, requested > 25);
       assert.ok(decision.supportedHours >= 42);
       assert.ok(decision.halfHours.every(hours => hours >= 20));
       assert.ok(Math.abs(decision.appliedStepPpm - expected) < 1e-6);
@@ -1386,10 +1533,11 @@ test('seven-day surplus feedback releases patiently and resets support after eve
     const q = h.status().recovery.lastSurplusRelease;
     if (q) releases.set(q.ms, q);
   }
-  assert.deepEqual([...releases.values()].map(q => q.requestedStepPpm), [200, 100, 50]);
+  assert.deepEqual([...releases.values()].map(q => q.requestedStepPpm), [200, 175, 175]);
+  assert.deepEqual([...releases.values()].map(q => Math.round(q.appliedStepPpm)), [25, 25, 25]);
   const decisions = [...releases.values()];
   for (let i = 1; i < decisions.length; i++) assert.ok(decisions[i].ms - decisions[i - 1].ms > 48 * HOUR);
-  assert.ok(Math.abs(h.status().recovery.baselinePpm + 50) < 1e-6);
+  assert.ok(Math.abs(h.status().recovery.baselinePpm + 325) < 1e-6);
 });
 
 test('console averaging changes the shared window without changing playback or reserve ownership', async () => {

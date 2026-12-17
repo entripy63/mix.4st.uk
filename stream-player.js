@@ -151,6 +151,7 @@ const streamRateControl = (() => {
   const BUILD_SLEW = BUILD_LIMIT / 300;
   const HOUR = 3600000;
   const REFINEMENT_CHECK = 900000;
+  const RAPID_REFINEMENT_WAIT = 31 * 60000;
   let phase = 'off', reason = null;
   let player = null, source = null, timer = null;
   let target = 1, lastTick = null;
@@ -206,6 +207,7 @@ const streamRateControl = (() => {
           minimumWaitHours: recovery.refinement.minimumWait / HOUR,
           cooldownRemainingSeconds: Math.max(0, (recovery.refinement.eligibleAt ?? 0) - performance.now()) / 1000,
           blockedReason: recovery.refinement.blockedReason,
+          rapid: { ...recovery.refinement.rapid },
           guard: recovery.refinement.guard.qualification ?? null },
         authority: recovery.authority ?? null,
         building: recovery.building ? { ...recovery.building } : { enabled: false, active: false },
@@ -456,9 +458,11 @@ const streamRateControl = (() => {
   }
   function applyRefinement(now, qualification) {
     const increasing = qualification.direction === 'increase';
-    const next = increasing ? Math.min(1, recovery.baseline + qualification.requestedStepPpm / 1e6)
+    const policyStepPpm = qualification.rapid ? qualification.requestedStepPpm : Math.min(25, qualification.requestedStepPpm);
+    Object.assign(qualification, { policyStepPpm, policyLimited: policyStepPpm < qualification.requestedStepPpm });
+    const next = increasing ? Math.min(1, recovery.baseline + policyStepPpm / 1e6)
       : Math.max(recovery.initialBaseline - 300 / 1e6,
-        1 - LIMIT + 25 / 1e6, recovery.baseline - qualification.requestedStepPpm / 1e6);
+        1 - LIMIT + 25 / 1e6, recovery.baseline - policyStepPpm / 1e6);
     const refined = qualification.requestedStepPpm > 0
       && (increasing ? next > recovery.baseline + 1e-12 : next < recovery.baseline - 1e-12);
     if (refined) {
@@ -469,6 +473,12 @@ const streamRateControl = (() => {
       qualification.appliedStepPpm = Math.abs(qualification.baselineDeltaPpm);
       recovery.refinement.pending = { direction: qualification.direction,
         remainingPpm: qualification.remainingCorrectionPpm - qualification.baselineDeltaPpm };
+      if (qualification.rapid) {
+        const rapid = recovery.refinement.rapid;
+        rapid.changes++;
+        rapid.direction = qualification.direction;
+        if (rapid.changes === 2) rapid.closedReason = 'two-changes';
+      }
       recovery.estimates = []; recovery.estimate = null;
       qualifyCycle(now); // Nominal history survives, but diagnostics use the new baseline.
       log('reserve-baseline-refined', { previousBaseline, baseline: next,
@@ -477,8 +487,8 @@ const streamRateControl = (() => {
     }
     recovery.qualification = { ...qualification, applied: refined,
       resultingBaselinePpm: (recovery.baseline - 1) * 1e6,
-      authorityLimited: qualification.requestedStepPpm > qualification.appliedStepPpm + 1e-6,
-      normalSpeedLimited: increasing && qualification.requestedStepPpm > qualification.appliedStepPpm + 1e-6,
+      authorityLimited: policyStepPpm > qualification.appliedStepPpm + 1e-6,
+      normalSpeedLimited: increasing && policyStepPpm > qualification.appliedStepPpm + 1e-6,
       ...(qualification.requestedStepPpm ? { reason: refined ? 'applied'
         : increasing ? 'normal-speed-limit' : 'authority-exhausted' } : {}) };
     log('reserve-refinement-qualified', { ...recovery.qualification, qualificationMs: qualification.ms, ms: now });
@@ -501,22 +511,34 @@ const streamRateControl = (() => {
     if (f.pending && (!blocked || blocked === 'reserve-entry-pending')) {
       f.settledAt = now; f.minimumWait = refinementWait(f.pending.remainingPpm);
       f.direction = f.pending.direction; f.pending = null;
-      f.eligibleAt = now + f.minimumWait;
+      // Retain the patient minimum even while rapid learning allows an earlier opportunity.
+      f.eligibleAt = now + (!f.rapid.closedReason && now < f.rapid.startedAt + 12 * HOUR
+        ? RAPID_REFINEMENT_WAIT : f.minimumWait);
     }
     if (now < f.nextCheck) return;
     f.nextCheck = now + REFINEMENT_CHECK;
     const guard = qualifyCycle(now);
     const ordinary = { ...qualifyRefinement(now, true), decisionSource: 'scheduled' };
     let reason = !recovery.refine ? 'refinement-disabled' : blocked;
+    const rapid = f.rapid;
+    if (!rapid.closedReason) {
+      if (now - rapid.startedAt >= 12 * HOUR) rapid.closedReason = 'elapsed-limit';
+      else if (!reason && ['settled-deficit', 'settled-surplus', 'within-deadband-or-not-depleting'].includes(ordinary.reason)) {
+        if (Math.round(Math.abs(ordinary.remainingCorrectionPpm) * 1e6) / 1e6 <= 75) rapid.closedReason = 'small-remainder';
+        else if (rapid.direction && ordinary.direction !== rapid.direction) rapid.closedReason = 'qualified-reversal';
+      }
+    }
     let decision = ordinary;
     if (!reason) {
       // Patient evidence retains its own hourly decision cadence and fresh
       // headroom checks, but never owns a second baseline writer.
       if (guard.held || !ordinary.requestedStepPpm) decision = sampleSurplus(now, true) ?? ordinary;
       if (guard.held && decision === ordinary) reason = 'cycle-held';
+      decision = { ...decision, rapid: !rapid.closedReason && decision === ordinary && decision.requestedStepPpm > 0 };
       if (!reason && decision.requestedStepPpm && f.settledAt !== null) {
-        f.eligibleAt = f.settledAt + Math.max(f.minimumWait, refinementWait(decision.remainingCorrectionPpm));
-        if (decision.direction !== f.direction) f.eligibleAt = Math.max(f.eligibleAt, f.settledAt + 6 * HOUR);
+        f.eligibleAt = decision.rapid ? f.settledAt + RAPID_REFINEMENT_WAIT
+          : f.settledAt + Math.max(f.minimumWait, refinementWait(decision.remainingCorrectionPpm));
+        if (!decision.rapid && decision.direction !== f.direction) f.eligibleAt = Math.max(f.eligibleAt, f.settledAt + 6 * HOUR);
         if (now < f.eligibleAt) reason = decision.direction !== f.direction ? 'reversal-cooldown' : 'cooldown';
       }
     }
@@ -1019,7 +1041,8 @@ const streamRateControl = (() => {
       recovery ||= { initialBaseline: aud.playbackRate, baseline: aud.playbackRate,
         reference: null, acquiredAt: null,
         refinement: { nextCheck: performance.now() + REFINEMENT_CHECK,
-          settledAt: null, minimumWait: 0, guard: { hours: [], since: performance.now() } },
+          settledAt: null, minimumWait: 0, guard: { hours: [], since: performance.now() },
+          rapid: { startedAt: performance.now(), changes: 0, direction: null, closedReason: null } },
         low: { reference: null, acquiredAt: null }, lastAppendMs: -Infinity };
       recovery.building ||= { active: false, phase: buildingPreference.enabled ? 'waiting' : 'suspended',
         reason: buildingPreference.enabled ? 'awaiting-qualified-playback' : 'disabled',
