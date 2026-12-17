@@ -401,8 +401,6 @@ const reserveView = (() => {
     const maxReserve = data.reduce((max, row) => Math.max(max, row.appendReserve ?? 0), 0);
     const scale = scaleSelect.value === 'auto' ? Math.max(6, Math.ceil(maxReserve / 6) * 6) : Number(scaleSelect.value);
     const minimum = topHalf.getAttribute('aria-pressed') === 'true' ? scale / 2 : 0;
-    const minReserve = data.reduce((min, row) => row.running
-      ? Math.min(min, row.appendReserve ?? Infinity) : min, Infinity);
     const recovery = typeof streamRateControl === 'undefined' ? null : streamRateControl.status().recovery;
     document.getElementById('reserveRecoveryStatus').textContent =
       `Recovery (${recovery?.enabled ? 'enabled' : 'disabled'}) · reference: `
@@ -434,9 +432,6 @@ const reserveView = (() => {
       : last?.rate == null ? 'Native MSE reserve unavailable for this source/backend.'
       : !last.running ? 'Playback paused or interrupted; traces break here.' : '';
     if (last && now - last.ms > 15000) message = 'Latest observation is stale; no samples are backfilled.';
-    if (maxReserve > scale) message += ` ↑ Trace clipped; window maximum ${maxReserve.toFixed(3)} s.`;
-    if (minReserve < minimum) message += ` ↓ Trace clipped below ${minimum} s; window minimum ${minReserve.toFixed(3)} s.`;
-    if (maxRate > rateScale + 1e-6) message += ` Ppm trace clipped at ±${rateScale} ppm.`;
     if (viewEnd !== null) message = 'Viewing history · readouts stay live. ' + message;
     if (droppedThrough !== null && from <= droppedThrough) message += ' Older event markers omitted (count limit).';
     document.getElementById('reserveStatus').textContent = message.trim();

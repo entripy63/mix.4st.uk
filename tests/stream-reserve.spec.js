@@ -290,7 +290,7 @@ test('reserve traces retain crossings when fixed scales clip excursions', async 
   // Off-screen vertices remain available for clipping, never flattened to the edge.
   await expect(page.locator('.reserve-append')).toHaveAttribute('d', / -[\d.]+/);
   await expect(page.locator('.reserve-rate')).not.toHaveAttribute('d', /^\s*$/);
-  await expect(page.locator('#reserveStatus')).toContainText('window maximum 30.200 s');
+  await expect(page.locator('#reserveStatus')).toHaveText('');
   await page.selectOption('#reserveScale', '36');
   await expect(page.locator('.reserve-append')).not.toHaveAttribute('d', /^\s*$/);
   await page.selectOption('#reserveScale', '12');
@@ -345,8 +345,7 @@ test('Top half magnifies Reserve low without changing rates, data, or event visi
   expect(trace.match(/M/g)).toHaveLength(1); // Scale crossings clip, rather than breaking real continuity.
   expect(trace).toContain(' 154.00'); // Exactly 18s remains visible.
   expect(trace).toContain(' 24.00'); // Exactly 36s remains visible.
-  await expect(page.locator('#reserveStatus')).toContainText('clipped below 18 s; window minimum 17.000 s');
-  await expect(page.locator('#reserveStatus')).toContainText('window maximum 37.000 s');
+  await expect(page.locator('#reserveStatus')).toHaveText('');
   await page.locator('#reserveGraph').focus();
   await page.keyboard.press('ArrowRight');
   await expect(page.locator('#reserveInspect')).toContainText('20.000s');
@@ -458,7 +457,7 @@ test('contiguous reserve and low/high scales remain truthful without a trial tar
   await expect(page.locator('#reserveInspect')).not.toContainText('ppm target');
   await page.evaluate(() => { fixture.ranges = [[90, 137]]; });
   await page.clock.runFor(5000);
-  await expect(page.locator('#reserveStatus')).toContainText('Trace clipped; window maximum 37.000 s');
+  await expect(page.locator('#reserveStatus')).toHaveText('');
   await page.selectOption('#reserveScale', 'auto');
   await expect(page.locator('#reserveStatus')).not.toContainText('clipped');
   await expect(page.locator('#reserveGraph text.reserve-axis')).toHaveText(['Reserve low (s)', '0', '7', '14', '21', '28', '35', '42']);
@@ -488,7 +487,7 @@ for (const direction of [1, -1]) test(`ppm scale caps ${direction > 0 ? 'positiv
   expect((estimate.nominalRate - estimate.baseRate) * 1e6).toBeCloseTo(direction * 52800, 4);
   const axis = page.locator('.reserve-rate-axis');
   await expect(axis).toHaveText(['Rate (ppm)', '-900', '-600', '-300', '0', '+300', '+600', '+900']);
-  await expect(page.locator('#reserveStatus')).toContainText('Ppm trace clipped at ±900 ppm');
+  await expect(page.locator('#reserveStatus')).toHaveText('');
   await page.locator('#reserveGraph').focus();
   await page.keyboard.press('ArrowRight');
   await expect(page.locator('#reserveInspect')).toContainText(`remaining ${direction > 0 ? '+' : '−'}52800.0ppm`);
@@ -668,19 +667,31 @@ test('compact controls, accessible info and shared-axis inspection work at narro
     document.body.append(frame); frame.append(document.getElementById('reserveView'));
   }); // Keep the panel 360px wide, with a capture margin for glyph overhang.
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
-  await page.clock.runFor(5000);
+  await page.clock.runFor(15000);
   await expect(page.locator('#reserveStatus')).toHaveText('');
-  const graphTop = (await page.locator('#reserveGraph').boundingBox()).y;
+  await expect(page.locator('#reserveAppendNow')).toHaveText('2.375 s');
+  const initialGraph = await page.locator('#reserveGraph').boundingBox();
+  const panelHeight = (await page.locator('#reserveView').boundingBox()).height;
   if (testInfo.project.name === 'chromium') {
-    await page.locator('#statusFrame').screenshot({ path: '.amp/in/artifacts/reserve-status-quiet.png' });
+    await page.locator('#statusFrame').screenshot({ path: '.amp/in/artifacts/reserve-clipping-removed-quiet.png' });
   }
-  await page.evaluate(() => { fixture.ranges = [[90, 137]]; });
+  await page.evaluate(() => { fixture.ranges = [[90, 137]]; fixture.rate = .9995; });
+  await page.selectOption('#reserveRateScale', '300');
   await page.clock.runFor(5000);
-  await expect(page.locator('#reserveStatus')).toHaveText('↑ Trace clipped; window maximum 37.000 s.');
-  expect((await page.locator('#reserveGraph').boundingBox()).y).toBe(graphTop);
-  if (testInfo.project.name === 'chromium') {
-    await page.locator('#statusFrame').screenshot({ path: '.amp/in/artifacts/reserve-status-dynamic.png' });
+  await page.getByRole('button', { name: 'Top half of reserve scale', exact: true }).click();
+  // Both reserve crop edges and the ppm crop must stay quiet without moving
+  // the graph or resizing its containing column.
+  for (const reserve of [9, 4.729]) {
+    await page.evaluate(value => { fixture.ranges = [[90, 100 + value]]; }, reserve);
+    await page.clock.runFor(5000);
   }
+  await expect(page.locator('#reserveStatus')).toHaveText('');
+  expect((await page.locator('#reserveGraph').boundingBox()).y).toBe(initialGraph.y);
+  expect((await page.locator('#reserveView').boundingBox()).height).toBe(panelHeight);
+  if (testInfo.project.name === 'chromium') {
+    await page.locator('#statusFrame').screenshot({ path: '.amp/in/artifacts/reserve-clipping-removed-restricted.png' });
+  }
+  await page.getByRole('button', { name: 'Top half of reserve scale', exact: true }).click();
   await page.locator('#reserveInfoButton').click();
   await expect(page.locator('#reserveInfo')).toContainText('5s sampling · 7d local history');
   if (testInfo.project.name === 'chromium') {
@@ -958,22 +969,22 @@ test('seven-day history retains old observations without changing the four-hour 
   await page.evaluate(() => reserveView.show(true));
   await page.selectOption('#reserveScale', '12');
   await page.selectOption('#reserveHistory', '24');
-  await expect(page.locator('#reserveStatus')).not.toContainText('clipped');
+  await expect(page.locator('.reserve-append')).not.toHaveAttribute('d', / -[\d.]+/);
   for (const hours of ['48', '72']) {
     await page.selectOption('#reserveHistory', hours);
-    await expect(page.locator('#reserveStatus')).toContainText('window maximum 37.000 s');
+    await expect(page.locator('.reserve-append')).toHaveAttribute('d', / -[\d.]+/);
   }
   await page.clock.fastForward(72 * 3600000);
-  await expect(page.locator('#reserveStatus')).not.toContainText('clipped');
+  await expect(page.locator('.reserve-append')).not.toHaveAttribute('d', / -[\d.]+/);
   for (const hours of ['120', '168']) {
     await page.selectOption('#reserveHistory', hours);
-    await expect(page.locator('#reserveStatus')).toContainText('window maximum 37.000 s');
+    await expect(page.locator('.reserve-append')).toHaveAttribute('d', / -[\d.]+/);
   }
   await page.clock.fastForward(48 * 3600000);
-  await expect(page.locator('#reserveStatus')).toContainText('window maximum 37.000 s');
+  await expect(page.locator('.reserve-append')).toHaveAttribute('d', / -[\d.]+/);
   // The last interval before 168h remains available; the next sample expires it.
   await page.clock.runFor(5000);
-  await expect(page.locator('#reserveStatus')).not.toContainText('clipped');
+  await expect(page.locator('.reserve-append')).not.toHaveAttribute('d', / -[\d.]+/);
   await expect(page.locator('#reserveNow')).toHaveText('6.000 s');
   expect((await page.evaluate(() => reserveView.estimate())).windowMinutes).toBe(240);
   await expect(page.locator('#reserveStatus')).toHaveText('');
@@ -1278,7 +1289,7 @@ test('recovery keeps correction history enabled while respecting the ppm cap and
   await expect(page.locator('#reserveBalance')).toHaveText('+52300.0 ppm');
   await expect(page.locator('.reserve-correction')).toHaveAttribute('d', /L/);
   await expect(page.locator('.reserve-rate-axis')).toHaveText(['Rate (ppm)', '-900', '-600', '-300', '0', '+300', '+600', '+900']);
-  await expect(page.locator('#reserveStatus')).toContainText('Ppm trace clipped');
+  await expect(page.locator('#reserveStatus')).toHaveText('');
   const checkbox = page.getByRole('checkbox', { name: 'Remaining correction', exact: true });
   await checkbox.uncheck();
   await page.getByRole('checkbox', { name: 'Rate imbalance', exact: true }).uncheck();
@@ -1371,12 +1382,12 @@ for (const [recoveryPpm, baselinePpm, balancePpm, expected] of [
       await expect(page.locator('.reserve-rate-axis')).toHaveText(['Rate (ppm)', ...ticks]);
       expect(await page.evaluate(() => reserveView.estimate())).toEqual(beforeScale);
       expect(await page.evaluate(() => aud.playbackRate)).toBe(.9996);
+      await expect(page.locator('#reserveStatus')).toHaveText('');
       if (value === '150' || value === '300') {
-        await expect(page.locator('#reserveStatus')).toHaveText(`Ppm trace clipped at ±${value} ppm.`);
         if (testInfo.project.name === 'chromium') {
           await page.locator('#normalizedFrame').screenshot({ path: `.amp/in/artifacts/rate-scale-${value}.png` });
         }
-      } else await expect(page.locator('#reserveStatus')).toHaveText('');
+      }
     }
     // ±150 magnifies near-zero estimates without rebasing them or pinning the
     // −400ppm recovery trace to the bottom edge: the existing plot clip hides it.
