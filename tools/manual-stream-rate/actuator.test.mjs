@@ -3021,7 +3021,10 @@ test('manual ownership suspends recovery without recalibrating its reference', a
 
 test('startup HTTP failure selects the next proxy for the same upstream and retains station settings', async () => {
   const h = harness({ proxies: ['http://c2/', 'http://us/', 'http://home/'] });
-  await h.run('setCurrentStream("http://c2/?url=http%3A%2F%2Fstation%2Flive", "Station", "http://station/list.pls"); streamPlay(state.streamUrl, state.streamDisplayText)');
+  // Isolate recovery from playlist discovery, as in the browser recovery fixture.
+  await h.run(`fetchPlaylist = async () => [{ url: 'http://station/live' }];
+    setCurrentStream('http://c2/?url=http%3A%2F%2Fstation%2Flive', 'Station', 'http://station/list.pls');
+    streamPlay(state.streamUrl, state.streamDisplayText);`);
   const oldFailure = h.run('streamHttpFailure');
   const response = await h.run('window.fetch')(h.players[0].url);
   assert.equal(response.status, 502, 'The real fetch wrapper must observe the failed playback response');
@@ -3045,14 +3048,14 @@ test('startup HTTP failure selects the next proxy for the same upstream and reta
   for (let tick = 0; tick < 8; tick++) { h.aud.currentTime += .25; h.advance(250); }
   assert.equal(h.run('state.userPausedStream'), false);
   assert.equal(h.milestones.filter(e => e.phase === 'startup-proxy-resumed').length, 1);
-  // Once programme audio has advanced, HTTP failures retain the same endpoint
-  // and the established 2s first retry rather than falling through to home.
+  // Established recovery immediately tries an available alternative. The mock
+  // player lacks switchEndpoint(), so this uses the replacement-player fallback.
   h.run('streamHttpFailure(401, 1)'); await h.flush();
-  h.advance(1999); assert.equal(h.players.length, 2);
-  h.advance(1); assert.equal(h.players.length, 3);
-  assert.equal(h.players[2].url, h.players[1].url);
+  assert.equal(h.players.length, 3);
+  assert.equal(h.players[2].url, h.players[0].url, 'Recovery from US tries C2 before home');
   assert.equal(h.players[2].options.bufferLength, 2, 'Established playback earns a shorter replacement wait');
-  assert.equal(h.milestones.find(e => e.phase === 'http-retry-scheduled').retryDelayMs, 2000);
+  assert.equal(h.milestones.some(e => e.phase === 'http-retry-scheduled'), false);
+  assert.equal(h.milestones.find(e => e.phase === 'http-proxy-fallback').retryCount, 1);
   await h.run('streamPlay("http://station/other", "Other station")');
   assert.equal(h.players.at(-1).options.bufferLength, 10, 'A new station starts with ten seconds again');
 });
