@@ -6,7 +6,11 @@
       "name": "Deepvibes Radio",
       "m3u": "http://88.208.218.19:9106/listen.pls",
       "genre": "Deep House",
-      "website": "http://deepvibes.co.uk/site/index.php"
+      "website": "http://deepvibes.co.uk/site/index.php",
+      "route": {
+        "mode": "relay",
+        "url": "https://radio.4st.uk/dvr"
+      }
     },
     {
       "name": "Deep House Network",
