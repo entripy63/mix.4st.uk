@@ -713,6 +713,8 @@ test('History axis uses natural divisions for daily and three-part ranges at wid
   await page.clock.runFor(5000);
   for (const width of [600, 320]) {
     await page.setViewportSize({ width, height: 650 });
+    // Exercise wider Linux font metrics as well as the runner's default font.
+    if (width === 320) await page.addStyleTag({ content: '#reserveGraph text { font-family: "DejaVu Sans", sans-serif; }' });
     for (const [hours, expected] of ranges) {
       await page.selectOption('#reserveHistory', hours);
       await expect(labels).toHaveText(expected);
@@ -1620,6 +1622,7 @@ test('bursty supply and brief outliers do not become endpoint slopes; disruption
 
 for (const mode of ['compensate', 'correct']) test(`actual estimator and actuator with synthetic supply (${mode})`, async ({ page }) => {
   test.setTimeout(120000); // Advance over two simulated hours, executing every sample/tick.
+  await page.evaluate(() => { window.storage = { getJSON: () => null }; });
   const wrapper = await fs.readFile('stream-player.js', 'utf8');
   await page.addScriptTag({ content: wrapper.slice(wrapper.indexOf('const streamRateControl ='),
     wrapper.indexOf('// Navigation closes the input')) });
@@ -2073,9 +2076,11 @@ test('unclassified missing-input retention expires after two minutes without a s
   await page.clock.runFor(80000);
   expect((await page.evaluate(() => reserveView.estimate())).supportedGap).toBe(true);
   await page.evaluate(() => { fixture.missing = false; });
-  await page.clock.runFor(330000);
+  // Resumption excludes startup's 60s, confirms a fresh minute and holds 270s,
+  // plus the sampler's two advancing observations before admitting the return.
+  await page.clock.runFor(400000);
   const returned = await page.evaluate(() => reserveView.estimate());
-  expect(returned.available).toBe(true); expect(returned.continuity).toBe(before.continuity);
+  expect(returned.available, JSON.stringify(returned)).toBe(true); expect(returned.continuity).toBe(before.continuity);
   expect(returned.nominalRate).toBeCloseTo(.999, 8);
   await page.evaluate(() => { fixture.missing = true; });
   await page.clock.runFor(5000);

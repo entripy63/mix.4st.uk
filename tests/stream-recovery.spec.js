@@ -526,6 +526,8 @@ for (const mode of [false, true, 'automatic']) test(`reserve recovery uses nativ
   await page.route('**/stream-player.js*', route => route.fulfill({ contentType: 'text/javascript', body: scheduled }));
   await page.goto(automatic ? 'https://m.4st.uk/player.html' : '/player.html');
   await page.waitForFunction(() => liveProbeReady);
+  // Isolate ordinary recovery from the separately covered default 60s builder.
+  await page.evaluate(() => streamRateControl.reserveBuilding(false));
   await page.mouse.click(1, 1);
   if (automatic) {
     await page.evaluate(() => {
@@ -2206,7 +2208,7 @@ test.describe('limited patience app recovery', () => {
     await page.locator('#playPauseBtn').click();
   });
 
-  test('header deadline leaves the final proxy waiting under existing recovery policy', async ({ page }) => {
+  test('header deadline also bounds the final home proxy within the recovery episode', async ({ page }) => {
     const id = `${Date.now()}-app-header-final`;
     await startProxyRecovery(page, id, 'a', ['a', 'home']);
     sessions.get(id).plan = [502, 'headers'];
@@ -2214,9 +2216,9 @@ test.describe('limited patience app recovery', () => {
     await expect.poll(() => sessions.get(id).requests).toBe(3);
     await page.waitForTimeout(5600);
     expect(sessions.get(id).routes).toEqual(['/proxy-a', '/proxy-a', '/proxy-home']);
-    expect(sessions.get(id).closed).not.toContain(3);
+    expect(sessions.get(id).closed).toContain(3);
     expect(await page.evaluate(() => playbackDiagnostics.report().transitions
-      .some(event => event.type === 'reconnect-header-timeout'))).toBe(false);
+      .find(event => event.type === 'reconnect-header-timeout'))).toMatchObject({ timeoutMs: 5000 });
     await page.locator('#playPauseBtn').click();
   });
 

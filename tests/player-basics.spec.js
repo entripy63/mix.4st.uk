@@ -330,7 +330,7 @@ test('console endurance protection blocks playback actions before selection chan
   }));
   await page.evaluate(() => { window.protectedPlayer = streamPlayer; });
   expect(await page.evaluate(() => enduranceProtection.enable())).toEqual({ enabled: true });
-  await expect(page.locator('#enduranceProtectionBanner')).toContainText('leave playback running');
+  await expect(page.locator('body')).toHaveClass(/endurance-protected/);
   const clock = await page.evaluate(() => aud.currentTime);
   await page.locator('#playPauseBtn').click();
   await page.keyboard.press('Space');
@@ -354,14 +354,14 @@ test('console endurance protection blocks playback actions before selection chan
   await expect.poll(() => page.evaluate(() => aud.currentTime)).toBeGreaterThan(clock);
   await expect(page.locator('#playPauseBtn')).toHaveClass(/playing/);
   await page.evaluate(() => enduranceProtection.disable());
-  await expect(page.locator('#enduranceProtectionBanner')).toBeHidden();
+  await expect(page.locator('body')).not.toHaveClass(/endurance-protected/);
   await page.locator('#playPauseBtn').click();
   await expect(page.locator('#playPauseBtn')).toHaveClass(/paused/);
   await page.evaluate(() => playLiveStream(0));
   expect(await page.evaluate(() => state.streamUrl)).toBe('https://other.example/live');
 });
 
-test('endurance protection is tab-local, preserves observation controls and displays a responsive banner', async ({ page, context }, testInfo) => {
+test('endurance protection is tab-local and preserves observation controls without a banner', async ({ page, context }) => {
   await page.clock.install();
   await page.reload();
   await page.waitForFunction(() => liveProbeReady);
@@ -391,18 +391,11 @@ test('endurance protection is tab-local, preserves observation controls and disp
   await other.goto('/player.html');
   expect(await other.evaluate(() => enduranceProtection.status())).toEqual({ enabled: false });
   await other.close();
-  for (const width of [1100, 384]) {
-    await page.setViewportSize({ width, height: 900 });
-    const banner = page.locator('#enduranceProtectionBanner');
-    await expect(banner).toBeVisible();
-    expect(await banner.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
-    if (testInfo.project.name === 'chromium') {
-      await page.screenshot({ path: `.amp/in/artifacts/endurance-protected-${width}.png` });
-    }
-  }
+  await expect(page.locator('body')).toHaveClass(/endurance-protected/);
+  await expect(page.locator('#enduranceProtectionBanner')).toHaveCount(0);
   await page.reload();
   expect(await page.evaluate(() => enduranceProtection.status())).toEqual({ enabled: false });
-  await expect(page.locator('#enduranceProtectionBanner')).toBeHidden();
+  await expect(page.locator('body')).not.toHaveClass(/endurance-protected/);
 });
 
 test('endurance protection skips scheduled fades and refuses to take over an active fade', async ({ page }) => {
@@ -1696,6 +1689,7 @@ for (const failure of ['network', 'http', 'headers', 'established']) {
       await page.evaluate(() => {
         aud.src = 'blob:http://127.0.0.1/route-fixture';
         Object.defineProperty(aud, 'currentSrc', { configurable: true, get: () => aud.src });
+        Object.defineProperty(aud, 'error', { configurable: true, get: () => null });
         streamPlayer.state = 'playing';
         streamPlayer.playbackMethod = 'mediasource';
       });
@@ -1714,8 +1708,11 @@ for (const failure of ['network', 'http', 'headers', 'established']) {
     expect(await page.evaluate(() => ({ route: state.streamRoute, source: state.streamM3u }))).toEqual({
       route: { mode: 'relay', url: 'https://relay.example/trial/a' }, source: 'https://station.example/list.pls'
     });
-    const fallback = await page.evaluate(() => playbackDiagnostics.report().transitions.find(event => event.type === 'route-fallback'));
-    expect(fallback).toMatchObject({ routeType: 'proxy', trigger: failure === 'http' ? 'http-error' : failure === 'headers' ? 'header-timeout' : 'network-error' });
+    const selected = await page.evaluate(() => playbackDiagnostics.report().transitions.find(event => event.type === 'recovery-route-selected'));
+    expect(selected).toMatchObject({ routeType: 'proxy', reason: 'diversity-order', retryCount: 1 });
+    const fallback = await page.evaluate(type => playbackDiagnostics.report().transitions.find(event => event.type === type),
+      failure === 'established' ? 'http-proxy-fallback' : 'startup-proxy-fallback');
+    expect(fallback).toMatchObject({ retryCount: 1, ...(failure === 'http' ? { httpStatus: 503 } : {}) });
     // A second failed proxy continues the same sequence, not another relay attempt.
     await page.evaluate(() => {
       const error = new Error('502 received from proxy'); error.name = 'HTTP Response Error';
@@ -1726,10 +1723,11 @@ for (const failure of ['network', 'http', 'headers', 'established']) {
 }
 
 for (const established of [false, true]) {
-  test(`relay fallback resolution cannot extend ${established ? 'recovery' : 'startup'} deadline or take over a newer station`, async ({ page }) => {
+  test(`relay fallback cleanup cannot extend ${established ? 'recovery' : 'startup'} deadline or take over a newer station`, async ({ page }) => {
     await page.clock.install();
     await page.evaluate(() => {
-      fetchPlaylist = () => new Promise(resolve => { window.finishRoutePlaylist = resolve; });
+      proxiesForNamed = proxiesForRawIP = ['https://first.example'];
+      fetchPlaylist = async () => [{ url: 'http://station.example/original' }];
       setCurrentStream('https://relay.example/trial/a', 'Expiring relay', 'https://station.example/list.pls',
         { mode: 'relay', url: 'https://relay.example/trial/a' });
       playStream(state.streamUrl, 'Expiring relay', true);
@@ -1739,6 +1737,7 @@ for (const established of [false, true]) {
       await page.evaluate(() => {
         aud.src = 'blob:http://127.0.0.1/route-fixture';
         Object.defineProperty(aud, 'currentSrc', { configurable: true, get: () => aud.src });
+        Object.defineProperty(aud, 'error', { configurable: true, get: () => null });
         streamPlayer.state = 'playing';
         streamPlayer.playbackMethod = 'mediasource';
       });
@@ -1749,14 +1748,24 @@ for (const established of [false, true]) {
     await page.evaluate(() => {
       const clock = aud.currentTime;
       Object.defineProperty(aud, 'currentTime', { configurable: true, get: () => clock });
+      const player = streamPlayer, stop = player.stop.bind(player);
+      let pending = true;
+      player.stop = async () => {
+        if (pending) {
+          pending = false;
+          await new Promise(resolve => { window.finishRouteStop = resolve; });
+        }
+        await stop();
+      };
     });
     await page.evaluate(() => streamPlayer.options.onError('network error', new TypeError('Failed to fetch')));
+    await expect.poll(() => page.evaluate(() => typeof finishRouteStop)).toBe('function');
     await page.clock.runFor(established ? 61000 : 6000);
     expect(await page.evaluate(() => state.userPausedStream)).toBe(true);
     await page.evaluate(() => {
       clearCurrentStream();
       playStream('/__test__/new-stream.wav', 'New station', true);
-      finishRoutePlaylist([{ url: 'http://station.example/old' }]);
+      finishRouteStop();
     });
     await expect.poll(() => page.evaluate(() => streamPlayer?.url)).toBe('/__test__/new-stream.wav');
     expect(await page.evaluate(() => state.streamRoute)).toBeNull();

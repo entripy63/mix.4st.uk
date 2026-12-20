@@ -1543,6 +1543,7 @@ test('seven-day surplus feedback releases patiently and resets support after eve
 test('console averaging changes the shared window without changing playback or reserve ownership', async () => {
   const h = harness({ host: 'm.4st.uk' }); await h.start();
   h.run(`window.location = location; state.streamUrl = 'http://localhost/stream';
+    document.createElementNS = () => ({ setAttribute() {} });
     document.getElementById = () => ({ hidden: true, value: '1',
     addEventListener() {}, querySelectorAll: () => [] });`);
   h.run(fs.readFileSync(new URL('../../stream-reserve.js', import.meta.url), 'utf8'));

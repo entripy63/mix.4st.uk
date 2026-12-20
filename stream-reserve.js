@@ -556,7 +556,7 @@ const reserveView = (() => {
       const label = !ago ? 'Now' : ago >= DAY ? '−' + +(ago / DAY).toFixed(2) + 'd'
         : ago >= 3600000 ? '−' + +(ago / 3600000).toFixed(2) + 'h'
           : '−' + +(ago / 60000).toFixed(1) + 'm';
-      svg += text(plotLeft + plotWidth * i / ticks, 176, label, i === 0 ? 'start' : i === ticks ? 'end' : 'middle');
+      svg += text(plotLeft + plotWidth * i / ticks, 176, label, 'middle');
     }
     // Preserve first/last and min/max in each screen column for EACH trace.
     // Keep discontinuity boundaries too: missing observations must not be joined.

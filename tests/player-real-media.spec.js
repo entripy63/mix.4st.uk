@@ -302,15 +302,16 @@ test('decoded MediaStream audio follows volume, mute, pause and source changes',
 });
 
 for (const format of ['pls', 'm3u']) {
-  test(`resolves a finite ${format} audio-MIME playlist without Content-Length`, async ({ page }) => {
+  test(`resolves a finite ${format} audio-MIME playlist without Content-Length`, async ({ page, baseURL }) => {
+    const proxy = new URL('/__test__/playlist-proxy', baseURL).href;
     await page.route('**/streams/proxy-config.json', route => route.fulfill({
       contentType: 'application/json',
-      body: JSON.stringify([{ url: '/__test__/playlist-proxy', streams: 'all' }])
+      body: JSON.stringify([{ url: proxy, streams: 'all' }])
     }));
     await page.goto('/player.html');
     const resolved = await page.evaluate(format =>
       resolveStreamPlaybackUrl(`https://station.example/live.${format}`), format);
-    expect(resolved).toBe('/__test__/playlist-proxy?url=https%3A%2F%2Fstation.example%2Faudio');
+    expect(resolved).toBe(`${proxy}?url=https%3A%2F%2Fstation.example%2Faudio`);
   });
 }
 
