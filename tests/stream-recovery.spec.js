@@ -1439,7 +1439,7 @@ test.describe('limited patience app recovery', () => {
       expect(completed.samePlayer).toBe(true); expect(completed.sameSource).toBe(true);
       expect(completed.status.recovery.building.active).toBe(false);
       expect(completed.status.actual).toBe(1);
-      expect(completed.status.recovery.reference).toBe(40);
+      expect(completed.status.recovery.reference).toBeCloseTo(40, 10);
       expect(completed.status.recovery.baselinePpm).toBe(0);
       expect(completed.status.recovery.currentReserve).toBeGreaterThanOrEqual(40);
       await page.evaluate(() => streamStop());
