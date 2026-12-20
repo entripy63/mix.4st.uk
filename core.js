@@ -12,7 +12,6 @@ const enduranceProtection = (() => {
     }
     enabled = value;
     document.body.classList.toggle('endurance-protected', enabled);
-    document.getElementById('enduranceProtectionBanner').hidden = !enabled;
     return { enabled };
   }
   return {
